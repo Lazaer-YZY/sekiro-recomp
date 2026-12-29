@@ -1,0 +1,444 @@
+diff --git a/src/d3d11/d3d11_buffer.h b/src/d3d11/d3d11_buffer.h
+index 853d261..e472a35 100644
+--- a/src/d3d11/d3d11_buffer.h
++++ b/src/d3d11/d3d11_buffer.h
+@@ -123,6 +123,24 @@ namespace dxvk {
+       return m_buffer->allocateStorage(cache);
+     }
+     
++    // Sekiro port: the local cache's pool for this buffer. Every context's cache has the same memory types.
++    uint32_t SekCachePool(const DxvkLocalAllocationCache* cache) {
++      uint32_t pool = m_sekPool.load(std::memory_order_relaxed);
++
++      if (unlikely(pool == ~0u)) {
++        pool = m_buffer->sekCachePool(cache);
++        m_sekPool.store(pool, std::memory_order_relaxed);
++      }
++
++      return pool;
++    }
++
++    // Sekiro port: a reference taken without a look at the buffer's other data
++    Rc<DxvkBuffer> SekGetBuffer() const {
++      m_buffer->sekIncRefRelaxed();
++      return Rc<DxvkBuffer>::unsafeCreate(m_buffer.ptr());
++    }
++
+     Rc<DxvkResourceAllocation> DiscardSlice(DxvkLocalAllocationCache* cache) {
+       auto allocation = m_buffer->allocateStorage(cache);
+       m_mapPtr = allocation->mapPtr();
+@@ -187,6 +205,7 @@ namespace dxvk {
+     D3D11_BUFFER_DESC             m_desc;
+     D3D11_ON_12_RESOURCE_INFO     m_11on12;
+     D3D11_COMMON_BUFFER_MAP_MODE  m_mapMode;
++    std::atomic<uint32_t>         m_sekPool = { ~0u };
+     
+     Rc<DxvkBuffer>                m_buffer;
+     uint64_t                      m_cookie = 0u;
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index cb38368..f8b70fc 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -18,6 +18,12 @@ namespace dxvk {
+   : D3D11CommonContext<D3D11DeferredContext>(pParent, Device, ContextFlags, sekDeferredChunkFlags()),
+     m_commandList(CreateCommandList()),
+     m_destructionNotifier(this) {
++    if (D3D11CommandList::sekOnce())
++      m_sekMap = sekMapMode() & 3u;
++    else if (sekMapMode() & 3u) {
++      [[maybe_unused]] static const bool s_logged = (Logger::warn("SEK: cheaper buffer maps: off, they need DXVK_SEK_ONCE_LISTS=1"), true);
++    }
++
+     ResetContextState();
+   }
+   
+@@ -289,6 +295,38 @@ namespace dxvk {
+       return E_INVALIDARG;
+     }
+ 
++    if (m_sekMap & 1u) {
++      uint32_t pool = pBuffer->SekCachePool(&m_allocationCache);
++
++      if (likely(pool != DxvkMemoryAllocator::SekNoCachePool)) {
++        auto slice = m_allocationCache.sekTake(pool, m_sekMap & 2u);
++
++        // Fills the cache again and takes the first one. The very first map comes here too, so the log line proves the path in use
++        if (unlikely(slice == nullptr)) {
++          [[maybe_unused]] static const bool s_logged = (Logger::info(str::format("SEK: cheaper buffer maps: in use, mode ", sekMapMode())), true);
++          slice = pBuffer->AllocSlice(&m_allocationCache);
++        }
++
++        DxvkResourceBufferInfo info = slice->getBufferInfo();
++
++        pMappedResource->pData        = info.mapPtr;
++        pMappedResource->RowPitch     = pBuffer->Desc()->ByteWidth;
++        pMappedResource->DepthPitch   = pBuffer->Desc()->ByteWidth;
++
++        // A list runs once, so the slice can move on to the buffer
++        EmitCs([
++          cDstInfo   = info,
++          cDstBuffer = pBuffer->SekGetBuffer(),
++          cDstSlice  = std::move(slice)
++        ] (DxvkContext* ctx) mutable {
++          ctx->sekInvalidateBuffer(cDstBuffer, std::move(cDstSlice), cDstInfo);
++        });
++
++        AddMapEntry(pBuffer->GetCookie(), *pMappedResource);
++        return S_OK;
++      }
++    }
++
+     auto bufferSlice = pBuffer->AllocSlice(&m_allocationCache);
+     pMappedResource->pData        = bufferSlice->mapPtr();
+     pMappedResource->RowPitch     = pBuffer->Desc()->ByteWidth;
+diff --git a/src/d3d11/d3d11_context_def.h b/src/d3d11/d3d11_context_def.h
+index feabf44..e537176 100644
+--- a/src/d3d11/d3d11_context_def.h
++++ b/src/d3d11/d3d11_context_def.h
+@@ -96,6 +96,9 @@ namespace dxvk {
+ 
+     D3DDestructionNotifier m_destructionNotifier;
+ 
++    // DXVK_SEK_MAP, see sekMapMode
++    uint32_t m_sekMap = 0u;
++
+     HRESULT MapBuffer(
+             ID3D11Resource*               pResource,
+             D3D11_MAPPED_SUBRESOURCE*     pMappedResource);
+diff --git a/src/dxvk/dxvk_access.cpp b/src/dxvk/dxvk_access.cpp
+index d900c02..e4b327f 100644
+--- a/src/dxvk/dxvk_access.cpp
++++ b/src/dxvk/dxvk_access.cpp
+@@ -1,5 +1,9 @@
++#include <cstdlib>
++
+ #include "dxvk_access.h"
+ 
++#include "../util/util_env.h"
++
+ namespace dxvk {
+ 
+   DxvkObjectTracker::DxvkObjectTracker() {
+@@ -14,13 +18,30 @@ namespace dxvk {
+   }
+ 
+ 
++  uint32_t sekMapMode() {
++    static const uint32_t s_mode = uint32_t(std::strtoul(env::getEnvVar("DXVK_SEK_MAP").c_str(), nullptr, 0));
++    return s_mode;
++  }
++
++
+   void DxvkObjectTracker::clear() {
++    // The objects were last touched by other cores: fetch them ahead, the release writes to them
++    constexpr static size_t Ahead = 8u;
++
++    const bool prefetch = sekMapMode() & 4u;
+     List* list = nullptr;
+ 
+     for (size_t i = 0; i < m_size; i++) {
+       if (!(i & ListMask))
+         list = list ? list->next.get() : m_head.get();
+ 
++      if (prefetch && (i & ListMask) + Ahead < ListCapacity) {
++        // The object's address follows the vtable; its low bits may hold the access
++        uintptr_t object = 0u;
++        std::memcpy(&object, list->storage[(i & ListMask) + Ahead].data + sizeof(DxvkTrackingRef), sizeof(object));
++        __builtin_prefetch(reinterpret_cast<const void*>(object), 1);
++      }
++
+       auto* ref = std::launder(reinterpret_cast<DxvkTrackingRef*>(list->storage[i & ListMask].data));
+       ref->~DxvkTrackingRef();
+     }
+diff --git a/src/dxvk/dxvk_access.h b/src/dxvk/dxvk_access.h
+index 2dcb042..1518c1b 100644
+--- a/src/dxvk/dxvk_access.h
++++ b/src/dxvk/dxvk_access.h
+@@ -2,6 +2,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <cstring>
+ #include <memory>
+ #include <utility>
+ 
+@@ -23,6 +24,15 @@ namespace dxvk {
+ 
+   using DxvkAccessFlags = Flags<DxvkAccess>;
+ 
++  /**
++   * \brief DXVK_SEK_MAP (Sekiro port), cheaper buffer maps on deferred contexts; 0 or not set = off
++   *
++   * 1: the slice moves through the command list with its data, only with DXVK_SEK_ONCE_LISTS=1
++   * 2: with 1, the next free slices are fetched ahead
++   * 4: the objects a finished command list lets go of are fetched ahead
++   */
++  uint32_t sekMapMode();
++
+ 
+   /**
+    * \brief Tracking reference
+diff --git a/src/dxvk/dxvk_buffer.h b/src/dxvk/dxvk_buffer.h
+index 003fb74..fde92b6 100644
+--- a/src/dxvk/dxvk_buffer.h
++++ b/src/dxvk/dxvk_buffer.h
+@@ -323,6 +323,37 @@ namespace dxvk {
+       return result;
+     }
+ 
++    /**
++     * \brief Replaces backing resource, its data given (Sekiro port)
++     *
++     * Same as \c assignStorage for a host-visible buffer, without a look into the allocation.
++     * \param [in] slice The new backing resource
++     * \param [in] info Buffer info of the new backing resource
++     * \returns Previous buffer allocation
++     */
++    Rc<DxvkResourceAllocation> sekAssignStorage(
++            Rc<DxvkResourceAllocation>&&  slice,
++      const DxvkResourceBufferInfo&       info) {
++      Rc<DxvkResourceAllocation> result = std::move(m_storage);
++
++      m_storage = std::move(slice);
++      m_bufferInfo = info;
++
++      if (unlikely(m_info.debugName))
++        updateDebugName();
++
++      // Implicitly invalidate views
++      m_version += 1u;
++      return result;
++    }
++
++    /**
++     * \brief Pool of the local allocation cache for this buffer (Sekiro port)
++     */
++    uint32_t sekCachePool(const DxvkLocalAllocationCache* cache) const {
++      return m_allocator->sekCachePool(m_info.flags, m_info.usage, m_info.size, m_properties, cache);
++    }
++
+     /**
+      * \brief Retrieves current backing storage
+      * \returns Current buffer allocation
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 8447924..63199f4 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1523,6 +1523,22 @@ namespace dxvk {
+     Rc<DxvkResourceAllocation> prevAllocation = buffer->assignStorage(std::move(slice));
+     m_cmd->track(std::move(prevAllocation));
+ 
++    sekBufferInvalidated(buffer);
++  }
++
++
++  void DxvkContext::sekInvalidateBuffer(
++    const Rc<DxvkBuffer>&           buffer,
++          Rc<DxvkResourceAllocation>&& slice,
++    const DxvkResourceBufferInfo&   info) {
++    m_cmd->track(buffer->sekAssignStorage(std::move(slice), info));
++
++    sekBufferInvalidated(buffer);
++  }
++
++
++  void DxvkContext::sekBufferInvalidated(
++    const Rc<DxvkBuffer>&           buffer) {
+     buffer->resetTracking();
+ 
+     // We also need to update all bindings that the buffer
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 3adbb9a..49544be 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -924,6 +924,21 @@ namespace dxvk {
+       const Rc<DxvkBuffer>&           buffer,
+             Rc<DxvkResourceAllocation>&& slice);
+ 
++    /**
++     * \brief Invalidates a host-visible buffer's contents, the slice's data given (Sekiro port)
++     *
++     * \param [in] buffer The buffer to invalidate
++     * \param [in] slice New buffer slice
++     * \param [in] info Buffer info of the new slice
++     */
++    void sekInvalidateBuffer(
++      const Rc<DxvkBuffer>&           buffer,
++            Rc<DxvkResourceAllocation>&& slice,
++      const DxvkResourceBufferInfo&   info);
++
++    void sekBufferInvalidated(
++      const Rc<DxvkBuffer>&           buffer);
++
+     /**
+      * \brief Ensures that buffer will not be relocated
+      *
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 2d4508b..8d68fd0 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -420,6 +420,7 @@ namespace dxvk {
+       auto& list = m_freeLists[poolIndex];
+ 
+       allocation->m_nextCached = list.head;
++      allocation->m_aheadCached = list.head ? list.head->m_nextCached : nullptr;
+       list.head = allocation;
+ 
+       if (++list.size < list.capacity)
+@@ -823,6 +824,26 @@ namespace dxvk {
+   }
+ 
+ 
++  uint32_t DxvkMemoryAllocator::sekCachePool(
++          VkBufferCreateFlags         flags,
++          VkBufferUsageFlags          usage,
++          VkDeviceSize                size,
++          VkMemoryPropertyFlags       properties,
++    const DxvkLocalAllocationCache*   cache) const {
++    if (flags || size > DxvkLocalAllocationCache::MaxSize || !(properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++      return SekNoCachePool;
++
++    uint32_t memoryTypes = (usage & ~m_globalBufferUsageFlags)
++      ? findGlobalBufferMemoryTypeMask(usage)
++      : m_globalBufferMemoryTypes;
++
++    if (!memoryTypes || !cache->m_memoryTypes || (cache->m_memoryTypes & ~memoryTypes))
++      return SekNoCachePool;
++
++    return DxvkLocalAllocationCache::computePoolIndex(size);
++  }
++
++
+   Rc<DxvkResourceAllocation> DxvkMemoryAllocator::createBufferResource(
+     const VkBufferCreateInfo&         createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index eeab08e..431348e 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -627,31 +627,34 @@ namespace dxvk {
+ 
+   private:
+ 
++    // Sekiro port: all that a buffer map and its release write or read per frame is in the first cache line. The second
++    // line is only read there, so every core keeps its copy of it.
+     std::atomic<uint32_t>       m_useCount = { 0u };
+     DxvkAllocationFlags         m_flags = 0u;
+ 
+-    uint64_t                    m_resourceCookie = 0u;
++    DxvkResourceAllocation*     m_nextCached = nullptr;
++    DxvkResourceAllocation*     m_aheadCached = nullptr;
+ 
+-    VkDeviceMemory              m_memory = VK_NULL_HANDLE;
+-    VkDeviceSize                m_address = 0u;
+-    VkDeviceSize                m_size = 0u;
+     void*                       m_mapPtr = nullptr;
+-
+     VkBuffer                    m_buffer = VK_NULL_HANDLE;
+     VkDeviceSize                m_bufferOffset = 0u;
+     VkDeviceAddress             m_bufferAddress = 0u;
++    VkDeviceSize                m_size = 0u;
++
++    DxvkMemoryType*             m_type = nullptr;
++    DxvkMemoryAllocator*        m_allocator = nullptr;
+     DxvkResourceBufferViewMap*  m_bufferViews = nullptr;
+ 
++    uint64_t                    m_resourceCookie = 0u;
++
++    VkDeviceMemory              m_memory = VK_NULL_HANDLE;
++    VkDeviceSize                m_address = 0u;
++
+     VkImage                     m_image = VK_NULL_HANDLE;
+     DxvkResourceImageViewMap*   m_imageViews = nullptr;
+ 
+     DxvkSparsePageTable*        m_sparsePageTable = nullptr;
+ 
+-    DxvkMemoryAllocator*        m_allocator = nullptr;
+-    DxvkMemoryType*             m_type = nullptr;
+-
+-    DxvkResourceAllocation*     m_nextCached = nullptr;
+-
+     DxvkResourceAllocation*     m_prevInChunk = nullptr;
+     DxvkResourceAllocation*     m_nextInChunk = nullptr;
+ 
+@@ -812,6 +815,38 @@ namespace dxvk {
+     static VkDeviceSize computeAllocationSize(
+             uint32_t                    index);
+ 
++    /**
++     * \brief Takes a cached allocation of a known pool (Sekiro port, DXVK_SEK_MAP)
++     *
++     * Same result as \c allocateFromCache. Nobody else knows a cached allocation, so its
++     * reference count needs no atomic operation. The records come from another core: the ones
++     * that follow are fetched ahead, for writing.
++     * \param [in] poolIndex Pool index
++     * \param [in] prefetch Whether to fetch ahead
++     * \returns The allocation, or \c nullptr if the cache is empty
++     */
++    force_inline Rc<DxvkResourceAllocation> sekTake(
++            uint32_t                    poolIndex,
++            bool                        prefetch) {
++      DxvkResourceAllocation* allocation = m_pools[poolIndex];
++
++      if (unlikely(!allocation))
++        return nullptr;
++
++      DxvkResourceAllocation* next = allocation->m_nextCached;
++      m_pools[poolIndex] = next;
++
++      if (prefetch) {
++        // A prefetch of any address, a null or an old one too, changes nothing
++        __builtin_prefetch(next, 1);
++        __builtin_prefetch(allocation->m_aheadCached, 1);
++      }
++
++      allocation->m_nextCached = nullptr;
++      allocation->m_useCount.store(1u, std::memory_order_relaxed);
++      return Rc<DxvkResourceAllocation>::unsafeCreate(allocation);
++    }
++
+   private:
+ 
+     DxvkMemoryAllocator*  m_allocator   = nullptr;
+@@ -1198,6 +1233,21 @@ namespace dxvk {
+      * \param [in] properties Required memory properties
+      * \returns Local allocation cache
+      */
++    static constexpr uint32_t SekNoCachePool = 0xfeu;
++
++    /**
++     * \brief Pool of the local cache that serves a buffer (Sekiro port)
++     *
++     * The same conditions as in \c createBufferResource.
++     * \returns Pool index, or \c SekNoCachePool
++     */
++    uint32_t sekCachePool(
++            VkBufferCreateFlags         flags,
++            VkBufferUsageFlags          usage,
++            VkDeviceSize                size,
++            VkMemoryPropertyFlags       properties,
++      const DxvkLocalAllocationCache*   cache) const;
++
+     DxvkLocalAllocationCache createAllocationCache(
+             VkBufferUsageFlags          bufferUsage,
+             VkMemoryPropertyFlags       properties);
+diff --git a/src/dxvk/dxvk_sparse.h b/src/dxvk/dxvk_sparse.h
+index 467bb09..a65482f 100644
+--- a/src/dxvk/dxvk_sparse.h
++++ b/src/dxvk/dxvk_sparse.h
+@@ -465,6 +465,15 @@ namespace dxvk {
+       acquire(DxvkAccess::None);
+     }
+ 
++    /**
++     * \brief Increments reference count without ordering (Sekiro port)
++     *
++     * Enough for a caller that holds a reference already.
++     */
++    force_inline void sekIncRefRelaxed() {
++      m_useCount.fetch_add(getIncrement(DxvkAccess::None), std::memory_order_relaxed);
++    }
++
+     /**
+      * \brief Decrements reference count
+      */

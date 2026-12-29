@@ -1,0 +1,451 @@
+Sekiro port (0081, 2026-12-27; after 0.2.3): the library
+update wired in (our notes; needs 0079 SekLibUpdate and 0080 SekLibRollback). New SekLibWire:
+- a build in the background (stage 2, or a rebuild while a library is in use) waits for our power and heat limits (start on a charger
+  or from 50 %, pause below 20 %; start below 40 C, pause at 45 C; battery broadcast, checked before each run and every 30 s while it runs);
+- the complete library goes in through SekLibRollback.install: the APK's md5 for this CPU profile when assets/sekupd/expected_md5.txt is for
+  this package (never for stage 1), the old library kept as libsekaot_prev.so, its values in aot_build.ini (prev_*);
+- at the next launch the first run on it decides (every function matched, no AOT fault, at least 90 s: it stays; a refusal, a changed
+  function or an AOT fault: the old one comes back with its values; a short run without a fault decides nothing, at most 3 times);
+- an open build begun by another package does not go on (its work folder goes); over another package's stage 1 the new build runs in one
+  stage and that stage 1 stays in use and is the fallback;
+- mt_fast is written into steam_stub.ini [engine] at every start: 1 only for a complete phone library whose (identity, FEX DLL, stub) is a
+  line of assets/sekupd/trios.txt, else 0.
+Test switches (files/sek/, run-as only): libupdate_off = everything as before; mt_fast_keep = the ini's mt_fast left as it is.
+
+diff --git a/app/src/main/assets/sekupd/expected_md5.txt b/app/src/main/assets/sekupd/expected_md5.txt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/assets/sekupd/expected_md5.txt
+@@ -0,0 +1,7 @@
++package 7745ea0f/1b06df10
++# The library the phone's own build must give, per CPU profile. Only for the package tool 7745ea0f / data 1b06df10 (compiler 1-sek23): a new package needs new values.
++# <profile, as in the first line of the tool's build log: "host: <profile> (hwcap ...)"> <md5 of libsekaot.so>. A line stands here only after a phone gave the same file as the PC. No line for a profile = no check.
++# Keep this file outside assets/aot/data: the data hash in VERSION is over every file in there.
++armv8.2 e454c6797cbe1f04982e323a0c743118
++armv8.4+rcpc-immo+noldapur fdd2500ef33906caf2c2675d5f8d34ba
++# no PC build yet: armv8.4+rcpc-immo (cores without Arm's erratum 3877900, such as the 8 Elite)
+diff --git a/app/src/main/assets/sekupd/trios.txt b/app/src/main/assets/sekupd/trios.txt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/assets/sekupd/trios.txt
+@@ -0,0 +1,9 @@
++# Sekiro port (patch 0081): the library, FEX DLL and stub that may run mt_fast together.
++# One line each: <library id = tool sha/data hash of the package that built it> <FEX DLL sha256, 8 or more> <stub sha256, 8 or more>.
++# mt_fast also needs a complete library (never a stage 1) built by the phone; anything not listed runs with mt_fast=0.
++# First: the released library with the shipped FEX 360fda38 (fault record; NTSPIN switch, off) and stub 7428e133.
++47dbf72a/ea3b4009 360fda38 7428e133
++# test5: the next release's stub 3ff51ca5
++47dbf72a/ea3b4009 360fda38 3ff51ca5
++47dbf72a/ea3b4009 81dff0dd 7428e133
++7745ea0f/1b06df10 360fda38 7428e133
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -56,6 +56,10 @@ public class SekAotBuildService extends Service {
+     /** A rebuild over a complete library for this exe (patch 0052): no stage 1, the old library stays in use until the new one is
+      *  installed whole; progress goes to the stage2_* keys like stage 2's, so the status stays "built". */
+     static volatile boolean keepLib;
++    /** 0081: the power and heat gate stopped the tool (like a game pause; it goes on when the limits hold again). */
++    static volatile boolean gatePaused;
++    /** 0081: the tool's first "host: <profile> ..." line (the CPU profile for the md5 table). */
++    static volatile String toolHost;
+ 
+     /** A build in the background while a library is in use (stage 2, or a rebuild over a complete library): no build screen. */
+     public static boolean inStage2() { return running && (stage == 2 || keepLib); }
+@@ -139,16 +143,28 @@ public class SekAotBuildService extends Service {
+             int jobsCap = SekAotBuild.MAX_JOBS, attempts = 0;
+             File stage1Done = new File(work, ".stage1_installed");
+             stage = !(SekAot.twoStage(this) && SekAotBuild.hasHot(new File(data, "build.txt"))) ? 0 : stage1Done.isFile() ? 2 : 1;
+-            keepLib = stage != 2 && SekAot.fullLibFor(this, sha, driveC);
++            // 0081: over a stage-1 library of another package the new build runs in one stage too; that stage 1 stays in use
++            keepLib = stage != 2 && (SekAot.fullLibFor(this, sha, driveC) || SekLibWire.oldStage1(this, sha, driveC));
+             if (keepLib) {
+                 stage = 0;
+                 SekAot.markRebuild(this, true);
+                 log.println("rebuild over a complete library: one stage, the current library stays in use until the new one is installed");
+             }
+             log.println(stage == 0 ? "one-stage build" : "two-stage build, stage " + stage);
++            { Map<String, String> bm = SekAot.read(this); bm.put("build_tool", SekAot.apkTool(this)); SekAot.write(this, bm); }   // 0081: who began it
+             while (true) {
+                 if (cancel) { state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return; }
+                 if (pauseForGame) { waitForGameEnd(log); pauseForGame = false; }
++                gatePaused = false;
++                if (!SekLibWire.off(this) && (stage == 2 || keepLib)) {   // 0081: a build in the background waits for the power and heat limits
++                    String why;
++                    while (!cancel && !pauseForGame && (why = SekLibWire.gateNow(this, false)) != null) {
++                        state("building", -1, "Paused: " + why, null);
++                        notifyNow(-1, "Paused: " + why);
++                        Thread.sleep(30000);
++                    }
++                    if (cancel || pauseForGame) continue;
++                }
+                 boolean resuming = work.list() != null && work.list().length > 0;
+                 SekAotBuild.Plan plan = SekAotBuild.plan(SekAotBuild.memAvailableKb(read(new File("/proc/meminfo"))), work.getUsableSpace(),
+                         SekAotBuild.bigCores(SekAotBuild.maxFreqs(new File("/sys/devices/system/cpu"))),
+@@ -168,7 +184,7 @@ public class SekAotBuildService extends Service {
+                     continue;
+                 }
+                 if (rc == 0) { install(work, sha, driveC, log); return; }
+-                if (pauseForGame || cancel) continue;                                  // stopped on purpose: wait or end
++                if (pauseForGame || cancel || gatePaused) continue;                    // stopped on purpose: wait or end
+                 if (rc == 137 && jobsCap > 1 && attempts++ < 3) { jobsCap = Math.max(1, plan.jobs - 1); log.println("killed: retrying with " + jobsCap + " jobs"); continue; }
+                 if (SekAotBuild.resumable(rc) && attempts++ < 3) { log.println("stopped (" + rc + "): resuming"); continue; }
+                 return;   // runTool already wrote the failure
+@@ -196,10 +212,24 @@ public class SekAotBuildService extends Service {
+         toolStage = null;
+         Process p = pb.start();
+         child = p;
++        Thread gw = null;
++        if (!SekLibWire.off(this) && (stage == 2 || keepLib)) {   // 0081: every 30 s while the tool runs: outside the pause limits it stops
++            gw = new Thread(() -> {
++                try {
++                    while (true) {
++                        Thread.sleep(30000);
++                        String w = SekLibWire.gateNow(this, true);
++                        if (w != null) { gatePaused = true; SekLog.i("AOT build: paused (" + w + ")"); Process q = child; if (q != null) q.destroy(); return; }
++                    }
++                } catch (InterruptedException ignored) {}
++            }, "SekAotGate");
++            gw.start();
++        }
+         if (pauseForGame || cancel) { p.destroy(); log.println("paused or cancelled as the tool started"); }   // a pause asked between the loop's check and here
+         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+             for (String line; (line = r.readLine()) != null; ) {
+                 log.println(line);
++                if (toolHost == null && line.startsWith("host: ")) toolHost = line.trim();   // 0081
+                 if (!line.trim().isEmpty()) last = line.trim();
+                 SekAotBuild.Progress pr = SekAotBuild.parseProgress(line);
+                 if (pr != null) {
+@@ -228,15 +258,17 @@ public class SekAotBuildService extends Service {
+                 if (peak > 0) SekLog.i("AOT build: " + line.trim());
+             }
+         } catch (java.io.IOException e) {   // p.destroy() for a pause or cancel interrupts the read: that is the stop, not a failure
+-            if (!pauseForGame && !cancel) throw e;
++            if (!pauseForGame && !cancel && !gatePaused) throw e;
+         }
+         int rc = p.waitFor();
+         child = null;
++        if (gw != null) gw.interrupt();
+         long s = (System.currentTimeMillis() - t0) / 1000;
+         log.println("exit " + rc + " after " + s + " s");
+         SekLog.i("AOT build: exit " + rc + ", BBR-DONE " + done + ", " + s + " s");
+         if (rc == 0 && done != null && done == 0) return 0;
+         if (pauseForGame) { state("building", (int) Math.floor(frac * 100), "Paused while you play", null); return rc == 0 ? 143 : rc; }
++        if (gatePaused) { state("building", (int) Math.floor(frac * 100), "Paused: the phone is warm or the battery is low", null); return rc == 0 ? 143 : rc; }
+         if (!SekAotBuild.resumable(rc) || rc == 0)
+             fail("The recompiler stopped (exit " + rc + "): " + (error != null ? error : last) + ". The game still runs, slower. Log: "
+                     + new File(work.getParentFile(), "build.log").getPath());
+@@ -270,7 +302,18 @@ public class SekAotBuildService extends Service {
+         File tmp = new File(dst.getPath() + ".new");
+         tmp.delete();
+         if (!so.renameTo(tmp)) { Files.copy(so.toPath(), tmp.toPath()); so.delete(); }
+-        if (!tmp.renameTo(dst)) { dst.delete(); if (!tmp.renameTo(dst)) throw new IOException("rename to " + dst); }
++        Map<String, String> m0 = SekAot.read(this);   // 0081: the values of the library in use, for the way back
++        boolean hadLib = dst.isFile();
++        String newId = SekLibWire.apkLibId(this);
++        if (SekLibWire.off(this)) {
++            if (!tmp.renameTo(dst)) { dst.delete(); if (!tmp.renameTo(dst)) throw new IOException("rename to " + dst); }
++        } else {   // 0081: through the way back: md5 for this CPU profile (complete libraries only), the old one kept as libsekaot_prev.so
++            String profile = SekLibUpdate.profileOf(toolHost);
++            String md5 = SekLibUpdate.expectedMd5(SekLibWire.md5Table(this), profile, false);
++            log.println("install: package " + newId + ", CPU profile " + (profile.isEmpty() ? "?" : profile) + ", expected md5 " + (md5 == null ? "none (no check)" : md5));
++            String why = SekLibRollback.install(dst.getParentFile(), newId, md5, dst.getParentFile().getUsableSpace());
++            if (why != null) { log.println("not installed: " + why); fail("The faster version was not installed: " + why); return; }
++        }
+         log.println("installed " + dst + " (" + dst.length() + " bytes)");
+         SekLog.i("AOT build: installed " + dst + " (" + dst.length() + " bytes) for exe " + sha.substring(0, 16));
+         Map<String, String> m = SekAot.read(this);
+@@ -278,7 +321,16 @@ public class SekAotBuildService extends Service {
+         m.put("source", "phone"); m.remove("error"); m.put("lib_exe_sha256", sha);
+         m.put("tool", SekAot.apkTool(this)); m.put("tool_apk", SekAot.apkTool(this)); m.remove("needs_rebuild"); m.remove("reason");
+         if (stage == 2) m.put("build_stage", "2"); else m.remove("build_stage");
+-        m.remove("rebuild_left");
++        m.remove("rebuild_left"); m.remove("build_tool");
++        if (!SekLibWire.off(this)) {   // 0081: the new library's identity, and the old one's values while it is the fallback
++            m.put("lib_id", newId);
++            if (hadLib) {
++                m.put("prev_tool", m0.containsKey("tool") ? m0.get("tool") : "");
++                m.put("prev_build_stage", m0.containsKey("build_stage") ? m0.get("build_stage") : "");
++                m.put("prev_lib_id", SekLibWire.installedLibId(m0));
++            }
++            m.remove("rolled_back");
++        }
+         m.remove("stage2_percent"); m.remove("stage2_stage"); m.remove("stage2_error");
+         SekAot.write(this, m);
+         notifyNow(100, "Done: the next start uses the recompiled code");
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekExitLog.java b/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
+@@ -31,6 +31,7 @@ public final class SekExitLog {
+ 
+     /** From the launcher component's wait thread when the game's process ends. */
+     public static void gameEnded(int status) {
++        SekLibWire.gameEnded(status);   // 0081: the end of a run on a pending new library
+         String what;
+         if (status == 175) what = "0xAF: a fault in the recompiled (AOT) code (see aot_status.txt)";
+         else if (status == 174) what = "0xAE: an AOT call frame was damaged (see aot_status.txt)";
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -520,6 +520,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+             SekStorage.ensureCardDrive(this, c, exe.getPath());   // patch 0076: the game's SD card gets a drive letter (its saves folder), before the stub's ini
+             List<String> mods = s.buildLaunchDir(c, exe, rep);
+             String aot = s.importAot(c, exe.getParentFile());
++            SekLibWire.afterRun(this, SekSetup.driveC(c));   // 0081: the first run on a new library decides (before the status file is kept)
+             SekAot.noteRuntime(this, SekSetup.driveC(c));   // the runtime's verdict on the library from the last run
+             SekAot.noteStart(this, rep.optString("sha256"), aot, "pc", null);   // the Menu's "Recompiled code" row (files/sek/aot_build.ini)
+             aot = sekPairCheck(s, c, aot);   // Sekiro port (0042): the FEX DLL and the library belong together, else the JIT
+@@ -533,7 +534,10 @@ public class SekLauncherActivity extends AppCompatActivity {
+             SekSettings.put(this, SekAot.RUN_SHA, sha);
+             SekSettings.put(this, SekAot.RUN_DRIVE_C, driveC.getPath());
+             SekLog.i("setup done in " + (System.currentTimeMillis() - t0) + " ms");
+-            if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()) {
++            if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()
++                    && "drop".equals(SekLibWire.openBuild(this, SekAot.read(this)))) SekLibWire.dropOldBuild(this, sha);   // 0081
++            if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()
++                    && !"drop".equals(SekLibWire.openBuild(this, SekAot.read(this)))) {
+                 SekLog.i("AOT build: " + ("1".equals(SekAot.read(this).get("rebuild_left")) ? "the rebuild" : "stage 2")
+                         + " continues in the background (paused while the game runs)");
+                 SekAotBuildService.start(this, runExe, sha, driveC, true);
+@@ -543,6 +547,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+                 return;
+             }
+             SekLog.i("starting the game");
++            SekLibWire.noteLaunch(this, driveC);   // 0081: a run record for a pending new library
+             ui.post(() -> launch(c, desktop));
+         } catch (SekSetup.Failure f) {
+             SekLog.w("setup stopped: " + f.getMessage());
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+@@ -0,0 +1,207 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.BatteryManager;
++
++import java.io.File;
++import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.Map;
++
++/**
++ * Sekiro port (patch 0081, 2026-12-27; after 0.2.3): the library update's
++ * rules (SekLibUpdate, 0079) and the way back (SekLibRollback, 0080) wired into the app.
++ *   gate:     a build in the background (stage 2, or a rebuild while a library is in use) waits for our power and heat limits,
++ *             read from the sticky battery broadcast (no permission). A first build on the build screen is not gated.
++ *   install:  the complete library goes in through SekLibRollback.install (md5 for this CPU profile when the APK's table is for this
++ *             package; never for stage 1), the old one is kept as libsekaot_prev.so; aot_build.ini keeps the old values (prev_*).
++ *   afterRun: at the next launch, the first run on the new library decides: every function matched, no AOT fault and at least
++ *             TITLE_S seconds of play = it stays; a refusal, a changed function or an AOT fault = the old one comes back. A short
++ *             run without a fault decides nothing (at most 3 such runs, then back).
++ *   openBuild: an open build begun by another package does not go on (SekLibUpdate.openBuild).
++ *   mt_fast:  written into steam_stub.ini [engine] at every start: 1 only for a complete library whose (identity, FEX DLL, stub) is a
++ *             line of assets/sekupd/trios.txt, else 0.
++ * Test switches (files/sek/, only run-as on a debuggable build can create them): libupdate_off = everything as in 0.2.3 (mt_fast not
++ * written, no gate, no fallback); mt_fast_keep = the app leaves the ini's mt_fast as it is.
++ */
++public final class SekLibWire {
++    private SekLibWire() {}
++
++    static final String TRIOS = "sekupd/trios.txt", MD5 = "sekupd/expected_md5.txt";
++    /** Seconds of one run on the new library that count as "the title was reached" (the S10 shows the title about 60 s after the start). */
++    static final long TITLE_S = 90;
++    static final int MAX_UNDECIDED = 3;
++    private static volatile File runFile;
++
++    static boolean off(Context c) { return new File(c.getFilesDir(), "sek/libupdate_off").exists(); }
++
++    static String asset(Context c, String p) {
++        try (InputStream in = c.getAssets().open(p)) { return new String(SekSetup.readFully(in), StandardCharsets.UTF_8); } catch (Exception e) { return null; }
++    }
++    static String read(File f) { try { return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8); } catch (Exception e) { return ""; } }
++
++    // ---- the gate ----
++    /** null = the build may run (start limits when running is false, pause limits when true), else the reason. */
++    static String gateNow(Context c, boolean running) {
++        Intent b;
++        try { b = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED)); } catch (Exception e) { return null; }
++        if (b == null) return null;
++        int lvl = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), sc = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
++        int level = lvl < 0 || sc <= 0 ? -1 : lvl * 100 / sc;
++        int plug = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0), st = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
++        boolean charging = plug != 0 || st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL;
++        int t = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
++        return SekLibUpdate.gate(false, running, charging, level, t);
++    }
++
++    // ---- identity ----
++    /** This APK's package identity ("tool sha/data hash"). */
++    static String apkLibId(Context c) { return SekLibUpdate.libId(asset(c, "aot/data/VERSION")); }
++
++    /** The installed library's identity: lib_id (written at install), else from tool ("compiler/tool sha/data hash" of the package that
++     *  built it: libraries built by an earlier version of the app). "" when unknown (a PC-built library). */
++    static String installedLibId(Map<String, String> m) {
++        String id = m.get("lib_id");
++        if (id != null && !id.isEmpty()) return id;
++        String t = m.get("tool");
++        if (t == null) return "";
++        String[] w = t.split("/");
++        return w.length == 3 && !w[1].isEmpty() && !w[2].isEmpty() ? w[1] + "/" + w[2] : "";
++    }
++
++    /** The md5 table, only when it is for this APK's package (its "package <id>" line), else null (no check). */
++    static String md5Table(Context c) {
++        String t = asset(c, MD5);
++        if (t == null) return null;
++        String id = apkLibId(c);
++        for (String l : t.split("\n")) { String[] w = l.trim().split("\\s+"); if (w.length >= 2 && w[0].equals("package")) return w[1].equals(id) && !id.isEmpty() ? t : null; }
++        return null;
++    }
++
++    /** sha256 of one of our pieces as the APK's manifest lists it (assets/sek/manifest.txt; SekSetup.installPieces checks every copy). */
++    static String pieceSha(Context c, String name) {
++        String m = asset(c, "sek/manifest.txt");
++        if (m == null) return "";
++        for (String l : m.split("\n")) { String[] w = l.trim().split("\\s+"); if (w.length == 2 && w[1].equals(name)) return w[0]; }
++        return "";
++    }
++
++    // ---- mt_fast ----
++    /** 1 or 0 for steam_stub.ini [engine] mt_fast, or -1: leave it (switch off or mt_fast_keep). */
++    static int mtFast(Context c) {
++        if (off(c) || new File(c.getFilesDir(), "sek/mt_fast_keep").exists()) return -1;
++        Map<String, String> m = SekAot.read(c);
++        String dc = SekSettings.get(c, SekAot.RUN_DRIVE_C, "");
++        boolean lib = !dc.isEmpty() && new File(dc, "sek/libsekaot.so").isFile();
++        boolean complete = lib && "built".equals(m.get("state")) && "phone".equals(m.get("source")) && !"1".equals(m.get("build_stage"))
++                && !"1".equals(m.get("needs_rebuild")) && !m.containsKey("pair_fail");
++        String id = installedLibId(m), dll = pieceSha(c, "libarm64ecfex.dll"), stub = pieceSha(c, "stub/steam_api64.dll");
++        boolean on = SekLibUpdate.mtFastAllowed(asset(c, TRIOS), id, complete, dll, stub);
++        SekLog.i("mt_fast=" + (on ? 1 : 0) + ": library " + (id.isEmpty() ? "?" : id) + (complete ? " complete" : lib ? " not complete" : " none")
++                + ", FEX DLL " + short8(dll) + ", stub " + short8(stub) + (on ? ": a listed trio" : ": not a listed trio"));
++        return on ? 1 : 0;
++    }
++    static String short8(String s) { return s == null || s.isEmpty() ? "?" : s.substring(0, Math.min(8, s.length())); }
++
++    // ---- an open build of another package ----
++    /** "resume", "drop" or null for the launcher's automatic resume. The package that began the build: build_tool, else (an earlier
++     *  version of the app) tool, the package that built stage 1. */
++    static String openBuild(Context c, Map<String, String> m) {
++        if (off(c)) return "resume";
++        String began = m.containsKey("build_tool") ? m.get("build_tool") : m.get("tool");
++        return SekLibUpdate.openBuild(m.get("build_stage"), m.get("rebuild_left"), began, SekAot.apkTool(c));
++    }
++
++    /** The old package's open build does not go on: its work folder goes (ours, app-private); a library in use stays. */
++    static void dropOldBuild(Context c, String sha) {
++        File work = new File(new File(SekPaths.dataDir(c), "aot-build"), sha);
++        boolean had = work.isDirectory();
++        SekAotBuildService.deleteTree(work);
++        Map<String, String> m = SekAot.read(c);
++        if (m.remove("rebuild_left") != null | m.remove("build_tool") != null) SekAot.write(c, m);
++        if (had) SekLog.i("AOT build: the open build of another recompiler package does not go on (its work folder removed); the library in use stays");
++    }
++
++    /** A stage-1 library of another package is installed for this exe: the new build runs in one stage over it. */
++    static boolean oldStage1(Context c, String sha, File driveC) {
++        if (off(c)) return false;
++        Map<String, String> m = SekAot.read(c);
++        return new File(driveC, "sek/libsekaot.so").isFile() && "built".equals(m.get("state")) && sha.equals(m.get("exe_sha256"))
++                && "1".equals(m.get("build_stage")) && !SekAot.apkTool(c).equals(m.get("tool"));
++    }
++
++    // ---- the first run on a new library ----
++    /** At a launch, before the game starts: a pending new library gets a run record (its end comes from gameEnded). */
++    static void noteLaunch(Context c, File driveC) {
++        if (off(c) || !read(new File(driveC, "sek/" + SekLibRollback.STATE)).startsWith("pending ")) { runFile = null; return; }
++        File f = new File(c.getFilesDir(), "sek/lib_run.txt");
++        try { SekSetup.writeText(f, "start " + System.currentTimeMillis() + "\n"); runFile = f; } catch (Exception e) { runFile = null; }
++    }
++
++    /** From SekExitLog.gameEnded: the end of a run that noteLaunch recorded. */
++    static void gameEnded(int status) {
++        File f = runFile;
++        runFile = null;
++        if (f == null) return;
++        String s = read(f);
++        if (!s.startsWith("start ") || s.contains("end ")) return;
++        try { SekSetup.writeText(f, s + "end " + System.currentTimeMillis() + " " + status + "\n"); } catch (Exception ignored) {}
++    }
++
++    /** At the next launch, before SekAot.noteRuntime keeps the status file: the run decides whether the new library stays. */
++    static void afterRun(Context c, File driveC) {
++        if (off(c)) return;
++        File sek = new File(driveC, "sek");
++        if (!read(new File(sek, SekLibRollback.STATE)).startsWith("pending ")) return;
++        File rf = new File(c.getFilesDir(), "sek/lib_run.txt");
++        long start = -1, end = -1; int status = -1;
++        for (String l : read(rf).split("\n")) {
++            String[] w = l.trim().split("\\s+");
++            try {
++                if (w.length >= 2 && w[0].equals("start")) start = Long.parseLong(w[1]);
++                if (w.length >= 3 && w[0].equals("end")) { end = Long.parseLong(w[1]); status = Integer.parseInt(w[2]); }
++            } catch (NumberFormatException ignored) {}
++        }
++        if (start < 0) return;   // no run on it yet
++        rf.delete();
++        String aot = read(new File(sek, "aot_status.txt"));
++        boolean fault = status == 174 || status == 175 || aot.contains("AOT: exception") || aot.contains("FRAME CLOBBERED");
++        boolean bad = fault || aot.contains(": not used") || (!aot.isEmpty() && !SekLibUpdate.firstStartGood(aot)) || aot.isEmpty();
++        long secs = end > 0 ? (end - start) / 1000 : -1;
++        if (!bad && secs < TITLE_S) {
++            File tries = new File(c.getFilesDir(), "sek/lib_undecided.txt");
++            int n = 1;
++            try { n = Integer.parseInt(read(tries).trim()) + 1; } catch (NumberFormatException ignored) {}
++            if (n < MAX_UNDECIDED) {
++                try { SekSetup.writeText(tries, n + "\n"); } catch (Exception ignored) {}
++                SekLog.i("library update: the run on the new library was short (" + (secs < 0 ? "no end recorded" : secs + " s") + ", no fault): decided at the next run (" + n + " of " + MAX_UNDECIDED + ")");
++                return;
++            }
++            tries.delete();
++            SekLog.w("library update: " + MAX_UNDECIDED + " short runs on the new library: the title counts as not reached");
++        }
++        new File(c.getFilesDir(), "sek/lib_undecided.txt").delete();
++        String res = SekLibRollback.afterStart(sek, aot, !fault && secs >= TITLE_S);
++        if (res == null) return;
++        Map<String, String> m = SekAot.read(c);
++        if ("ok".equals(res)) {
++            SekLog.i("library update: the new library proved itself (" + secs + " s, every function matched): the fallback removed");
++            m.remove("prev_tool"); m.remove("prev_build_stage"); m.remove("prev_lib_id"); m.remove("rolled_back");
++        } else {
++            SekLog.w("library update: " + res);
++            if (new File(sek, "libsekaot.so").isFile() && m.containsKey("prev_tool")) {   // the old library is back: its own values too
++                m.put("tool", m.get("prev_tool"));
++                String bs = m.get("prev_build_stage");
++                if (bs == null || bs.isEmpty()) m.remove("build_stage"); else m.put("build_stage", bs);
++                String pid = m.get("prev_lib_id");
++                if (pid == null || pid.isEmpty()) m.remove("lib_id"); else m.put("lib_id", pid);
++            }
++            m.remove("prev_tool"); m.remove("prev_build_stage"); m.remove("prev_lib_id");
++            m.put("rolled_back", res.replace('\n', ' '));
++        }
++        SekAot.write(c, m);
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -261,6 +261,8 @@ public final class SekSetup {
+         if (isRelease(ctx) && !new File(ctx.getFilesDir(), "sek/stub_log_on").exists()) kv.put("log", "0");
+         else if (logOnInstall) kv.put("log", "1");   // patch 0078: a test build's first start after an install or update (applyEnv)
+         else kv.putIfAbsent("log", "1");
++        int mf = SekLibWire.mtFast(ctx);   // 0081: mt_fast follows the library (a listed trio of a complete library, FEX DLL and stub)
++        if (mf >= 0) secs.computeIfAbsent("engine", k -> new LinkedHashMap<>()).put("mt_fast", String.valueOf(mf));
+         StringBuilder b = new StringBuilder();
+         for (Map.Entry<String, Map<String, String>> s : secs.entrySet()) {
+             if (b.length() > 0) b.append("\r\n");
+@@ -429,6 +431,9 @@ public final class SekSetup {
+                     if (ini.isFile()) { logOnInstall = true; writeStubIni(ini); SekLog.i("steam_stub.ini: log=1 (test build, first start of version " + vc + ")"); }
+                     setStamp("stublog", vc);
+                 } catch (IOException e) { SekLog.w("steam_stub.ini: " + e); } finally { logOnInstall = false; }
++            } else if (!SekLibWire.off(ctx)) {   // 0081: mt_fast is decided at every start (a release writes the ini at every start already)
++                File ini = new File(launchDir(c), "steam_stub.ini");
++                try { if (ini.isFile()) writeStubIni(ini); } catch (IOException e) { SekLog.w("steam_stub.ini: " + e); }
+             }
+         }
+         int gpu = adrenoClass();

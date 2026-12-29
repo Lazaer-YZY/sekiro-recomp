@@ -1,0 +1,491 @@
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index 84aa147..918a60f 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -3,6 +3,7 @@
+ #include "d3d11_context.h"
+ #include "d3d11_context_def.h"
+ #include "d3d11_context_imm.h"
++#include "d3d11_passlog.h"
+ 
+ namespace dxvk {
+ 
+@@ -256,6 +257,7 @@ namespace dxvk {
+     const D3D11_BOX*                        pSrcBox,
+           UINT                              CopyFlags) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("copysub", pDstResource, pSrcResource);
+ 
+     if (!pDstResource || !pSrcResource)
+       return;
+@@ -328,6 +330,7 @@ namespace dxvk {
+           ID3D11Resource*                   pDstResource,
+           ID3D11Resource*                   pSrcResource) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("copy", pDstResource, pSrcResource);
+ 
+     if (!pDstResource || !pSrcResource || (pDstResource == pSrcResource))
+       return;
+@@ -417,6 +420,7 @@ namespace dxvk {
+           ID3D11RenderTargetView*           pRenderTargetView,
+     const FLOAT                             ColorRGBA[4]) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("clear", pRenderTargetView ? static_cast<D3D11RenderTargetView*>(pRenderTargetView)->GetViewInfo().pResource : nullptr, nullptr);
+ 
+     auto rtv = static_cast<D3D11RenderTargetView*>(pRenderTargetView);
+ 
+@@ -442,6 +446,7 @@ namespace dxvk {
+           ID3D11UnorderedAccessView*        pUnorderedAccessView,
+     const UINT                              Values[4]) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("clearuav", pUnorderedAccessView ? static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView)->GetViewInfo().pResource : nullptr, nullptr);
+ 
+     if (!pUnorderedAccessView)
+       return;
+@@ -582,6 +587,7 @@ namespace dxvk {
+           ID3D11UnorderedAccessView*        pUnorderedAccessView,
+     const FLOAT                             Values[4]) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("clearuavf", pUnorderedAccessView ? static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView)->GetViewInfo().pResource : nullptr, nullptr);
+ 
+     auto uav = static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView);
+ 
+@@ -636,6 +642,7 @@ namespace dxvk {
+           FLOAT                             Depth,
+           UINT8                             Stencil) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("cleards", pDepthStencilView ? static_cast<D3D11DepthStencilView*>(pDepthStencilView)->GetViewInfo().pResource : nullptr, nullptr);
+ 
+     auto dsv = static_cast<D3D11DepthStencilView*>(pDepthStencilView);
+ 
+@@ -783,6 +790,7 @@ namespace dxvk {
+           UINT                              SrcSubresource,
+           DXGI_FORMAT                       Format) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogOp("resolve", pDstResource, pSrcResource);
+ 
+     bool isSameSubresource = pDstResource   == pSrcResource
+                           && DstSubresource == SrcSubresource;
+@@ -1067,6 +1075,7 @@ namespace dxvk {
+           ID3D11Buffer*   pBufferForArgs,
+           UINT            AlignedByteOffsetForArgs) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogDraw("drawind", 0u, 0u);
+     SetDrawBuffers(pBufferForArgs, nullptr);
+ 
+     if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDrawIndexedIndirectCommand)))
+@@ -1105,6 +1114,7 @@ namespace dxvk {
+           ID3D11Buffer*   pBufferForArgs,
+           UINT            AlignedByteOffsetForArgs) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogDraw("drawnd", 0u, 0u);
+     SetDrawBuffers(pBufferForArgs, nullptr);
+ 
+     if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDrawIndirectCommand)))
+@@ -1144,6 +1154,7 @@ namespace dxvk {
+           UINT            ThreadGroupCountY,
+           UINT            ThreadGroupCountZ) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogDispatch("dispatch", ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+ 
+     if (unlikely(!ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ))
+       return;
+@@ -1165,6 +1176,7 @@ namespace dxvk {
+           ID3D11Buffer*   pBufferForArgs,
+           UINT            AlignedByteOffsetForArgs) {
+     D3D10DeviceLock lock = LockContext();
++    if (unlikely(D3D11PassLog::active())) PassLogDispatch("dispatchind", 0u, 0u, 0u);
+     SetDrawBuffers(pBufferForArgs, nullptr);
+ 
+     if (!ValidateDrawBufferSize(pBufferForArgs, AlignedByteOffsetForArgs, sizeof(VkDispatchIndirectCommand)))
+@@ -3492,6 +3504,7 @@ namespace dxvk {
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::BatchDraw(
+     const VkDrawIndirectCommand&            draw) {
++    if (unlikely(D3D11PassLog::active())) PassLogDraw("draw", draw.vertexCount, draw.instanceCount);
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
+@@ -3517,6 +3530,7 @@ namespace dxvk {
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::BatchDrawIndexed(
+     const VkDrawIndexedIndirectCommand&     draw) {
++    if (unlikely(D3D11PassLog::active())) PassLogDraw("drawi", draw.indexCount, draw.instanceCount);
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
+@@ -5920,6 +5934,177 @@ namespace dxvk {
+     return cbState;
+   }
+ 
++  namespace {
++    void PlRes(std::string& s, ID3D11Resource* pResource, uint32_t mip) {
++      if (!pResource) { s += '-'; return; }
++      char b[128];
++      D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++      pResource->GetType(&dim);
++      if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
++        D3D11_BUFFER_DESC d = { };
++        static_cast<ID3D11Buffer*>(pResource)->GetDesc(&d);
++        std::snprintf(b, sizeof(b), "b%llx:%u", (unsigned long long)(uintptr_t)pResource, d.ByteWidth);
++        s += b;
++        return;
++      }
++      D3D11CommonTexture* tex = GetCommonTexture(pResource);
++      if (!tex) { s += '?'; return; }
++      const D3D11_COMMON_TEXTURE_DESC* d = tex->Desc();
++      int n = std::snprintf(b, sizeof(b), "t%llx:%ux%u:f%u", (unsigned long long)(uintptr_t)tex,
++        std::max(1u, d->Width >> mip), std::max(1u, d->Height >> mip), uint32_t(d->Format));
++      if (mip && n > 0 && n < int(sizeof(b)))
++        n += std::snprintf(b + n, sizeof(b) - n, ":m%u", mip);
++      if (d->ArraySize > 1 && n > 0 && n < int(sizeof(b)))
++        n += std::snprintf(b + n, sizeof(b) - n, ":a%u", d->ArraySize);
++      if (d->Depth > 1 && n > 0 && n < int(sizeof(b)))
++        n += std::snprintf(b + n, sizeof(b) - n, ":d%u", d->Depth);
++      if (d->SampleDesc.Count > 1 && n > 0 && n < int(sizeof(b)))
++        n += std::snprintf(b + n, sizeof(b) - n, ":s%u", d->SampleDesc.Count);
++      s += b;
++    }
++
++    template<typename V>
++    void PlView(std::string& s, V* pView) {
++      if (!pView) { s += '-'; return; }
++      const auto& vi = pView->GetViewInfo();
++      uint32_t mip = vi.Dimension != D3D11_RESOURCE_DIMENSION_BUFFER ? vi.Image.MinLevel : 0u;
++      PlRes(s, vi.pResource, mip);
++    }
++
++    template<typename V, typename D>
++    void PlViewFmt(std::string& s, V* pView) {
++      PlView(s, pView);
++      if (pView) {
++        D desc = { };
++        pView->GetDesc(&desc);
++        char b[16];
++        std::snprintf(b, sizeof(b), ":v%u", uint32_t(desc.Format));
++        s += b;
++      }
++    }
++
++    template<typename S>
++    void PlShader(std::string& s, const char* tag, S* pShader) {
++      if (!pShader) return;
++      s += tag;
++      s += pShader->GetCommonShader()->GetName();
++      s += ' ';
++    }
++
++    void PlHead(std::string& s, char type, bool deferred, const void* ctx, const char* kind) {
++      char b[96];
++      std::snprintf(b, sizeof(b), "%c\t%u\t%s%llx\t%s", type, D3D11PassLog::frame(),
++        deferred ? "d" : "i", (unsigned long long)(uintptr_t)ctx, kind);
++      s += b;
++    }
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::PassLogDraw(const char* Kind, UINT Count, UINT Instances) {
++    std::string s;
++    s.reserve(640);
++    PlHead(s, 'D', IsDeferred, this, Kind);
++    char b[128];
++    std::snprintf(b, sizeof(b), " %u x%u\t", Count, Instances);
++    s += b;
++    PlShader(s, "vs=", m_state.vs.ptr());
++    PlShader(s, "hs=", m_state.hs.ptr());
++    PlShader(s, "ds=", m_state.ds.ptr());
++    PlShader(s, "gs=", m_state.gs.ptr());
++    PlShader(s, "ps=", m_state.ps.ptr());
++    s += "\trt=";
++    for (uint32_t i = 0; i < m_state.om.maxRtv; i++) {
++      if (i) s += ',';
++      PlViewFmt<D3D11RenderTargetView, D3D11_RENDER_TARGET_VIEW_DESC>(s, m_state.om.rtvs[i].ptr());
++    }
++    s += "\tds=";
++    PlViewFmt<D3D11DepthStencilView, D3D11_DEPTH_STENCIL_VIEW_DESC>(s, m_state.om.dsv.ptr());
++    if (m_state.rs.numViewports) {
++      const auto& vp = m_state.rs.viewports[0];
++      std::snprintf(b, sizeof(b), "\tvp=%g,%g,%gx%g", vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height);
++      s += b;
++    }
++    if (m_state.rs.numScissors) {
++      const auto& sc = m_state.rs.scissors[0];
++      std::snprintf(b, sizeof(b), "\tsc=%d,%d,%d,%d", int(sc.left), int(sc.top), int(sc.right), int(sc.bottom));
++      s += b;
++    }
++    s += "\tsrv=";
++    const auto& srv = m_state.srv[DxbcProgramType::PixelShader];
++    for (uint32_t i = 0; i < srv.maxCount; i++) {
++      if (srv.views[i] == nullptr) continue;
++      std::snprintf(b, sizeof(b), "%u:", i);
++      s += b;
++      PlViewFmt<D3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC>(s, srv.views[i].ptr());
++      s += ' ';
++    }
++    if (m_state.om.maxUav > m_state.om.minUav) {
++      s += "\tuav=";
++      for (uint32_t i = m_state.om.minUav; i < m_state.om.maxUav; i++) {
++        if (m_state.om.uavs[i] == nullptr) continue;
++        std::snprintf(b, sizeof(b), "%u:", i);
++        s += b;
++        PlViewFmt<D3D11UnorderedAccessView, D3D11_UNORDERED_ACCESS_VIEW_DESC>(s, m_state.om.uavs[i].ptr());
++        s += ' ';
++      }
++    }
++    EmitCs([cLine = std::move(s)] (DxvkContext* ctx) { D3D11PassLog::write(cLine); });
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::PassLogDispatch(const char* Kind, UINT X, UINT Y, UINT Z) {
++    std::string s;
++    s.reserve(512);
++    PlHead(s, 'C', IsDeferred, this, Kind);
++    char b[96];
++    std::snprintf(b, sizeof(b), " %ux%ux%u\t", X, Y, Z);
++    s += b;
++    PlShader(s, "cs=", m_state.cs.ptr());
++    s += "\tsrv=";
++    const auto& srv = m_state.srv[DxbcProgramType::ComputeShader];
++    for (uint32_t i = 0; i < srv.maxCount; i++) {
++      if (srv.views[i] == nullptr) continue;
++      std::snprintf(b, sizeof(b), "%u:", i);
++      s += b;
++      PlViewFmt<D3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC>(s, srv.views[i].ptr());
++      s += ' ';
++    }
++    s += "\tuav=";
++    for (uint32_t i = 0; i < m_state.uav.maxCount; i++) {
++      if (m_state.uav.views[i] == nullptr) continue;
++      std::snprintf(b, sizeof(b), "%u:", i);
++      s += b;
++      PlViewFmt<D3D11UnorderedAccessView, D3D11_UNORDERED_ACCESS_VIEW_DESC>(s, m_state.uav.views[i].ptr());
++      s += ' ';
++    }
++    EmitCs([cLine = std::move(s)] (DxvkContext* ctx) { D3D11PassLog::write(cLine); });
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::PassLogOp(const char* Kind, ID3D11Resource* pDst, ID3D11Resource* pSrc) {
++    std::string s;
++    s.reserve(256);
++    PlHead(s, 'O', IsDeferred, this, Kind);
++    s += "\tdst=";
++    PlRes(s, pDst, 0u);
++    s += "\tsrc=";
++    PlRes(s, pSrc, 0u);
++    EmitCs([cLine = std::move(s)] (DxvkContext* ctx) { D3D11PassLog::write(cLine); });
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::PassLogPresent() {
++    if (!D3D11PassLog::active())
++      return;
++    std::string s;
++    PlHead(s, 'P', IsDeferred, this, "present");
++    EmitCs([cLine = std::move(s)] (DxvkContext* ctx) { D3D11PassLog::write(cLine); });
++  }
++
+   // Explicitly instantiate here
+   template class D3D11CommonContext<D3D11DeferredContext>;
+   template class D3D11CommonContext<D3D11ImmediateContext>;
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index c659337..8a31c20 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -781,6 +781,13 @@ namespace dxvk {
+             VkImageLayout             OldLayout,
+             VkImageLayout             NewLayout);
+ 
++
++    // Pass log (patches/dxvk/0002): one line per draw / dispatch / copy / clear while D3D11PassLog::active()
++    void PassLogDraw(const char* Kind, UINT Count, UINT Instances);
++    void PassLogDispatch(const char* Kind, UINT X, UINT Y, UINT Z);
++    void PassLogOp(const char* Kind, ID3D11Resource* pDst, ID3D11Resource* pSrc);
++    void PassLogPresent();
++
+   protected:
+ 
+     D3D11DeviceContextExt<ContextType>        m_contextExt;
+diff --git a/src/d3d11/d3d11_passlog.cpp b/src/d3d11/d3d11_passlog.cpp
+new file mode 100755
+index 0000000..c15b743
+--- /dev/null
++++ b/src/d3d11/d3d11_passlog.cpp
+@@ -0,0 +1,97 @@
++#include "d3d11_passlog.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++
++#include <windows.h>
++
++#include "../util/util_env.h"
++
++namespace dxvk {
++
++  std::atomic<bool>     D3D11PassLog::s_active = { false };
++  std::atomic<uint32_t> D3D11PassLog::s_frame  = { 0u };
++
++  namespace {
++    struct PassLogConfig {
++      std::string path;
++      std::string trigger;
++      uint32_t    frames = 2u;
++      uint32_t    left   = 0u;
++      FILE*       file   = nullptr;
++      std::mutex  mutex;
++    };
++
++    PassLogConfig& config() {
++      static PassLogConfig* s_cfg = [] {
++        auto* c = new PassLogConfig();
++        c->path = env::getEnvVar("DXVK_PASSLOG");
++        c->trigger = env::getEnvVar("DXVK_PASSLOG_TRIGGER");
++        if (c->trigger.empty() && !c->path.empty())
++          c->trigger = c->path + ".go";
++        std::string n = env::getEnvVar("DXVK_PASSLOG_FRAMES");
++        if (!n.empty())
++          c->frames = std::max(1, std::atoi(n.c_str()));
++        return c;
++      } ();
++      return *s_cfg;
++    }
++  }
++
++
++  bool D3D11PassLog::enabled() {
++    return !config().path.empty();
++  }
++
++
++  void D3D11PassLog::onPresent() {
++    uint32_t f = s_frame.fetch_add(1u, std::memory_order_relaxed) + 1u;
++
++    if (!enabled())
++      return;
++
++    auto& c = config();
++    std::lock_guard lock(c.mutex);
++
++    if (c.left) {
++      if (!--c.left) {
++        s_active.store(false, std::memory_order_relaxed);
++        if (c.file) {
++          std::fprintf(c.file, "# capture end at frame %u\n", f);
++          std::fflush(c.file);
++        }
++      }
++      return;
++    }
++
++    if (GetFileAttributesA(c.trigger.c_str()) == INVALID_FILE_ATTRIBUTES)
++      return;
++
++    DeleteFileA(c.trigger.c_str());
++
++    if (!c.file)
++      c.file = std::fopen(c.path.c_str(), "ab");
++
++    if (c.file) {
++      std::fprintf(c.file, "# capture start at frame %u, %u frames\n", f, c.frames);
++      std::fflush(c.file);
++    }
++
++    c.left = c.frames;
++    s_active.store(true, std::memory_order_relaxed);
++  }
++
++
++  void D3D11PassLog::write(const std::string& line) {
++    auto& c = config();
++    std::lock_guard lock(c.mutex);
++
++    if (!c.file)
++      return;
++
++    std::fwrite(line.data(), 1, line.size(), c.file);
++    std::fputc('\n', c.file);
++  }
++
++}
+diff --git a/src/d3d11/d3d11_passlog.h b/src/d3d11/d3d11_passlog.h
+new file mode 100755
+index 0000000..a42f72e
+--- /dev/null
++++ b/src/d3d11/d3d11_passlog.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++namespace dxvk {
++
++  /**
++   * \brief Pass log (Sekiro port, patches/dxvk/0002)
++   *
++   * Off unless DXVK_PASSLOG names an output file. Then, whenever the trigger file
++   * (DXVK_PASSLOG_TRIGGER, default "<output>.go") exists at a Present, the next
++   * DXVK_PASSLOG_FRAMES frames (default 2) are logged and the trigger is deleted:
++   * one line per draw, dispatch, copy, resolve and clear, with the render targets,
++   * depth target, viewport, shaders and the bound SRVs / UAVs (image id, size,
++   * DXGI format). Lines are written from the CS thread in submission order, so
++   * deferred-context command lists appear where they are executed.
++   */
++  struct D3D11PassLog {
++    static bool enabled();                 ///< DXVK_PASSLOG set
++    static bool active() {                 ///< capturing now
++      return s_active.load(std::memory_order_relaxed);
++    }
++    static void onPresent();               ///< API thread, once per Present
++    static uint32_t frame() { return s_frame.load(std::memory_order_relaxed); }
++    static void write(const std::string& line);   ///< CS thread
++
++    static std::atomic<bool>     s_active;
++    static std::atomic<uint32_t> s_frame;
++  };
++
++}
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 0b963ae..d8eadeb 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1,6 +1,7 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+ #include "d3d11_swapchain.h"
++#include "d3d11_passlog.h"
+ 
+ #include "../dxvk/dxvk_latency_builtin.h"
+ 
+@@ -270,6 +271,12 @@ namespace dxvk {
+       return hr;
+     }
+ 
++    if (unlikely(D3D11PassLog::enabled())) {
++      auto plContext = m_parent->GetContext();
++      { auto plLock = plContext->LockContext(); plContext->PassLogPresent(); }
++      D3D11PassLog::onPresent();
++    }
++
+     try {
+       hr = PresentImage(SyncInterval);
+     } catch (const DxvkError& e) {
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 20bec08..47e767b 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -44,6 +44,7 @@ d3d11_src = [
+   'd3d11_main.cpp',
+   'd3d11_on_12.cpp',
+   'd3d11_options.cpp',
++  'd3d11_passlog.cpp',
+   'd3d11_query.cpp',
+   'd3d11_rasterizer.cpp',
+   'd3d11_resource.cpp',

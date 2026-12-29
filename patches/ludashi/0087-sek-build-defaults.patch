@@ -1,0 +1,187 @@
+Sekiro port (0087, 2026-12-27; test6 / 0.2.4, needs 0081 and 0085): defaults chosen when the APK is built, each its own switch,
+none without assets/sek/defaults.txt (the app then does what test5 does). Written by tools/android/sek_app_assets.sh from SEK_DEFAULTS:
+- ntspin=1: SEK_NTSPIN=1 in the game's environment at every start (the FEX DLL 360fda38's lock fix); files/sek/ntspin_off turns it off.
+  With the default the app owns SEK_NTSPIN (a value a test script put into the container is replaced by the app's decision).
+- mt_uiwait=1: [engine] mt_uiwait=1 in steam_stub.ini whenever the app writes it (the stub's repair of the game's menu race);
+  files/sek/mt_uiwait_keep leaves the ini's value alone.
+- pipes_low=adreno6|all with assets/sek/pipes_low.skp (SEK_PIPE_LIST_LOW): SekMenuLaunch (menu sources) takes the Low list when the
+  GraphicsConfig.xml just written has ShadowQuality DISABLE, the environment's list is C:\sek\pipes.skp and the GPU is in scope
+ ; each list keeps its own guard (pipes_guard.txt, pipes_low_guard.txt).
+The decisions are pure functions in SekDefaults, tested on the PC (tools/menu_test/defaults).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+index 726a928..516b792 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -87,9 +87,10 @@ public final class SekSetup {
+             if (line.isEmpty() || line.startsWith("#")) continue;
+             String[] t = line.split("\\s+", 2);   // sha256 path
+             File out = new File(dst, t[1]);
+-            // patch 0070: a new pipeline list starts with a fresh guard (the guard counts starts that ended while the old list compiled)
+-            if (t[1].equals("pipes.skp") && out.isFile() && !sha256(out).equals(t[0])) {
+-                File guard = new File(dst, "pipes_guard.txt");
++            // patch 0070: a new pipeline list starts with a fresh guard (the guard counts starts that ended while the old list compiled);
++            // patch 0087: each list its own guard (pipes.skp: pipes_guard.txt, pipes_low.skp: pipes_low_guard.txt)
++            if ((t[1].equals("pipes.skp") || t[1].equals("pipes_low.skp")) && out.isFile() && !sha256(out).equals(t[0])) {
++                File guard = new File(dst, t[1].replace(".skp", "_guard.txt"));
+                 if (guard.isFile() && guard.delete()) SekLog.i("pipeline list changed: its guard file reset");
+             }
+             copyAsset(ASSETS + "/" + t[1], out);
+@@ -264,6 +265,8 @@ public final class SekSetup {
+         else kv.putIfAbsent("log", "1");
+         int mf = SekLibWire.mtFast(ctx);   // 0081: mt_fast follows the library (a listed trio of a complete library, FEX DLL and stub)
+         if (mf >= 0) secs.computeIfAbsent("engine", k -> new LinkedHashMap<>()).put("mt_fast", String.valueOf(mf));
++        // patch 0087: the menu race's repair, only when this build has the default (no [engine] section is made otherwise)
++        if ("1".equals(SekDefaults.load(ctx).get("mt_uiwait"))) SekDefaults.applyUiWait(ctx, secs.computeIfAbsent("engine", k -> new LinkedHashMap<>()));
+         StringBuilder b = new StringBuilder();
+         for (Map.Entry<String, Map<String, String>> s : secs.entrySet()) {
+             if (b.length() > 0) b.append("\r\n");
+@@ -446,6 +449,7 @@ public final class SekSetup {
+             mergeTuDebug(env, adreno6 ? Arrays.asList("noubwc", "syncdraw") : new ArrayList<>());
+         }
+         applyPipelineList(c, env, stockDxvk, gpu);
++        SekDefaults.applyNtSpin(ctx, env);   // patch 0087: only when this build has the default (assets/sek/defaults.txt)
+         c.setEnvVars(String.join(" ", env));
+         c.saveData();
+         SekLog.i("container " + c.id + " env: " + c.getEnvVars());
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekDefaults.java b/app/src/main/java/com/sekirorecomp/app/SekDefaults.java
+new file mode 100644
+index 0000000..a60ff10
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekDefaults.java
+@@ -0,0 +1,135 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++
++import java.io.File;
++import java.io.InputStream;
++import java.io.ByteArrayOutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * Patch 0087 (2026-12-27, test6 / 0.2.4): defaults chosen when the APK is built, each one its own switch.
++ * assets/sek/defaults.txt (written by tools/android/sek_app_assets.sh from SEK_DEFAULTS; no file = none of them, the app as in test5):
++ *   ntspin=1         the FEX DLL's lock fix (SEK_NTSPIN=1 in the game's environment) at every start; files/sek/ntspin_off turns it off.
++ *                    With this default the app owns SEK_NTSPIN: whatever the container held is replaced by its own decision.
++ *   mt_uiwait=1      the stub's repair of the game's menu race ([engine] mt_uiwait=1 in steam_stub.ini) at every write of the ini;
++ *                    files/sek/mt_uiwait_keep leaves the ini's value as it is (tests).
++ *   pipes_low=adreno6|all
++ *                    which phones may take the shader list for Low (assets/sek/pipes_low.skp, when the build packed one): only when
++ *                    the GraphicsConfig.xml just written has shadows off, and
++ *                    with adreno6 only on an Adreno 6xx (the only GPU it was measured on). Without the key: adreno6.
++ * The files under files/sek/ can only be made with run-as on a debuggable build: a player never has them.
++ */
++public final class SekDefaults {
++    private SekDefaults() {}
++
++    private static Map<String, String> cache;
++
++    /** key=value lines; # comments and blank lines skipped; keys in lower case. */
++    public static Map<String, String> parse(String text) {
++        Map<String, String> m = new LinkedHashMap<>();
++        if (text == null) return m;
++        for (String line : text.split("\r?\n")) {
++            String t = line.trim();
++            if (t.isEmpty() || t.startsWith("#")) continue;
++            int e = t.indexOf('=');
++            if (e <= 0) continue;
++            m.put(t.substring(0, e).trim().toLowerCase(Locale.ROOT), t.substring(e + 1).trim());
++        }
++        return m;
++    }
++
++    public static synchronized Map<String, String> load(Context ctx) {
++        if (cache != null) return cache;
++        String text = null;
++        try (InputStream in = ctx.getAssets().open("sek/defaults.txt")) {
++            ByteArrayOutputStream o = new ByteArrayOutputStream();
++            byte[] b = new byte[4096];
++            int n;
++            while ((n = in.read(b)) > 0) o.write(b, 0, n);
++            text = new String(o.toByteArray(), StandardCharsets.UTF_8);
++        } catch (Exception e) {
++            // no file: no defaults (the app as in test5)
++        }
++        cache = parse(text);
++        if (!cache.isEmpty()) SekLog.i("build defaults (assets/sek/defaults.txt): " + cache);
++        return cache;
++    }
++
++    static boolean flag(Context ctx, String name) { return new File(ctx.getFilesDir(), "sek/" + name).exists(); }
++
++    // ---- NTSPIN ----
++
++    /** The game's environment for this start, changed in place. Returns the log line, or null when this build has no default
++     *  (then the environment is not touched at all: test scripts set SEK_NTSPIN themselves, as with test5). */
++    public static String applyNtSpin(List<String> env, boolean defaultOn, boolean offFile) {
++        if (!defaultOn) return null;
++        String had = null;
++        for (String e : env) if (e.startsWith("SEK_NTSPIN=")) had = e;
++        env.removeIf(e -> e.startsWith("SEK_NTSPIN="));
++        if (offFile) return "NTSPIN: off (files/sek/ntspin_off)" + (had != null ? ", " + had + " removed" : "");
++        env.add("SEK_NTSPIN=1");
++        return "NTSPIN: on (the build's default; files/sek/ntspin_off turns it off)";
++    }
++
++    public static void applyNtSpin(Context ctx, List<String> env) {
++        String line = applyNtSpin(env, "1".equals(load(ctx).get("ntspin")), flag(ctx, "ntspin_off"));
++        if (line != null) SekLog.i(line);
++    }
++
++    // ---- mt_uiwait ----
++
++    /** The ini's [engine] section, changed in place. Returns the log line, or null when nothing is decided. */
++    public static String applyUiWait(Map<String, String> engine, boolean defaultOn, boolean keepFile) {
++        if (!defaultOn) return null;
++        if (keepFile) return "mt_uiwait: left as it is (files/sek/mt_uiwait_keep): " + engine.get("mt_uiwait");
++        String old = engine.put("mt_uiwait", "1");
++        return "1".equals(old) ? null : "mt_uiwait=1 (the build's default" + (old != null ? ", was " + old : "") + ")";
++    }
++
++    public static void applyUiWait(Context ctx, Map<String, String> engine) {
++        String line = applyUiWait(engine, "1".equals(load(ctx).get("mt_uiwait")), flag(ctx, "mt_uiwait_keep"));
++        if (line != null) SekLog.i(line);
++    }
++
++    // ---- the shader list for Low ----
++
++    /** 6, 7 or 8 for Adreno 6xx, 7xx, 8xx; 0 otherwise (the same reading as SekSetup.adrenoClass). */
++    public static int adrenoClass(String renderer) {
++        Matcher m = Pattern.compile("Adreno \\(TM\\) ([678])\\d\\d").matcher(renderer == null ? "" : renderer);
++        return m.find() ? m.group(1).charAt(0) - '0' : 0;
++    }
++
++    /** True when this start takes pipes_low.skp: the list is ours (the env names C:\sek\pipes.skp), the build packed the Low list
++     *  and it is in C:\sek, shadows are off in the GraphicsConfig.xml just written, and the GPU is in the build's scope. */
++    public static boolean lowList(String prebuild, boolean lowPresent, String writtenShadowQuality, String scope, int gpu) {
++        if (!"C:\\sek\\pipes.skp".equals(prebuild) || !lowPresent) return false;
++        if (!"DISABLE".equals(writtenShadowQuality)) return false;
++        if ("all".equals(scope)) return true;
++        return gpu == 6;   // "adreno6", or no key: only where it was measured
++    }
++
++    /** Whether the app's manifest names pipes_low.skp (this version packed it, not a file an older one left). */
++    public static boolean lowPacked(Context ctx) {
++        try (InputStream in = ctx.getAssets().open("sek/manifest.txt")) {
++            ByteArrayOutputStream o = new ByteArrayOutputStream();
++            byte[] b = new byte[4096];
++            int n;
++            while ((n = in.read(b)) > 0) o.write(b, 0, n);
++            return (new String(o.toByteArray(), StandardCharsets.UTF_8) + "\n").contains(" pipes_low.skp\n");
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    public static String scope(Context ctx) {
++        String s = load(ctx).get("pipes_low");
++        return s == null ? "adreno6" : s;
++    }
++}

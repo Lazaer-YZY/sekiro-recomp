@@ -1,0 +1,50 @@
+diff --git a/app/src/main/java/com/winlator/cmod/core/PreloaderDialog.java b/app/src/main/java/com/winlator/cmod/core/PreloaderDialog.java
+index 882b2d4..a7ccba5 100644
+--- a/app/src/main/java/com/winlator/cmod/core/PreloaderDialog.java
++++ b/app/src/main/java/com/winlator/cmod/core/PreloaderDialog.java
+@@ -137,7 +137,8 @@ public class PreloaderDialog {
+         TextView launchStatus = dialog.findViewById(R.id.LaunchStatus);
+         LinearProgressIndicator launchProgress = dialog.findViewById(R.id.LaunchProgress);
+ 
+-        root.setBackgroundColor(WinlatorLegacyTheme.background(activity));
++        // Sekiro port: plain black behind our text and bar (no theme colour)
++        root.setBackgroundColor(Color.BLACK);
+         loadingPanel.setVisibility(View.GONE);
+         launchInfo.setVisibility(View.VISIBLE);
+         launchProgress.setVisibility(View.VISIBLE);
+@@ -148,29 +149,13 @@ public class PreloaderDialog {
+         launchTitle.setText(launchTitleText);
+         launchStatus.setText(textResId);
+ 
++        // Sekiro port: no artwork and no TheGamesDB lookup. Upstream searched TheGamesDB by the shortcut's name
++        // ("sek_run") and showed whatever banner came back (an unrelated game's picture), over the network.
+         releaseArtwork();
+-        File userArtwork = getLaunchUserArtworkFile();
+-        boolean hasUserArtwork = isUsableImageFile(userArtwork);
+-        File banner = getLaunchBannerFile();
+-        boolean hasBanner = isUsableImageFile(banner);
+-        File artwork = hasUserArtwork ? userArtwork
+-                : hasBanner ? banner : getLaunchCoverFile();
+-        if (isUsableImageFile(artwork)) artworkBitmap = decodeArtwork(artwork);
+-
+-        boolean hasArtwork = artworkBitmap != null;
+-        if (hasArtwork) {
+-            artworkView.setImageBitmap(artworkBitmap);
+-            artworkView.setVisibility(View.VISIBLE);
+-        } else {
+-            artworkView.setImageDrawable(null);
+-            artworkView.setVisibility(View.GONE);
+-        }
+-        launchScrim.setVisibility(hasArtwork ? View.VISIBLE : View.GONE);
+-        applyLaunchTextColors(hasArtwork);
+-
+-        if (!hasUserArtwork && !hasBanner && banner != null) {
+-            requestTheGamesDbBanner(launchTitleText, banner);
+-        }
++        artworkView.setImageDrawable(null);
++        artworkView.setVisibility(View.GONE);
++        launchScrim.setVisibility(View.GONE);
++        applyLaunchTextColors(true); // white text, as over artwork
+     }
+ 
+     private int withAlpha(int color, int alpha) {

@@ -1,0 +1,56 @@
+# our AOB patterns (main-thread and task-schedule levers, tools/steamstub/sek_engine_main.c; our notes).
+# Same format and rule as patterns.txt: <name> <feature> <bytes>, ?? = any byte; exactly one match in the exe's executable
+# sections, or the feature stays off (logged). Generated into out/steamstub/patterns_engine_main_gen.h (k_<name>_pat[]).
+#
+# mt_phase: the FD4 task executor's lane loop, where a lane first sees a new phase (rva 0x267ac7a in 1.06): mov edi,ebx;
+#   mov [rbp+50h],ebx; xor r14d,r14d (8 bytes, moved to a trampoline), then the phase table's group lookup (r9 = the schedule:
+#   +8 phase count, +10h table of 6 lanes x {group, mode} a phase, +18h phase, +1Ch state). r12d = lane (0 = main), ebx = phase.
+mt_phase mt_census 8B FB 89 5D 50 45 33 F6 49 8B 51 10 48 85 D2 74 ?? 41 83 FC 05 77 ?? 83 FB FF 7E ?? 41 3B 59 08 7D ?? 48 8D 0C 5B 49 8D 04 4B 44 8B 34 C2
+# mt_arrive: the same loop after a lane ran its share: arrive(schedule, &phase, lane). +0Ch: rel32 of the call (next insn +10h).
+mt_arrive mt_census 45 8B C4 48 8D 55 50 49 8B 4D 10 E8 ?? ?? ?? ?? E9 ?? ?? ?? ?? 49 8D 4F 48
+# mt_leave: the wait at the end of the schedule: spins until every lane has left (rva 0x2654bd0): push rsi; sub rsp,20h (6 bytes).
+mt_leave mt_census 40 56 48 83 EC 20 80 79 30 00 48 8B F1 0F 84 ?? ?? ?? ?? 48 89 5C 24 38 48 89 6C 24 40 48 89 7C 24 48 48 8B 79 20 48 2B 79 18 48 C1 FF 04 33 ED
+# mt_run1: runs one task and counts it per lane. +14h: rip disp32 of the counters' global (next insn +18h): count = [[g] + lane*14h + 44h].
+mt_run1 mt_census 48 C7 44 24 20 FE FF FF FF 48 89 5C 24 50 49 63 F9 48 8B 1D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 44 24 28 F3 0F 10 05
+# mt_lane: entry of the lane loop itself, lane_run(runner, int *lane) (rva 0x267abd0; reached only through a vtable): mov [rsp+8],rcx (5 bytes,
+#   moved) ... The calls inside it are read at fixed offsets from here and each is checked for its opcode first (sek_engine_main.c).
+mt_lane mt_fast 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 60 48 C7 45 C8 FE FF FF FF 48 89 9C 24 A8 00 00 00 4C 8B E9 44 8B 41 18 41 83 F8 FF 7E 0E 48 8B 41 10 44 39 40 18 0F 8F
+# mt_pump: the frame's message pump (rva 0x2608920, called once a frame by the main loop): PeekMessageW, and while it finds one GetMessageW,
+#   TranslateMessage, DispatchMessageW, PeekMessageW. +34h: the first PeekMessageW call (FF 15 rel32, 6 bytes). Nothing found = return 1.
+mt_pump mt_pump 4C 8B DC 53 48 83 EC 60 33 C0 49 8D 4B C8 33 DB 49 89 43 C8 45 33 C9 49 89 43 D0 45 33 C0 49 89 43 D8 33 D2 49 89 43 E0 49 89 43 E8 49 89 43 F0 89 5C 24 20 FF 15 ?? ?? ?? ?? 85 C0 74 4A 66 90 45 33 C9 48 8D 4C 24 30
+# mt_timer: the main loop's frame timer (rva 0x11ab400, one argument), called once a frame outside the schedule; it may wait for the next frame time. Entry: mov rax,rsp; push rbp; push rbx
+#   (5 bytes, moved). Logging only.
+mt_timer mt_outer 48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 A1 48 81 EC C8 00 00 00 48 C7 44 24 20 FE FF FF FF 0F 29 70 A8
+# fx_update: the effects' update once a frame, GXFfxSceneCtrl::v8(this, float seconds) (rva 0x3ee030; our notes). Entry: push rbx (40 53); sub rsp,30h (6 bytes, moved). +12h: rel32 of a call.
+fx_update fx_half 40 53 48 83 EC 30 0F 29 74 24 20 48 8B D9 0F 28 F1 E8 ?? ?? ?? ?? 48 8B 43 28 48 85 C0 74 1E 48 8B 53 18 48 85 D2 74 15 48 8B 88 60 01 00 00
+# mt_hbu / mt_hbg: a character's two behaviour tasks (Havok): update(float dt, context, character, listener) (rva 0x13a73c0) and generate (rva 0x13775f0).
+#   Both entries start with mov [rsp+8],rbx (5 bytes, moved). Logging only.
+mt_hbu mt_census 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 8B 0D ?? ?? ?? ?? 49 8B E9 0F 29 74 24 20 49 8B F8 0F 28 F0 4C 8B F2 FF 15
+mt_hbg mt_census 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 81 EC 80 00 00 00 48 8B F9 41 0F B6 F1 8B 0D ?? ?? ?? ?? 49 8B E8 4C 8B F2 FF 15
+# mt_ev: SprjEmkConditionGroup::evaluate(group, a, b) (rva 0x65c480): for (t = [group+10h]; t; t = [t+8]) t->vt[1](t, a, b). Runs every test of the group, with no
+#   early exit; the group's answer is combined later from [t+10h] bit 0 and [t+18h] bits 0-1 (AND for ids >= 0, OR for negative ids at [group+8]). Entry: mov [rsp+8],rbx.
+mt_ev mt_census 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 59 10 49 8B F8 48 8B F2 48 85 DB 74 1A 66 90 48 8B 03 4C 8B C7 48 8B D6 48 8B CB FF 50 08 48 8B 5B 08 48 85 DB 75 E8 48 8B 5C 24 30 48 8B 74 24 38 48 83 C4 20 5F C3
+# mt_level0: Scaleform AS3 "find a value by path" (rva 0x203e950; rdi = the path): the search of every loaded class file for a class of that name, before the
+#   path is taken apart. +1Bh: its call (rva 0x203eb2c), search(out, vm, list, name, domain). The menu asks for "_level0" (= the movie's root) with every handle.
+mt_level0 mt_level0 49 8B 95 88 00 00 00 4C 8D 4D 60 48 8D 4D 30 48 89 44 24 20 4C 8D 82 E8 00 00 00 E8 ?? ?? ?? ?? F6 45 40 1F 0F 84 ?? ?? ?? ?? 48 8B 4D 30 48 83 F9 01 0F 84 ?? ?? ?? ??
+# mt_run2: the lane loop's own copy of "run one task" for a shared queue (rva 0x267ae10): mov rcx,[rbp-28h]; lea rdx,[rbp-18h] (8 bytes, moved): the task's three
+#   pointers are at [rbp-30h], r14d = group, r12d = lane. +20h: the task is done: inc [rbx+rsi*4+44h]; lea rdx,[rbp-30h] (8 bytes, moved). For mt_check (logging only).
+mt_run2 mt_check 48 8B 4D D8 48 8D 55 E8 48 85 C9 74 08 48 8B 01 FF 50 08 EB 0B 48 8B 4D D0 48 8B 01 FF 50 10 90 FF 44 B3 44 48 8D 55 D0
+# mt_text_*: Scaleform's list of drawn texts, for mt_textlock (our notes, "The crash at a quit to the title"). A text entry: +8 / +10h links,
+#   +18h its text manager, +20h flags (2 = used in this frame, 4 = older). The manager: +1040h / +1050h the two lists, +1070h its queue object (+10h: a pointer to a critical section).
+# mt_text_rm: take an entry out and tear it down (rva 0x21f0a50): mov [rsp+8],rbx; push rdi (6 bytes, moved).
+mt_text_rm mt_textlock 48 89 5C 24 08 57 48 83 EC 20 48 8B D9 8B 49 20 F6 C1 06 74 44 83 E1 FD 8B C1 89 4B 20 24 06 3C 04
+# mt_text_add: put an entry in the first list unless it is in one (rva 0x21f0d90): mov eax,[rcx+20h]; test al,6 (5 bytes, moved; the jump after them uses the flags).
+mt_text_add mt_textlock 8B 41 20 A8 06 75 ?? 48 8B 51 18 83 C8 02 89 41 20 48 8B 82 40 10 00 00
+# mt_text_pass: the clean-up of the second list (rva 0x2179e50): mov [rsp+10h],rbx (5 bytes, moved).
+mt_text_pass mt_textlock 48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 20 48 8B 99 58 10 00 00 33 C0
+# mt_text_move: first list into the second (rva 0x2179da0): mov [rsp+10h],rbx (5 bytes, moved).
+mt_text_move mt_textlock 48 89 5C 24 10 48 89 6C 24 18 56 41 56 41 57 48 83 EC 20 48 8B 99 48 10 00 00
+# mt_text_run: the queue object's run (rva 0x21fd600): takes the lock at +10h, then calls the two above for the manager at +68h. mov [rsp+18h],rbx (5 bytes, moved): our take with the time limit comes first.
+mt_text_run mt_textlock 48 89 5C 24 18 56 57 41 56 48 83 EC 20 4C 8B F1 48 83 C1 10 E8 ?? ?? ?? ?? 49 8B 7E 58 49 8D 76 50 48 3B FE 74 ?? 48 89 6C 24 40 4C 89 7C 24 48 45 32 FF 49 8B 4E 68
+# mt_text_q: the manager's call of it (rva 0x21798f0): the queue is at manager+1070h. Not patched: only checked. +44h: jmp rel32 to mt_text_run.
+mt_text_q mt_textlock 40 53 48 83 EC 20 48 83 B9 70 10 00 00 00 48 8B D9 75 ?? 48 8B 49 60 48 85 C9 74 ?? 48 8B 01 FF 50 30 84 C0 74 ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B 8B 70 10 00 00 48 85 C9 0F 95 C0 84 C0 74 ?? 48 83 C4 20 5B E9
+# mt_ui_draw: the end of the frame's draw step (function 0xf7d2a0, phase 100), where the drawn and the undrawn frame meet again (rva 0xf7d478): mov rcx,[object]; test; je; call <an empty function>. +12: that call, redirected.
+mt_ui_draw mt_uiwait 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 05 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 19
+# mt_ui_wait: how the game itself waits for its menu job on the way to drawing (rva 0x10fd69c): call <getter of the job's object>; lock; wait; let go; unlock. Not patched: the five functions are taken from its calls.
+mt_ui_wait mt_uiwait 4C 8B F1 E8 ?? ?? ?? ?? 83 CA FF 48 8B D8 48 8D 48 10 E8 ?? ?? ?? ?? 83 CA FF 48 8D 4B 08 E8 ?? ?? ?? ?? 33 D2 48 8D 4B 08 E8 ?? ?? ?? ?? 48 8D 4B 10 E8 ?? ?? ?? ?? 48 8B 0D

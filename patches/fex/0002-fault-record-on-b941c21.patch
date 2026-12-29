@@ -1,0 +1,570 @@
+diff --git a/Source/Windows/ARM64EC/Aot.cpp b/Source/Windows/ARM64EC/Aot.cpp
+index 60a71dc5..d1eec275 100644
+--- a/Source/Windows/ARM64EC/Aot.cpp
++++ b/Source/Windows/ARM64EC/Aot.cpp
+@@ -33,11 +33,15 @@
+ #include <cstring>
+ 
+ #include "Aot.h"
++#include "sek_fault_record.h"
+ 
+ extern "C" char** _environ;
++extern "C" __declspec(dllimport) NTSTATUS WINAPI NtFlushBuffersFile(HANDLE, PIO_STATUS_BLOCK);
+ 
+ namespace FEX::Windows::Aot {
+ void Report();
++void ClobberRecord(const FEXCore::Core::CPUState* S, const char* First);  // with FatalUnitException
++void FindWineOutput();
+ namespace {
+ using UnitFn = void (*)(FEXCore::Core::CPUState*);
+ struct Unit {
+@@ -328,9 +332,11 @@ using FEXCore::Core::CPUState;
+ // at sp + 168 no longer matches): its host registers and return address are gone. Logged, then the process ends.
+ extern "C" void AotFrameClobbered(CPUState* S, uint64_t Record, uint64_t Seen) {
+   const auto* R = reinterpret_cast<const uint64_t*>(Record);
+-  Log("AOT: FRAME CLOBBERED: record %#llx {rip %#llx rsp %#llx label %#llx prev %#llx}, saved state %#llx, guest rsp %#llx",
++  char L[512];
++  snprintf(L, sizeof(L), "AOT: FRAME CLOBBERED: record %#llx {rip %#llx rsp %#llx label %#llx prev %#llx}, saved state %#llx, guest rsp %#llx",
+       (unsigned long long)Record, (unsigned long long)R[0], (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[3],
+       (unsigned long long)Seen, (unsigned long long)S->gregs[4]);
++  ClobberRecord(S, L);
+   Report();
+   NtTerminateProcess(NtCurrentProcess(), 0xAE);
+ }
+@@ -2598,6 +2604,7 @@ void Init(FEXCore::Context::Context* CTX, uint64_t MainImageBase) {
+     return;
+   }
+   LibBase = reinterpret_cast<uint64_t>(L.Base);
++  FindWineOutput();
+   LoadTid = CurrentTid();
+   FEXCore::Aot::Lookup = &Lookup;
+   Log("AOT: resume entries %s", HasResume ? "on" : "off");
+@@ -3306,23 +3313,161 @@ void ReportUnalignedSites(unsigned Max) {
+   }
+ }
+ 
+-void FatalUnitException(uint32_t Code, uint64_t FaultAddress, uint64_t Pc, const uint64_t* X, uint64_t Sp) {
+-  // The unit holding Pc: the one with the highest entry address not above it.
+-  uint64_t BestFn = 0, BestVaddr = 0;
++// ---- The record of a fatal fault in unit code, and of a damaged native-call frame ----
++namespace {
++std::atomic<uint32_t> RecordTid {};  // the thread that writes the record; the first one wins
++void (*WineOut)(const char*) {};     // ntdll's __wine_dbg_output: Wine's output, also with WINEDEBUG=-all
++char DefaultStatus[] = "C:\\sek\\aot_status.txt";
++
++void FlushLog() {
++  if (LogFile != INVALID_HANDLE_VALUE) {
++    IO_STATUS_BLOCK Io {};
++    NtFlushBuffersFile(LogFile, &Io);  // FEX's own FlushFileBuffers is not implemented
++  }
++}
++void RecordLine(const char* L) {
++  Log("%s", L);
++}
++SekFault::Range QueryRange(uint64_t A) {
++  MEMORY_BASIC_INFORMATION M {};
++  if (!VirtualQuery(reinterpret_cast<const void*>(A), &M, sizeof(M))) {
++    return {A & ~0xfffull, (A & ~0xfffull) + 0x1000, false, "not known to Windows"};
++  }
++  const uint64_t S = reinterpret_cast<uint64_t>(M.BaseAddress);
++  const DWORD P = M.Protect & 0xff;
++  const bool Guard = M.Protect & PAGE_GUARD;
++  const bool R = M.State == MEM_COMMIT && !Guard &&
++                 (P == PAGE_READONLY || P == PAGE_READWRITE || P == PAGE_WRITECOPY || P == PAGE_EXECUTE_READ || P == PAGE_EXECUTE_READWRITE || P == PAGE_EXECUTE_WRITECOPY);
++  const char* Name = M.State == MEM_FREE    ? "free memory" :
++                     M.State == MEM_RESERVE ? "reserved memory" :
++                     Guard                  ? "a guard page" :
++                     !R                     ? "memory without read access" :
++                     P == PAGE_READONLY || P == PAGE_EXECUTE_READ ? "read-only memory" :
++                                                                    "writable memory";
++  return {S, S + M.RegionSize, R, Name};
++}
++// The unit whose code starts closest below each pc: memory entries, register bodies and resume entries. One pass over the tables, no allocation (UnitIndexAt sorts
++// into fresh memory, which a dying process may not have). Code the linker keeps apart from its unit (cold parts) gets a neighbour's name: lib+ is exact, the unit is a hint.
++void UnitsFor(const uint64_t* Pc, uint64_t* Rva, uint64_t* Start, uint64_t* End, unsigned N) {
++  for (unsigned k = 0; k < N; ++k) {
++    Rva[k] = Start[k] = End[k] = 0;
++  }
++  auto Take = [&](uint64_t Fn, uint64_t i) {
++    for (unsigned k = 0; k < N; ++k) {
++      if (Fn <= Pc[k] && Fn > Start[k]) {
++        Start[k] = Fn;
++        Rva[k] = Units[i].vaddr;
++        End[k] = UnitEnd ? UnitEnd[i] : 0;
++      }
++    }
++  };
+   for (uint64_t i = 0; i < UnitCount; ++i) {
+-    const uint64_t Fn = reinterpret_cast<uint64_t>(Units[i].fn);
+-    if (Fn <= Pc && Fn > BestFn) {
+-      BestFn = Fn;
+-      BestVaddr = Units[i].vaddr;
++    Take(reinterpret_cast<uint64_t>(Units[i].fn), i);
++    if (SekRt.Ifn) {
++      Take(reinterpret_cast<uint64_t>(&SekRt.Ifn[i]) + SekRt.Ifn[i], i);
++    }
++    if (ResumeTbl) {
++      Take(reinterpret_cast<uint64_t>(&ResumeTbl[i]) + ResumeTbl[i], i);
+     }
+   }
+-  Log("AOT: exception %#x in unit code at lib+%#llx (unit rva %#llx, +%#llx), fault address %#llx, sp %#llx", Code,
+-      (unsigned long long)(Pc - LibBase), (unsigned long long)BestVaddr, (unsigned long long)(Pc - BestFn), (unsigned long long)FaultAddress,
+-      (unsigned long long)Sp);
+-  for (int i = 0; i < 30; i += 3) {
+-    Log("  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx", i, (unsigned long long)X[i], i + 1, (unsigned long long)X[i + 1], i + 2,
+-        (unsigned long long)X[i + 2]);
++}
++// One record per process. A second thread that faults waits for the first one's record and the end of the process.
++void BeginRecord() {
++  uint32_t None = 0;
++  if (!RecordTid.compare_exchange_strong(None, GetCurrentThreadId())) {
++    Sleep(5000);
++    NtTerminateProcess(NtCurrentProcess(), 0xAF);
+   }
++  if (LogFile == INVALID_HANDLE_VALUE) {
++    LogFile = OpenW(DefaultStatus, true);
++  }
++}
++void FirstOut(const char* L) {
++  Log("%s", L);
++  if (WineOut) {
++    char W[512 + 2];
++    snprintf(W, sizeof(W), "%s\n", L);
++    WineOut(W);
++  }
++  FlushLog();
++}
++void FillThread(SekFault::In* I, const CPUState* S) {
++  const auto* Teb = reinterpret_cast<const uint8_t*>(NtCurrentTeb());
++  I->Tid = GetCurrentThreadId();
++  I->MainThread = I->Tid == LoadTid;
++  I->StackHigh = *reinterpret_cast<const uint64_t*>(Teb + 8);
++  I->StackLow = *reinterpret_cast<const uint64_t*>(Teb + 0x10) - 0x2000;  // StackLimit; on an overflow rsp is a page or so below it
++  I->ImageBase = ImageBase;
++  I->ImageSize = ImageSize;
++  I->LibBase = LibBase;
++  I->LibSize = LibSize;
++  I->G = S ? S->gregs : nullptr;
++  I->Rip = S ? S->rip : 0;
++  I->Line = &RecordLine;
++  I->Query = &QueryRange;
++  I->Units = &UnitsFor;
++}
++} // namespace
++
++bool FaultedInRecord() {
++  const uint32_t T = RecordTid.load(std::memory_order_relaxed);
++  return T && T == GetCurrentThreadId();
++}
++
++void FindWineOutput() {
++  WineOut = reinterpret_cast<decltype(WineOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++}
++
++// After AotFrameClobbered's own line: who called, from the guest stack, and the guest registers.
++void ClobberRecord(const CPUState* S, const char* First) {
++  BeginRecord();
++  FirstOut(First);
++  SekFault::In I {};
++  FillThread(&I, S);
++  char L[512];
++  uint64_t Rets[SekFault::MaxGuest];
++  if (!SekFault::GuestCallers(I, S->gregs[4], Rets, L, sizeof(L))) {
++    RecordLine("  game callers: none found");
++  }
++  SekFault::StoredGuest(I, L, sizeof(L));
++  FlushLog();
++}
++
++// A call or jump from a unit to an address that cannot be read: bbr_dispatch (TryRetOnly) reads the target's first bytes, so the fault is in this DLL, not in the library.
++// Passed on as a native fault it never ended (2026-12-24: one thread spins, nothing written). Told by: a read fault with a pc in this DLL within the target's first bytes.
++// rip, the game's registers and its return address are stored by then. The fault address may come without its top byte.
++extern "C" const IMAGE_DOS_HEADER __ImageBase;
++bool IsBadCall(const void* Rec, uint64_t Pc, const void* Frame) {
++  const auto* R = static_cast<const EXCEPTION_RECORD*>(Rec);
++  if (!LibBase || !Frame || R->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || R->NumberParameters < 2 || R->ExceptionInformation[0] != 0) {
++    return false;
++  }
++  const uint64_t Dll = reinterpret_cast<uint64_t>(&__ImageBase);
++  const auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(Dll + __ImageBase.e_lfanew);
++  const uint64_t Rip = static_cast<const FEXCore::Core::CpuStateFrame*>(Frame)->State.rip;
++  return Pc - Dll < Nt->OptionalHeader.SizeOfImage && ((R->ExceptionInformation[1] - Rip) & ((1ull << 56) - 1)) < 16;
++}
++
++void FatalUnitException(const void* Rec, const void* Context, const void* Frame) {
++  BeginRecord();
++  const auto* R = static_cast<const EXCEPTION_RECORD*>(Rec);
++  const auto* C = static_cast<const ARM64_NT_CONTEXT*>(Context);
++  SekFault::In I {};
++  FillThread(&I, Frame ? &static_cast<const FEXCore::Core::CpuStateFrame*>(Frame)->State : nullptr);
++  I.Code = R->ExceptionCode;
++  I.HasKind = R->NumberParameters >= 2;
++  I.Kind = R->ExceptionInformation[0];
++  I.Address = R->ExceptionInformation[1];
++  I.Pc = C->Pc;
++  I.Sp = C->Sp;
++  I.X = C->X;
++  I.V = reinterpret_cast<const uint64_t*>(C->V);
++  I.BadCall = !IsAotCode(I.Pc);
++  char L[512];
++  SekFault::FirstLine(I, L, sizeof(L));
++  FirstOut(L);
++  SekFault::Details(I);
++  FlushLog();
+   Report();
+   NtTerminateProcess(NtCurrentProcess(), 0xAF);
+   __builtin_unreachable();
+diff --git a/Source/Windows/ARM64EC/Aot.h b/Source/Windows/ARM64EC/Aot.h
+index 44a7c5b4..106f9e49 100644
+--- a/Source/Windows/ARM64EC/Aot.h
++++ b/Source/Windows/ARM64EC/Aot.h
+@@ -30,6 +30,12 @@ void NoteCodeChanged(uint64_t Address, uint64_t Size);
+ void InvalidateGuestCode(uint64_t Address, uint64_t Size);
+ // True when Pc lies in the loaded unit library.
+ bool IsAotCode(uint64_t Pc);
+-// A fault inside unit code (not handled yet: units keep guest registers in host registers): logs where and ends the process.
+-[[noreturn]] void FatalUnitException(uint32_t Code, uint64_t FaultAddress, uint64_t Pc, const uint64_t* X, uint64_t Sp);
++// A fault inside unit code (never handed to the game: units keep guest registers in host registers):
++// writes a full record (sek_fault_record.h) to the status file and its first line to Wine's output, then ends the process with 0xAF.
++// Rec = EXCEPTION_RECORD, Ctx = ARM64_NT_CONTEXT, Frame = the thread's CpuStateFrame.
++[[noreturn]] void FatalUnitException(const void* Rec, const void* Ctx, const void* Frame);
++// A read fault in this DLL at the target of a unit's call or jump (a damaged pointer): also ends in FatalUnitException.
++bool IsBadCall(const void* Rec, uint64_t Pc, const void* Frame);
++// True on a thread that faulted again while it was writing such a record: the caller ends the process.
++bool FaultedInRecord();
+ } // namespace FEX::Windows::Aot
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index d3ad8681..41f1931b 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -751,9 +751,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     return true;
+   }
+ 
+-  if (!IsJIT && FEX::Windows::Aot::IsAotCode(NativeContext->Pc)) {
+-    FEX::Windows::Aot::FatalUnitException(Exception->ExceptionCode, Exception->ExceptionInformation[1], NativeContext->Pc, NativeContext->X,
+-                                          NativeContext->Sp);
++  if (!IsJIT && (FEX::Windows::Aot::IsAotCode(NativeContext->Pc) ||
++                 (IsEmulatorStackAddress(CPUArea, NativeContext->Sp) &&
++                  FEX::Windows::Aot::IsBadCall(Exception, NativeContext->Pc, Thread->CurrentFrame)))) {
++    FEX::Windows::Aot::FatalUnitException(Exception, NativeContext, Thread->CurrentFrame);
+   }
+ 
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
+@@ -783,6 +784,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ }
+ 
+ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
++  if (FEX::Windows::Aot::FaultedInRecord()) {
++    NtTerminateProcess(NtCurrentProcess(), 0xAF);
++  }
+   bool Cont {};
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+diff --git a/Source/Windows/ARM64EC/sek_fault_record.h b/Source/Windows/ARM64EC/sek_fault_record.h
+new file mode 100755
+index 00000000..6d84c104
+--- /dev/null
++++ b/Source/Windows/ARM64EC/sek_fault_record.h
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: MIT
++// The record of a fault in unit (AOT) code: what is in the registers, which units are active (host return addresses on the emulator stack) and which game code called them
++// (return addresses on the guest stack). Reads memory only after asking whether it is mapped, writes line by line (a second fault loses the rest only) and uses about 2 KB of stack.
++// No FEX or Windows types: the same file runs in tools/aot/test/unit_harness/fault_record_test.cpp with real faults in the game's library, without a phone.
++// The reader decodes with "lib+" (the library's own offset) and "exe+" (the game's rva). Stack finds can be left over from calls that have ended: the stack address beside each one shows the order.
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace SekFault {
++struct Range {
++  uint64_t Start, End;  // End is exclusive
++  bool Readable;
++  const char* State;  // "read-write", "no access", "free", ...
++};
++struct In {
++  uint32_t Code;
++  uint64_t Kind, Address;  // the exception's first two parameters: 0 read, 1 write, 8 execute; the address
++  bool HasKind;
++  uint64_t Pc, Sp;
++  const uint64_t* X;  // x0-x30
++  const uint64_t* V;  // v0-v31, low and high half; may be null
++  const uint64_t* G;  // CPUState's 16 general registers (rax rcx rdx rbx rsp rbp rsi rdi r8-r15) as last stored; may be null
++  uint64_t Rip;       // CPUState's rip as last stored
++  bool BadCall;       // units called or jumped to an address that cannot be read: the dispatch helper faulted looking at it, with the whole game state stored (G and Rip exact)
++  uint32_t Tid;
++  bool MainThread;
++  uint64_t StackLow, StackHigh;  // the used part of the thread's guest (Windows) stack: its limit now (a little lower is fine) and its base
++  uint64_t ImageBase, ImageSize, LibBase, LibSize;
++  void (*Line)(const char*);
++  Range (*Query)(uint64_t);                                                              // the mapping that holds an address
++  // the unit whose code starts closest below each pc: its rva, that start, and the end of its game code (rva). A hint: the library's entry thunks and cold parts are in no
++  // table and get a neighbour's name.
++  void (*Units)(const uint64_t* Pc, uint64_t* Rva, uint64_t* Start, uint64_t* End, unsigned N);
++};
++
++constexpr unsigned MaxHost = 32, MaxGuest = 40;
++
++struct Reader {
++  const In& I;
++  Range R {1, 0, false, ""};
++  explicit Reader(const In& In_)
++    : I(In_) {}
++  bool Ok(uint64_t A, uint64_t N) {
++    if (A < 0x10000 || A + N < A || A >> 48) {
++      return false;
++    }
++    if (A < R.Start || A >= R.End) {
++      R = I.Query(A);
++    }
++    return R.Readable && A >= R.Start && A + N <= R.End;
++  }
++  bool Get(uint64_t A, uint64_t* Out) {
++    if (!Ok(A, 8)) {
++      return false;
++    }
++    memcpy(Out, reinterpret_cast<const void*>(A), 8);
++    return true;
++  }
++  bool Bytes(uint64_t A, uint8_t* Out, unsigned N) {
++    if (!Ok(A, N)) {
++      return false;
++    }
++    memcpy(Out, reinterpret_cast<const void*>(A), N);
++    return true;
++  }
++};
++
++// Is the instruction that ends at A an x64 call? (e8 rel32, or ff /2 in its register, disp8, disp32 and rip forms)
++inline bool AfterCall(Reader& Code, uint64_t A) {
++  uint8_t B[7];
++  if (!Code.Bytes(A - 7, B, 7)) {
++    return false;
++  }
++  const uint8_t* E = B + 7;
++  auto Ff = [&](int Len) {  // ff at -Len with /2 and a length that fits its modrm
++    if (E[-Len] != 0xff || (E[-Len + 1] >> 3 & 7) != 2) {
++      return false;
++    }
++    const unsigned M = E[-Len + 1], Mod = M >> 6, Rm = M & 7;
++    const int Need = 2 + (Mod != 3 && Rm == 4) + (Mod == 1 ? 1 : Mod == 2 || (Mod == 0 && Rm == 5) ? 4 : 0);
++    return Need == Len;
++  };
++  return E[-5] == 0xe8 || Ff(2) || Ff(3) || Ff(4) || Ff(6) || Ff(7);
++}
++
++// "exe+rva", "lib+offset" or nothing, for a value
++inline void Name(const In& I, uint64_t V, char* Out, size_t N) {
++  if (V - I.ImageBase < I.ImageSize) {
++    snprintf(Out, N, " = exe+%#llx", (unsigned long long)(V - I.ImageBase));
++  } else if (V - I.LibBase < I.LibSize) {
++    snprintf(Out, N, " = lib+%#llx", (unsigned long long)(V - I.LibBase));
++  } else {
++    Out[0] = 0;
++  }
++}
++
++// The first line: same start as before (reports and scripts look for "AOT: exception"). Reads tables only (a bad call: also the top of the game's stack, checked).
++inline void FirstLine(const In& I, char* L, size_t N) {
++  if (I.BadCall) {
++    uint64_t Ret = 0;
++    char Nm[40];
++    if (I.G) {
++      Reader(I).Get(I.G[4], &Ret);
++    }
++    Name(I, Ret, Nm, sizeof(Nm));
++    snprintf(L, N, "AOT: exception %#x: the game called or jumped to the bad address %#llx, top of its stack %#llx%s, sp %#llx, thread %x%s", I.Code, (unsigned long long)I.Rip,
++             (unsigned long long)Ret, Nm, (unsigned long long)I.Sp, I.Tid, I.MainThread ? " (main)" : "");
++    return;
++  }
++  uint64_t Rva = 0, Start = 0, End = 0;
++  I.Units(&I.Pc, &Rva, &Start, &End, 1);
++  snprintf(L, N, "AOT: exception %#x in unit code at lib+%#llx (unit rva %#llx, +%#llx), fault address %#llx, sp %#llx, %s, thread %x%s", I.Code,
++           (unsigned long long)(I.Pc - I.LibBase), (unsigned long long)Rva, (unsigned long long)(I.Pc - Start), (unsigned long long)I.Address, (unsigned long long)I.Sp,
++           !I.HasKind ? "-" : I.Kind == 0 ? "read" : I.Kind == 1 ? "write" : I.Kind == 8 ? "execute" : "?", I.Tid, I.MainThread ? " (main)" : "");
++}
++
++// Return addresses into the game's code on the guest stack, from Rsp up; their rvas go to Rets (room for MaxGuest), the count comes back.
++inline unsigned GuestCallers(const In& I, uint64_t Rsp, uint64_t* Rets, char* L, size_t N) {
++  Reader Stack(I), Code(I);
++  Rsp = (Rsp + 7) & ~7ull;
++  unsigned Found = 0;
++  int P = snprintf(L, N, "  game callers (stack from %#llx, base %#llx):", (unsigned long long)Rsp, (unsigned long long)I.StackHigh);
++  for (uint64_t A = Rsp, E = A + 0x20000; A < E && A < I.StackHigh && Found < MaxGuest; A += 8) {
++    uint64_t V;
++    if (!Stack.Get(A, &V)) {
++      break;
++    }
++    if (V - I.ImageBase >= I.ImageSize || V < I.ImageBase + 7 || !AfterCall(Code, V)) {
++      continue;
++    }
++    if (Found && Found % 4 == 0) {
++      I.Line(L);
++      P = snprintf(L, N, "   ");
++    }
++    P += snprintf(L + P, N - P, " exe+%#llx [+%#llx]", (unsigned long long)(V - I.ImageBase), (unsigned long long)(A - Rsp));
++    Rets[Found++] = V - I.ImageBase;
++  }
++  if (Found) {
++    I.Line(L);
++  }
++  return Found;
++}
++
++// Units with a frame on the emulator stack: return addresses into the library, from Sp up. "?" = no game return address inside that unit was found: the name is a guess (lib+ is exact).
++inline void HostCallers(const In& I, const uint64_t* Rets, unsigned NRets, char* L, size_t N) {
++  uint64_t Pcs[MaxHost], At[MaxHost], Rva[MaxHost], Start[MaxHost], End[MaxHost];
++  unsigned Found = 0;
++  Reader Stack(I), Code(I);
++  auto Take = [&](uint64_t V, uint64_t A) {
++    uint8_t W[4];
++    if (V - I.LibBase >= I.LibSize || (V & 3) || !Code.Bytes(V - 4, W, 4)) {
++      return;
++    }
++    uint32_t Ins;
++    memcpy(&Ins, W, 4);
++    if ((Ins & 0xfc000000u) == 0x94000000u || (Ins & 0xfffffc1fu) == 0xd63f0000u) {  // bl / blr
++      Pcs[Found] = V;
++      At[Found++] = A;
++    }
++  };
++  Take(I.X[30], 0);
++  for (uint64_t A = (I.Sp + 7) & ~7ull, E = A + 0x20000; A < E && Found < MaxHost; A += 8) {
++    uint64_t V;
++    if (!Stack.Get(A, &V)) {
++      break;
++    }
++    Take(V, A);
++  }
++  if (Found) {
++    I.Units(Pcs, Rva, Start, End, Found);
++  }
++  int P = snprintf(L, N, "  active units (host stack):");
++  for (unsigned i = 0; i < Found; ++i) {
++    if (i && i % 4 == 0) {
++      I.Line(L);
++      P = snprintf(L, N, "   ");
++    }
++    bool Sure = false;
++    for (unsigned k = 0; k < NRets; ++k) {
++      Sure |= Rets[k] > Rva[i] && Rets[k] <= End[i];
++    }
++    P += snprintf(L + P, N - P, " unit %#llx%s lib+%#llx", (unsigned long long)Rva[i], Sure ? "" : "?", (unsigned long long)(Pcs[i] - I.LibBase));
++    P += At[i] ? snprintf(L + P, N - P, " [+%#llx]", (unsigned long long)(At[i] - I.Sp)) : snprintf(L + P, N - P, " [x30]");
++  }
++  if (!Found) {
++    snprintf(L + P, N - P, " none found");
++  }
++  I.Line(L);
++}
++
++// The guest stack pointer is in whatever register the compiler chose (x4 at a unit's entry). Tried from the lowest register value that lies on the used stack upwards, then
++// rsp as last stored, until one has callers above it: a counter or an old pointer can look like a stack address (seen 2026-12-24 on the S10).
++inline unsigned FindGuestCallers(const In& I, uint64_t* Rets, char* L, size_t N) {
++  if (I.BadCall && I.G) {
++    if (const unsigned Found = GuestCallers(I, I.G[4], Rets, L, N)) {
++      return Found;
++    }
++  }
++  bool Any = false;
++  for (uint64_t Above = 0;;) {
++    uint64_t Best = ~0ull;
++    for (int i = 0; i < 29; ++i) {
++      if (I.X[i] > Above && I.X[i] >= I.StackLow && I.X[i] < I.StackHigh && I.X[i] < Best) {
++        Best = I.X[i];
++      }
++    }
++    if (Best == ~0ull) {
++      break;
++    }
++    Any = true;
++    if (const unsigned Found = GuestCallers(I, Best, Rets, L, N)) {
++      return Found;
++    }
++    Above = Best;
++  }
++  if (I.G && I.G[4] >= I.StackLow && I.G[4] < I.StackHigh) {
++    if (const unsigned Found = GuestCallers(I, I.G[4], Rets, L, N)) {
++      return Found;
++    }
++  }
++  I.Line(Any ? "  game callers: none found" : "  game callers: no register points to the thread's stack");
++  return 0;
++}
++
++inline void StoredGuest(const In& I, char* L, size_t N) {
++  static const char* const R[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
++  char Nm[40];
++  Name(I, I.Rip, Nm, sizeof(Nm));
++  snprintf(L, N, "  game registers %s: rip %#llx%s", I.BadCall ? "at the call (exact)" : "as last stored (at the last exit from units, can be old)", (unsigned long long)I.Rip, Nm);
++  I.Line(L);
++  for (int i = 0; i < 16; i += 4) {
++    snprintf(L, N, "  %-3s %016llx  %-3s %016llx  %-3s %016llx  %-3s %016llx", R[i], (unsigned long long)I.G[i], R[i + 1], (unsigned long long)I.G[i + 1], R[i + 2],
++             (unsigned long long)I.G[i + 2], R[i + 3], (unsigned long long)I.G[i + 3]);
++    I.Line(L);
++  }
++}
++
++// Everything after the first line.
++inline void Details(const In& I) {
++  char L[512];
++  Reader M(I);
++  const Range F = I.Address >> 48 ? Range {0, 0, false, "not a user address"} : I.Query(I.Address);
++  snprintf(L, sizeof(L), "  exe at %#llx, lib at %#llx; the fault address is %s", (unsigned long long)I.ImageBase, (unsigned long long)I.LibBase, F.State);
++  I.Line(L);
++  uint8_t C[4];
++  uint32_t Ins = 0;
++  if (M.Bytes(I.Pc, C, 4)) {
++    memcpy(&Ins, C, 4);
++  }
++  snprintf(L, sizeof(L), "  instruction %08x; registers (at a unit's entry x0-x15 = rax rcx rdx rbx rsp rbp rsi rdi r8-r15; inside a unit they move):", Ins);
++  I.Line(L);
++  for (int i = 0; i < 31; i += 4) {
++    int P = snprintf(L, sizeof(L), " ");
++    for (int k = i; k < i + 4 && k < 31; ++k) {
++      P += snprintf(L + P, sizeof(L) - P, " x%-2d %016llx", k, (unsigned long long)I.X[k]);
++    }
++    I.Line(L);
++  }
++  uint64_t Rets[MaxGuest];
++  const unsigned NRets = FindGuestCallers(I, Rets, L, sizeof(L));
++  HostCallers(I, Rets, NRets, L, sizeof(L));
++  if (I.V) {
++    for (int i = 0; i < 32; i += 2) {
++      snprintf(L, sizeof(L), "  v%-2d %016llx%016llx  v%-2d %016llx%016llx", i, (unsigned long long)I.V[2 * i + 1], (unsigned long long)I.V[2 * i], i + 1,
++               (unsigned long long)I.V[2 * i + 3], (unsigned long long)I.V[2 * i + 2]);
++      I.Line(L);
++    }
++  }
++  if (I.G) {
++    StoredGuest(I, L, sizeof(L));
++  }
++  // Last: another thread may free memory between the check and the read; that second fault ends the process, and only the rest of this part is lost.
++  I.Line("  memory behind the registers (64 bytes; +20 left out when it is all zero):");
++  for (int i = 0; i < 29; ++i) {
++    bool Seen = false;
++    for (int k = 0; k < i; ++k) {
++      Seen |= I.X[k] == I.X[i];
++    }
++    uint64_t Q[8];
++    if (Seen || !M.Ok(I.X[i], 32)) {
++      continue;
++    }
++    memcpy(Q, reinterpret_cast<const void*>(I.X[i]), 32);
++    char A[40], B[40];
++    Name(I, I.X[i], A, sizeof(A));
++    Name(I, Q[0], B, sizeof(B));
++    snprintf(L, sizeof(L), "  x%-2d%s: %016llx%s %016llx %016llx %016llx", i, A, (unsigned long long)Q[0], B, (unsigned long long)Q[1], (unsigned long long)Q[2], (unsigned long long)Q[3]);
++    I.Line(L);
++    if (M.Ok(I.X[i] + 32, 32)) {
++      memcpy(Q + 4, reinterpret_cast<const void*>(I.X[i] + 32), 32);
++      if (Q[4] | Q[5] | Q[6] | Q[7]) {
++        snprintf(L, sizeof(L), "    +20: %016llx %016llx %016llx %016llx", (unsigned long long)Q[4], (unsigned long long)Q[5], (unsigned long long)Q[6], (unsigned long long)Q[7]);
++        I.Line(L);
++      }
++    }
++  }
++  I.Line("AOT: end of the record");
++}
++} // namespace SekFault

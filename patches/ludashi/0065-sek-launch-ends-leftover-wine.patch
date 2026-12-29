@@ -1,0 +1,69 @@
+Sekiro port (0065, 2026-12-24): a launch ends Wine processes left over from an earlier run before its own Wine starts.
+Seen on the S10: a game frozen by a swipe (Wine paused with SIGSTOP, the app's process kept for a recompile) stayed in memory,
+and every later start from the icon closed itself within 0.3 s, because GameWatch took the old sekiro.exe for the running game.
+- SekGameService.endLeftoverWine: at the launch, after XServerDisplayActivity holds the prefix's session lease and before the
+  environment starts, every Wine process of ours (this app's uid; never the recompiler, whose command line names the exe) is a
+  left-over: SIGTERM and wake each, SIGKILL those still alive once the saves are quiet (>= 2 s) or after 5 s. Nothing left over:
+  returns at once. On the launch's own thread, not the UI.
+- With the GameWatch change of the same date (GameWatch only accepts a sekiro.exe that started after this launch) the app can no
+  longer take an old game for the new one.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekGameService.java b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+index 9edbba3..2f6d295 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekGameService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+@@ -127,6 +127,42 @@ public final class SekGameService extends Service {
+         }, "SekSwipeEnd").start();
+     }
+ 
++    /** 0065: at a launch, before this launch's Wine starts (XServerDisplayActivity holds the prefix's session lease, so no other
++     *  session of this app runs): every Wine process of ours still there is a left-over (S10: a frozen game from
++     *  a swipe made every later start close itself). Ended as the swipe ends them: this app's uid only, never the recompiler,
++     *  each pid with its start time, SIGTERM and wake, then SIGKILL once the saves are quiet (>= 2 s) or after 5 s. Runs on the
++     *  launch's own thread (not the UI); returns at once when nothing is left over. */
++    public static void endLeftoverWine(Context ctx) {
++        final java.util.Map<Integer, String> run = new java.util.HashMap<>();
++        for (String p : com.winlator.cmod.core.ProcessHelper.listRunningWineProcesses()) {
++            try {
++                int pid = Integer.parseInt(p);
++                if (pid == android.os.Process.myPid() || isRecompiler(pid)) continue;
++                String st = startTime(pid); if (st != null) run.put(pid, st);
++            } catch (Exception ignored) {}
++        }
++        if (run.isEmpty()) return;
++        SekLog.i("launch: " + run.size() + " Wine process(es) left over from an earlier run: ending them first " + run.keySet());
++        for (int pid : run.keySet()) {
++            com.winlator.cmod.core.ProcessHelper.terminateProcess(pid);
++            com.winlator.cmod.core.ProcessHelper.resumeProcess(pid);
++        }
++        String dc = SekSettings.get(ctx, SekAot.RUN_DRIVE_C, "");
++        File saves = dc.isEmpty() ? null : new File(dc, "users/xuser/AppData/Roaming/Sekiro");
++        long t0 = System.currentTimeMillis(), last = savesState(saves), quietSince = t0;
++        while (System.currentTimeMillis() - t0 < 5000) {
++            try { Thread.sleep(250); } catch (InterruptedException e) { break; }
++            if (alive(run).isEmpty()) { SekLog.i("launch: the left-overs ended in " + (System.currentTimeMillis() - t0) + " ms"); return; }
++            long now = savesState(saves);
++            if (now != last) { last = now; quietSince = System.currentTimeMillis(); }
++            else if (System.currentTimeMillis() - t0 >= 2000 && System.currentTimeMillis() - quietSince >= 1000) break;
++        }
++        java.util.List<Integer> left = alive(run);
++        for (int pid : left) com.winlator.cmod.core.ProcessHelper.killProcess(pid);
++        SekLog.i("launch: " + left.size() + " left-over Wine process(es) killed after " + (System.currentTimeMillis() - t0) + " ms");
++        try { Thread.sleep(300); } catch (InterruptedException ignored) {}   // the kernel frees them before this launch's Wine starts
++    }
++
+     /** The recompiler (SekAotBuild.command: "<tool> --exe <path> --data ..."), which the "wine or exe" list also matches. */
+     static boolean isRecompiler(int pid) {
+         try {
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index b27bb43..99cd096 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1437,6 +1437,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         com.winlator.cmod.core.SekFrameLog.configure(envVars.get("SEK_FRAMELOG"), imageFs.getRootDir());   // Sekiro port
+         if ("1".equals(envVars.get("SEK_PAD")) && sekPadReceiver == null)   // Sekiro port: bench pad
+             sekPadReceiver = com.winlator.cmod.core.SekPad.register(this, winHandler);
++        com.sekirorecomp.app.SekGameService.endLeftoverWine(this);   // Sekiro port (0065): a left-over game of an earlier run ends first
+         com.sekirorecomp.menu.SekMenuLaunch.apply(this, envVars, sekLaunchDir());   // Sekiro port: the Menu
+         com.sekirorecomp.secondscreen.SecondScreen.launchEnv(this, envVars, sekSecondDriveC());   // Sekiro port: the second screen
+         guestProgramLauncherComponent.setEnvVars(envVars);

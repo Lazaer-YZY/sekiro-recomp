@@ -1,0 +1,14 @@
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -174,6 +174,10 @@
+         Arrays.sort(names);
+         boolean hasData = false;
+         StringBuilder sig = new StringBuilder(exe.getPath()).append('|').append(report.optString("sha256")).append('|');
++        // Sekiro port: our stub's own hash too, so an app update that brings a new stub rebuilds the launch folder (and copies
++        // the stub there); before, only a change in the game folder did, and the old stub kept running
++        File ourStub = new File(driveC(c), "sek/stub/steam_api64.dll");
++        sig.append(ourStub.isFile() ? sha256(ourStub) : "-").append('|');
+         for (String n : names) {
+             File f = new File(game, n);
+             sig.append(n).append(',').append(f.length()).append(',').append(f.lastModified()).append(';');

@@ -1,0 +1,335 @@
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 534a489..8447924 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -104,6 +104,9 @@ namespace dxvk {
+ 
+ 
+   void DxvkContext::endFrame() {
++    if (unlikely(m_sekFog.active()))
++      m_sekFog.endFrame();
++
+     this->submitDescriptorPool(true);
+ 
+     m_renderPassIndex = 0u;
+@@ -615,6 +618,10 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    // Sekiro port (0045)
++    if (unlikely(m_sekFog.active()) && m_sekFog.copy(dstImage->cookie(), srcImage->cookie()))
++      return;
++
+     this->spillRenderPass(true);
+ 
+     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource))
+@@ -919,10 +926,33 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkContext::sekFogDispatch() {
++    // Sekiro port (0045): returns true for a dispatch that can be left out, see dxvk_sek_fogshadow.h
++    const auto& cs = m_state.cp.shaders.cs;
++
++    if (likely(cs == nullptr || cs->getShaderKey().sha1().dword(0) != DxvkSekFogShadow::CsKey))
++      return false;
++
++    const auto& dst = m_resources[DxvkSekFogShadow::DstSlot].imageView;
++    const auto& prev = m_resources[DxvkSekFogShadow::PrevSlot].imageView;
++    const auto& cb = m_uniformBuffers[DxvkSekFogShadow::CbSlot];
++
++    if (!dst || !prev)
++      return false;
++
++    return m_sekFog.dispatch(dst->image()->cookie(), prev->image()->cookie(), m_resources[DxvkSekFogShadow::MapSlot].imageView != nullptr,
++      cb.length() >= DxvkSekFogShadow::CbSize ? cb.mapPtr(0) : nullptr);
++  }
++
++
+   void DxvkContext::dispatch(
+           uint32_t x,
+           uint32_t y,
+           uint32_t z) {
++    // Sekiro port (0045)
++    if (unlikely(m_sekFog.active()) && this->sekFogDispatch())
++      return;
++
+     if (this->commitComputeState()) {
+       m_queryManager.beginQueries(m_cmd,
+         VK_QUERY_TYPE_PIPELINE_STATISTICS);
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 13db352..3adbb9a 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -10,6 +10,7 @@
+ #include "dxvk_implicit_resolve.h"
+ #include "dxvk_latency.h"
+ #include "dxvk_objects.h"
++#include "dxvk_sek_fogshadow.h"
+ #include "dxvk_queue.h"
+ #include "dxvk_util.h"
+ 
+@@ -2211,8 +2212,14 @@ namespace dxvk {
+       m_cmd->track(view.buffer(), access);
+     }
+ 
++    DxvkSekFogShadow            m_sekFog;
++    bool sekFogDispatch();
++
+     template<VkPipelineBindPoint BindPoint, bool IsWritable>
+     force_inline void trackImageViewBinding(const DxvkShaderDescriptor& binding, DxvkImageView& view) {
++      if (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && unlikely(m_sekFog.active()))
++        m_sekFog.read(view.image()->cookie());
++
+       DxvkAccessOp accessOp = IsWritable ? binding.getAccessOp() : DxvkAccessOp::None;
+ 
+       if (BindPoint == VK_PIPELINE_BIND_POINT_COMPUTE || unlikely(view.hasGfxStores())) {
+diff --git a/src/dxvk/dxvk_sek_fogshadow.h b/src/dxvk/dxvk_sek_fogshadow.h
+new file mode 100755
+index 0000000..edaa66b
+--- /dev/null
++++ b/src/dxvk/dxvk_sek_fogshadow.h
+@@ -0,0 +1,243 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++#include "../util/log/log.h"
++#include "../util/util_env.h"
++#include "../util/util_string.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Sekiro port (0045): the fog's shadow volume, made only when something reads it, and with fewer samples
++   *
++   * Every frame the game fills a 128x64x64 volume with how much of the sun's light reaches each place (compute shader
++   * CS_47f85896: 128 x 64 x 63 points, each with a loop of shadow map reads around it, blended with last
++   * frame's volume, which is a copy made just before). Its size does not follow the resolution. Only the mist and smoke sprites read it.
++   *
++   * DXVK_SEK_FOG_SHADOW, words separated by , or +, all off by default:
++   *   lazy        no draw read the volume for 60 frames: it is not made. It is made again from the frame after the next read
++   *               (that one draw sees the volume as it was left), at first without the old history
++   *   empty       shadows off: the game binds no shadow map and leaves the shadow matrices zero, but still fills the volume, with one
++   *               value everywhere (0 / 0, which saturates to 0, whatever the other constants hold). After 60 such frames, when the
++   *               history has died away, it is left as it is. To be safe, a change in any other constant the shader reads, the
++   *               camera's and the noise offset left out, makes it again for 60 frames
++   *   samples<n>  at most n shadow map reads for each point; the shader divides by the same number, so the level stays
++   *   log         a line every 120 frames
++   * DXVK_SEK_FOG_SHADOW_FILE=<file>: the same words, read again every 32 frames (for comparing at one standing spot).
++   */
++  class DxvkSekFogShadow {
++
++  public:
++
++    static constexpr uint32_t CsKey      = 0x9658f847u;        ///< first four bytes of the shader's hash, 47f85896
++    static constexpr uint32_t CbSlot     = 5u * 16u;           ///< compute stage, cb0 (dxbc_util.h)
++    static constexpr uint32_t PrevSlot   = 5u * 128u + 1u;     ///< compute stage, t1
++    static constexpr uint32_t DstSlot    = 6u * 128u + 128u;   ///< compute stage, u0
++    static constexpr uint32_t MapSlot    = 5u * 128u;          ///< compute stage, t0
++    static constexpr size_t   CbSize     = 67u * 16u;
++    static constexpr size_t   CountAt    = 312u;               ///< sampleCount
++    static constexpr size_t   HistoryAt  = 408u;               ///< prevIntensity
++    static constexpr uint32_t IdleFrames = 60u;
++
++    DxvkSekFogShadow()
++    : m_file(env::getEnvVar("DXVK_SEK_FOG_SHADOW_FILE")) {
++      parse(env::getEnvVar("DXVK_SEK_FOG_SHADOW"));
++      m_active = m_lazy || m_empty || m_samples || m_log || !m_file.empty();
++    }
++
++    bool active() const {
++      return m_active;
++    }
++
++    /// A draw's shader has this image bound and declares it
++    void read(uint64_t image) {
++      if (unlikely(image == m_volume[0] || image == m_volume[1])) {
++        m_lastRead = m_frame;
++        m_reads += 1u;
++      }
++    }
++
++    /// The copy of the volume into its history, right before the dispatch: true when both can be left out
++    bool copy(uint64_t dst, uint64_t src) {
++      return dst == m_volume[1] && src == m_volume[0] && dst && this->skipFrame();
++    }
++
++    /// Before the dispatch. Returns true when it can be left out.
++    bool dispatch(uint64_t dst, uint64_t prev, bool map, void* cb) {
++      if (dst != m_volume[0] && dst != m_volume[1]) {
++        // New volumes (start, or a load): count from here
++        m_lastRead = m_frame;
++        m_lastMap = m_frame;
++      }
++
++      m_volume[0] = dst;
++      m_volume[1] = prev;
++      m_calls += 1u;
++
++      bool empty = false;
++
++      if (cb) {
++        // Four 4x4 matrices from the view to the shadow map
++        uint32_t bits[64], any = 0u;
++        std::memcpy(bits, cb, sizeof(bits));
++
++        for (uint32_t b : bits)
++          any |= b;
++
++        uint32_t hash = hashConstants(reinterpret_cast<const char*>(cb));
++        m_changes += hash != m_hash ? 1u : 0u;
++        empty = !map && !any && hash == m_hash;
++        m_hash = hash;
++
++        std::memcpy(&m_gameCount, reinterpret_cast<const char*>(cb) + CountAt, sizeof(m_gameCount));
++
++        if (m_log && m_calls == 1u)
++          std::memcpy(m_cb, cb, sizeof(m_cb));
++
++        if (m_samples && m_gameCount > m_samples && m_gameCount <= 32u)
++          std::memcpy(reinterpret_cast<char*>(cb) + CountAt, &m_samples, sizeof(m_samples));
++      }
++
++      if (!empty) {
++        m_lastMap = m_frame;
++        m_maps += 1u;
++      }
++
++      m_mapped = cb != nullptr;
++
++      if (!this->skipFrame()) {
++        // After frames without a reader the history is an old view's
++        if (m_stale && cb) {
++          float none = 0.0f;
++          std::memcpy(reinterpret_cast<char*>(cb) + HistoryAt, &none, sizeof(none));
++        }
++
++        m_stale = false;
++        return false;
++      }
++
++      m_stale = m_stale || m_frame - m_lastRead > IdleFrames;
++
++      m_skips += 1u;
++      return true;
++    }
++
++    void endFrame() {
++      m_frame += 1u;
++
++      if (!m_file.empty() && !(m_frame & 31u)) {
++        std::ifstream file(m_file);
++        std::string words;
++
++        if (std::getline(file, words))
++          parse(words);
++      }
++
++      if (m_log && !(m_frame % 120u)) {
++        Logger::info(str::format("sek fog shadow: lazy ", m_lazy, " empty ", m_empty, " samples ", m_samples, ", 120 frames: ", m_calls, " made or skipped, ",
++          m_skips, " skipped, ", m_maps, " with a shadow map or new constants, ", m_changes, " changes of the constants, ", m_reads, " bindings read it; the game's sample count ", m_gameCount, m_mapped ? "" : " (constants not mapped)"));
++
++        if (m_calls) {
++          std::stringstream line;
++
++          for (uint32_t i = 0; i < 31u; i++) {
++            const float* f = &m_cb[4u * i];
++            line << " [" << i << "] " << f[0] << " " << f[1] << " " << f[2] << " " << f[3];
++          }
++
++          Logger::info("sek fog shadow constants:" + line.str());
++        }
++
++        m_calls = 0u;
++        m_skips = 0u;
++        m_reads = 0u;
++        m_changes = 0u;
++        m_maps = 0u;
++      }
++    }
++
++  private:
++
++    std::string m_file;
++    bool        m_active  = false;
++    bool        m_lazy    = false;
++    bool        m_empty   = false;
++    bool        m_stale   = false;        ///< skipped for want of a reader since it was last made
++    bool        m_log     = false;
++    bool        m_mapped  = false;
++    uint32_t    m_samples = 0u;
++
++    uint64_t    m_volume[2] = { };        ///< the images' cookies: never used twice, as an address can be
++    uint64_t    m_frame     = 0u;
++    uint64_t    m_lastRead  = 0u;
++    uint64_t    m_lastMap   = 0u;
++    uint32_t    m_gameCount = 0u;
++    uint32_t    m_calls     = 0u;
++    uint32_t    m_skips     = 0u;
++    uint32_t    m_reads     = 0u;
++    uint32_t    m_changes   = 0u;
++    uint32_t    m_hash      = 0u;
++    uint32_t    m_maps      = 0u;
++    float       m_cb[CbSize / 4u] = { };
++
++    /// FNV-1a over the constants the shader reads, but for the matrices (checked for zero), the camera's (viewTangent, g_mtxNowToPrevView,
++    /// prevViewTangent), the noise offset, new every frame, and w of the sample offsets, which it does not read
++    static uint32_t hashConstants(const char* cb) {
++      uint32_t hash = 2166136261u;
++
++      auto add = [&] (size_t offset, uint32_t words) {
++        for (uint32_t i = 0; i < words; i++) {
++          uint32_t word;
++          std::memcpy(&word, cb + offset + 4u * i, sizeof(word));
++          hash = (hash ^ word) * 16777619u;
++        }
++      };
++
++      add(256u, 3u);      // g_vCascadeParam
++      add(288u, 1u);      // fDist.x
++      add(300u, 1u);      // fDist.w
++      add(CountAt, 1u);   // sampleCount
++      add(400u, 3u);      // sampleScale, prevIntensity
++      add(416u, 3u);      // invTexDim
++      add(440u, 1u);      // bRandomSample
++      add(492u, 1u);      // softTestRangeRecpRecp
++
++      for (uint32_t i = 0; i < 32u; i++)
++        add(560u + 16u * i, 3u);   // aSampleOffsetRandomVec
++
++      return hash;
++    }
++
++    bool skipFrame() const {
++      return (m_lazy && m_frame - m_lastRead > IdleFrames) || (m_empty && m_frame - m_lastMap > IdleFrames);
++    }
++
++    void parse(std::string words) {
++      std::replace(words.begin(), words.end(), '+', ',');
++      std::stringstream stream(words);
++      std::string word;
++      m_lazy = m_empty = m_log = false;
++      m_samples = 0u;
++
++      while (std::getline(stream, word, ',')) {
++        if (word == "lazy")
++          m_lazy = true;
++        else if (word == "empty")
++          m_empty = true;
++        else if (word == "log")
++          m_log = true;
++        else if (!word.compare(0, 7, "samples"))
++          m_samples = std::min(32u, uint32_t(std::strtoul(word.c_str() + 7, nullptr, 10)));
++      }
++    }
++
++  };
++
++}

@@ -1,0 +1,11 @@
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -218,7 +218,7 @@
+   case T::SIB:
+     r.k = jt::Op::Mem; r.imm = o.Data.SIB.Offset; r.scale = o.Data.SIB.Scale;
+     r.base = o.Data.SIB.Base < 16 ? o.Data.SIB.Base : -1; r.index = o.Data.SIB.Index < 16 ? o.Data.SIB.Index : -1; break;
+-  case T::RIPRelative: r.k = jt::Op::Mem; r.rip = true; r.imm = o.Data.RIPLiteral.Value; break;
++  case T::RIPRelative: r.k = jt::Op::Mem; r.rip = true; r.imm = (int32_t)o.Data.RIPLiteral.Value; break; // disp32, sign-extended (MSVC: lea rB, [__ImageBase] points back)
+   case T::Literal: {
+     r.k = jt::Op::Imm; const uint64_t v = o.Data.Literal.Value;
+     switch (o.Data.Literal.Size) { case 1: r.imm = (int8_t)v; break; case 2: r.imm = (int16_t)v; break; case 4: r.imm = (int32_t)v; break; default: r.imm = (int64_t)v; }

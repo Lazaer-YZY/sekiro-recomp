@@ -1,0 +1,13 @@
+Build with llvm-mingw's libc++ (clang 23): an unordered_map emplace with piecewise_construct and an empty key tuple
+fails in libc++'s key extraction (std::get<0> on std::tuple<>). The key is a default-constructed one either way.
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -394,7 +394,7 @@
+ 
+     auto iter = m_shaderLibraries.emplace(
+       std::piecewise_construct,
+-      std::tuple(),
++      std::tuple(key),
+       std::tuple(m_device, this, key));
+     return &iter.first->second;
+   }

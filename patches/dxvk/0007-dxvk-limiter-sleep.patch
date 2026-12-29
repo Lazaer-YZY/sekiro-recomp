@@ -1,0 +1,162 @@
+diff --git a/src/util/util_fps_limiter.cpp b/src/util/util_fps_limiter.cpp
+index 621e9a4..8338530 100644
+--- a/src/util/util_fps_limiter.cpp
++++ b/src/util/util_fps_limiter.cpp
+@@ -72,7 +72,7 @@ namespace dxvk {
+     lock.unlock();
+ 
+     if (t1 < m_nextFrame)
+-      Sleep::sleepUntil(t1, m_nextFrame);
++      Sleep::sleepUntilLimiter(t1, m_nextFrame);  // patches/dxvk/0007: sleep, spin only a small margin
+ 
+     m_nextFrame = (t1 < m_nextFrame + interval)
+       ? m_nextFrame + interval
+diff --git a/src/util/util_sleep.cpp b/src/util/util_sleep.cpp
+index b50b65e..9e2d96b 100644
+--- a/src/util/util_sleep.cpp
++++ b/src/util/util_sleep.cpp
+@@ -1,3 +1,8 @@
++#include <algorithm>
++#include <cstdlib>
++#include <string>
++
++#include "util_env.h"
+ #include "util_sleep.h"
+ #include "util_string.h"
+ 
+@@ -29,6 +34,23 @@ namespace dxvk {
+     initializePlatformSpecifics();
+     m_sleepThreshold = 4 * m_sleepGranularity;
+ 
++    // Frame rate limiter sleep (patches/dxvk/0007)
++    std::string mode = env::getEnvVar("DXVK_SEK_LIMITER");
++    std::string spin = env::getEnvVar("DXVK_SEK_LIMITER_SPIN_US");
++
++    if (mode == "upstream") {
++      m_limMode = 2;
++    } else if (!spin.empty()) {
++      m_limMode = 1;
++      m_limFixed = std::chrono::duration_cast<TimerDuration>(
++        std::chrono::microseconds(std::max(0l, std::min(20000l, std::strtol(spin.c_str(), nullptr, 10)))));
++    }
++
++    Logger::info(str::format("Sleep: granularity ", std::chrono::duration_cast<std::chrono::microseconds>(m_sleepGranularity).count(),
++      " us; frame limiter: ", m_limMode == 2 ? "upstream (busy-waits the last 4 periods + 1/6)"
++        : m_limMode == 1 ? str::format("sleep, fixed margin ", std::chrono::duration_cast<std::chrono::microseconds>(m_limFixed).count(), " us")
++        : std::string("sleep, adaptive margin")));
++
+     m_initialized.store(true, std::memory_order_release);
+   }
+ 
+@@ -107,6 +129,69 @@ namespace dxvk {
+   }
+ 
+ 
++  Sleep::TimePoint Sleep::sleepLimiter(TimePoint t0, TimePoint t1) {
++    if (!m_initialized.load(std::memory_order_acquire))
++      initialize();
++
++    if (m_limMode == 2)
++      return sleep(t0, std::chrono::duration_cast<TimerDuration>(t1 - t0));
++
++    if (t1 <= t0)
++      return t0;
++
++    constexpr TimerDuration MinMargin = std::chrono::duration_cast<TimerDuration>(std::chrono::microseconds(100));
++    constexpr TimerDuration MaxMargin = std::chrono::duration_cast<TimerDuration>(std::chrono::microseconds(2000));
++    constexpr TimerDuration Late      = std::chrono::duration_cast<TimerDuration>(std::chrono::microseconds(1000));
++
++    TimerDuration margin = m_limFixed;
++
++    if (m_limMode == 0) {
++      margin = 2 * TimerDuration(m_limOverMean.load(std::memory_order_relaxed)) + MinMargin;
++      margin = std::max(MinMargin, std::min(MaxMargin, margin));
++    }
++
++    TimePoint now = t0;
++
++    while (t1 - now > margin) {
++      TimerDuration want = std::chrono::duration_cast<TimerDuration>(t1 - now) - margin;
++      TimePoint wake = now + want;
++
++      systemSleep(want);
++      now = dxvk::high_resolution_clock::now();
++
++      // Running mean of the oversleep (1/8 weight), for the adaptive margin
++      // (clamped: one long oversleep, e.g. the app paused, must not pin the margin at its cap for many frames)
++      int64_t over = std::max<int64_t>(0, std::min<int64_t>(MaxMargin.count(),
++        std::chrono::duration_cast<TimerDuration>(now - wake).count()));
++      int64_t mean = m_limOverMean.load(std::memory_order_relaxed);
++      m_limOverMean.store(mean + (over - mean) / 8, std::memory_order_relaxed);
++    }
++
++    TimePoint spinStart = now;
++
++    while (now < t1)
++      now = dxvk::high_resolution_clock::now();
++
++    // Stats for the A-B (dxvk log): every 1800 limited frames (a minute at 30 fps)
++    m_limSpinSum.fetch_add(std::chrono::duration_cast<TimerDuration>(now - spinStart).count(), std::memory_order_relaxed);
++
++    if (now - t1 > Late)
++      m_limLate.fetch_add(1u, std::memory_order_relaxed);
++
++    uint32_t n = m_limCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
++
++    if (!(n % 1800u)) {
++      int64_t spinUs = std::chrono::duration_cast<std::chrono::microseconds>(TimerDuration(m_limSpinSum.exchange(0))).count();
++      uint32_t late = m_limLate.exchange(0u);
++      int64_t overUs = std::chrono::duration_cast<std::chrono::microseconds>(TimerDuration(m_limOverMean.load())).count();
++      Logger::info(str::format("Sleep: frame limiter: ", n, " frames, last 1800: spin ", spinUs / 1800, " us a frame, oversleep mean ",
++        overUs, " us, margin ", std::chrono::duration_cast<std::chrono::microseconds>(margin).count(), " us, ", late, " ended > 1 ms late"));
++    }
++
++    return now;
++  }
++
++
+   void Sleep::systemSleep(TimerDuration duration) {
+ #ifdef _WIN32
+     if (NtDelayExecution) {
+diff --git a/src/util/util_sleep.h b/src/util/util_sleep.h
+index 44653a5..d9fa23b 100644
+--- a/src/util/util_sleep.h
++++ b/src/util/util_sleep.h
+@@ -41,6 +41,20 @@ namespace dxvk {
+       return sleepFor(t0, t1 - t0);
+     }
+ 
++    /**
++     * \brief Sleeps until a given time point, for the frame rate limiter (Sekiro port, patches/dxvk/0007)
++     *
++     * sleepUntil() busy-waits the last 4 timer periods plus a sixth of the wait. Under Wine the timer period
++     * reads as 1 ms, so at a 30 fps cap the presenter thread spins ~4-6 ms of every frame (~28 % of a core
++     * measured on the Thor). This one sleeps until a small margin before t1 and spins only that margin; the
++     * margin follows the measured oversleep of the system sleep (twice its running mean + 100 us, between
++     * 100 us and 2 ms). DXVK_SEK_LIMITER_SPIN_US=<n> fixes the margin, DXVK_SEK_LIMITER=upstream restores
++     * sleepUntil() (for A-B runs).
++     */
++    static TimePoint sleepUntilLimiter(TimePoint t0, TimePoint t1) {
++      return s_instance.sleepLimiter(t0, t1);
++    }
++
+   private:
+ 
+     static Sleep s_instance;
+@@ -71,6 +85,16 @@ namespace dxvk {
+ 
+     TimePoint sleep(TimePoint t0, TimerDuration duration);
+ 
++    // Frame rate limiter sleep (patches/dxvk/0007); the margins are in 100 ns / ns units of TimerDuration
++    int32_t               m_limMode       = 0;      ///< 0 adaptive, 1 fixed margin, 2 upstream
++    TimerDuration         m_limFixed      = TimerDuration::zero();
++    std::atomic<int64_t>  m_limOverMean   = { 0 };  ///< running mean of the oversleep (TimerDuration ticks)
++    std::atomic<uint32_t> m_limCount      = { 0u };
++    std::atomic<uint32_t> m_limLate       = { 0u }; ///< waits that ended > 1 ms after the deadline
++    std::atomic<int64_t>  m_limSpinSum    = { 0 };  ///< busy-wait time in this stats window (TimerDuration ticks)
++
++    TimePoint sleepLimiter(TimePoint t0, TimePoint t1);
++
+     void systemSleep(TimerDuration duration);
+ 
+   };

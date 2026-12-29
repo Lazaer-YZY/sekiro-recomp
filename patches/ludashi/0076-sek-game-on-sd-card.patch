@@ -1,0 +1,485 @@
+Sekiro port (0076, 2026-12-25): the game on an SD card, as with the other ports (asked for; our three points).
+- SekStorage (new): the mounted volumes, the game found by itself on every volume (phone storage first: <volume>/Games/Sekiro,
+  <volume>/Sekiro, the app's own folder there), a write probe, drive E: of the container on the game's card, the Menu's saves note.
+- SekSetup.writeStubIni: save_dir is the app's own value at every start (Thor: putIfAbsent kept F: after a move to the card).
+- SekSetup.saveDirFor: the save transfer folder next to the exe on a card too (E:\...\saves); a card the app may not write (Android 10
+  and older can refuse) falls back to the phone's Games/Sekiro/saves, with a line in the Menu (files/sek/saves_place.txt).
+- SekLauncherActivity: no exe chosen, or the chosen one gone: the game is looked for before the picker; a chosen exe on a card that is
+  not in the phone (taken out, e.g. while the game ran) gets "The SD card with your game is not in the phone" at the next start.
+- SekLaunch.launchDir: its last fallback looks on the cards too, not only /storage/emulated/0.
+Menu (MenuDialog: "Saves folder" row, "(SD card)" on the game folder) and second screen (SecondArt.gameExe) are in their Java folders.
+SekSettings.put: synchronized as a whole (our review of 0075: two puts at once could lose a key).
+PC path cases: tools/menu_test/storage/run.sh.
+The card's drive letter: E: only when it is free or already a card's, else the first free letter from G:
+(letters in the drives string, C:, Z: and Wine's dosdevices skipped); none free: saves on the phone with the Menu's note. The letter given
+is recorded in files/sek/card_drive.txt; back on the phone only that letter is taken away, and only while it still holds a card. A mapping
+made by hand is never changed or removed. ensureCardDrive runs before buildLaunchDir so the stub's save_dir has the letter.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLaunch.java b/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
+@@ -33,7 +33,7 @@ public final class SekLaunch {
+     }
+ 
+     /** The folder the game runs from: the shortcut's exe folder (a unix path, or a DOS path under the prefix's drive_c);
+-     *  else C:\sek\game when the app has set it up; else /storage/emulated/0/Games/Sekiro (the device scripts' place). */
++     *  else C:\sek\game when the app has set it up; else Games/Sekiro on the phone's storage or an SD card (patch 0076). */
+     public static File launchDir(String shortcutPath, File driveC) {
+         if (shortcutPath != null) {
+             String p = shortcutPath.replace("\"", "");
+@@ -45,8 +45,14 @@ public final class SekLaunch {
+         }
+         File l = driveC != null ? new File(driveC, "sek/game") : null;
+         if (l != null && l.isDirectory()) return l;
+-        File g = new File("/storage/emulated/0/Games/Sekiro");
+-        return g.isDirectory() ? g : null;
++        File g = new File(android.os.Environment.getExternalStorageDirectory(), "Games/Sekiro");
++        if (g.isDirectory()) return g;
++        File[] vols = new File("/storage").listFiles();   // an SD card: /storage/XXXX-XXXX
++        if (vols != null) for (File v : vols) {
++            File c = new File(v, "Games/Sekiro");
++            if (!v.getName().equals("emulated") && !v.getName().equals("self") && c.isDirectory()) return c;
++        }
++        return null;
+     }
+ 
+     /** The player's game folder (read-only): the picked exe's folder when the app's launch folder runs, else the launch folder. */
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -193,13 +193,39 @@ public class SekLauncherActivity extends AppCompatActivity {
+         if (busy) return;
+         if (!hasFileAccess()) { askFileAccess(); return; }
+         String exe = SekSettings.get(this, SekSettings.EXE_PATH, "");
+-        if (exe.isEmpty()) { askExe(null); return; }
++        // patch 0076: the game found by itself on every volume (phone storage first) when none is chosen or the chosen one is gone;
++        // a chosen exe on an SD card that is not in the phone gets its own screen (the card taken out, e.g. while the game ran)
++        if (!exe.isEmpty() && !new File(exe).isFile()) {
++            String card = SekStorage.missingCard(exe);
++            if (card != null) { cardMissingScreen(card, exe); return; }
++            File found = SekStorage.find(this);
++            if (found == null) { askExe("sekiro.exe is no longer at " + exe + "."); return; }
++            SekLog.i("exe gone from " + exe + ": found at " + found.getPath());
++            SekSettings.put(this, SekSettings.EXE_PATH, exe = found.getPath());
++        }
++        if (exe.isEmpty()) {
++            File found = SekStorage.find(this);
++            if (found == null) { askExe(null); return; }
++            SekLog.i("exe found by itself: " + found.getPath());
++            SekSettings.put(this, SekSettings.EXE_PATH, exe = found.getPath());
++        }
+         String driveC = SekSettings.get(this, SekAot.RUN_DRIVE_C, "");
+         String gpuLost = driveC.isEmpty() ? null : SekGpuLost.take(this, new File(driveC));
+         if (gpuLost != null) { gpuLostScreen(gpuLost); return; }
+         runSetup(new File(exe));
+     }
+ 
++    /** The game's SD card is not in the phone (patch 0076). */
++    void cardMissingScreen(String card, String exe) {
++        SekLog.w("the SD card with " + exe + " is not in the phone");   // the path only: the Save report masks /storage/XXXX-XXXX
++        show("The SD card with your game is not in the phone",
++                "Your game is on the SD card " + card + ", which this phone does not see now. If it was taken out while the game ran, "
++                        + "put it back and start again; your saves are kept. Or pick a sekiro.exe somewhere else.", false);
++        button("Start again", v -> next());
++        button("Pick sekiro.exe", v -> askExe(null));
++        button("Quit", v -> finish());
++    }
++
+     /** The last run ended because the GPU stopped responding (our DXVK wrote C:\sek\gpu_lost.txt and closed the game). */
+     void gpuLostScreen(String line) {
+         show("The GPU stopped responding",
+@@ -239,7 +265,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+         show("Where is your sekiro.exe?",
+                 (problem != null ? problem + "\n\n" : "")
+                         + "Pick the sekiro.exe of your PC game folder (copied to this phone or its SD card). The folder it is in is the "
+-                        + "game folder; nothing else is needed.", false);
++                        + "game folder; nothing else is needed.\n\n"
++                        + "A game copied to " + SekStorage.placesText(this) + " is found without picking.", false);
+         button("Pick sekiro.exe", v -> {
+             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+             i.addCategory(Intent.CATEGORY_OPENABLE);
+@@ -255,7 +282,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+     void typePath() {
+         EditText in = new EditText(this);
+         in.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+-        in.setText(SekSettings.get(this, SekSettings.EXE_PATH, Environment.getExternalStorageDirectory().getPath() + "/Games/Sekiro/sekiro.exe"));
++        String cur = SekSettings.get(this, SekSettings.EXE_PATH, "");
++        in.setText(!cur.isEmpty() ? cur : Environment.getExternalStorageDirectory().getPath() + "/Games/Sekiro/sekiro.exe");
+         new AlertDialog.Builder(this).setTitle("Path of sekiro.exe").setView(in)
+                 .setPositiveButton("OK", (d, w) -> picked(in.getText().toString().trim()))
+                 .setNegativeButton("Cancel", null).setOnDismissListener(x -> immersive()).show();
+@@ -489,6 +517,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+             long t0 = System.currentTimeMillis();
+             s.installPieces(c);
+             JSONObject rep = s.analyse(exe, new File(SekSetup.launchDir(c), SekSetup.RUN_EXE));
++            SekStorage.ensureCardDrive(this, c, exe.getPath());   // patch 0076: the game's SD card gets a drive letter (its saves folder), before the stub's ini
+             List<String> mods = s.buildLaunchDir(c, exe, rep);
+             String aot = s.importAot(c, exe.getParentFile());
+             SekAot.noteRuntime(this, SekSetup.driveC(c));   // the runtime's verdict on the library from the last run
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSettings.java b/app/src/main/java/com/sekirorecomp/app/SekSettings.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSettings.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSettings.java
+@@ -48,7 +48,9 @@ public final class SekSettings {
+ 
+     public static String get(Context ctx, String key, String def) { return load(ctx).optString(key, def); }
+ 
+-    public static void put(Context ctx, String key, Object value) {
++    /** Patch 0076 (2026-12-25; our review of 0075): the whole read-modify-write under the class lock (load and save
++     *  take it too), so two puts at once (the launch thread, the AOT build service, the launcher) cannot lose a key. */
++    public static synchronized void put(Context ctx, String key, Object value) {
+         JSONObject o = load(ctx);
+         try { o.put(key, value); } catch (Exception ignored) {}
+         save(ctx, o);
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -247,8 +247,10 @@ public final class SekSetup {
+         kv.putIfAbsent("language", stubLanguage());
+         // Save transfer (0.2.0): <game folder>\saves as the container sees it. A save put in saves/import/S0000.sl2
+         // replaces the game's at the next start (the old one kept in saves/backup/); each start exports to saves/export/.
+-        String saveDir = saveDirFor(SekSettings.get(ctx, SekSettings.EXE_PATH, ""));
+-        if (saveDir != null) kv.putIfAbsent("save_dir", saveDir);
++        String saveDir = saveDirFor(ctx, SekSettings.get(ctx, SekSettings.EXE_PATH, ""));
++        // patch 0076 (Thor 2026-12-25): the app's own value, replaced at every start (putIfAbsent kept the phone's F: path when the
++        // game moved to a card, so the stub saved to the old place); none when save transfer is off
++        if (saveDir != null) kv.put("save_dir", saveDir); else kv.remove("save_dir");
+         // a release (assets/sek/release.txt): the stub's log off (applyEnv: at every start). Patch 0074: the
+         // release check's first start of the debug twin (same stub DLL) turns it on for that start with files/sek/stub_log_on, which only run-as
+         // on a debuggable build can create, so that it can prove the DLL logs no "TEST:" line. A player's release never has it.
+@@ -263,20 +265,51 @@ public final class SekSetup {
+         writeText(f, b.toString());
+     }
+ 
+-    /** The game folder's saves\ on drive F: (Container.DEFAULT_DRIVES: F: = the phone's shared storage), with its
+-     *  import/ folder created so a file manager shows it; null when the game is elsewhere (an SD card: no drive). */
+-    static String saveDirFor(String exe) {
++    /** The save transfer folder (saves\ with import/ made, so a file manager shows it) as the container sees it: next to the exe
++     *  on the phone's storage (drive F:) or on an SD card (its own letter, E: or the first free one from G:: SekStorage.ensureCardDrive,
++     *  which runs first; patch 0076). A card the app may not write (Android 10 and older can refuse), or one that got no free letter,
++     *  falls back to the phone's Games/Sekiro/saves, and the Menu's Saves folder row says so.
++     *  null when the game is in neither place (save transfer off). */
++    static String saveDirFor(Context ctx, String exe) {
+         if (exe == null || exe.isEmpty()) return null;
+         File game = new File(exe).getParentFile();
+         if (game == null) return null;
+-        String root = android.os.Environment.getExternalStorageDirectory().getAbsolutePath(), p = game.getAbsolutePath();
+-        if (p.equals("/sdcard") || p.startsWith("/sdcard/")) p = root + p.substring("/sdcard".length());
+-        if (!(p.equals(root) || p.startsWith(root + "/"))) { SekLog.w("save transfer off: the game folder is not on the phone's shared storage"); return null; }
+-        File imp = new File(p, "saves/import");
++        String root = android.os.Environment.getExternalStorageDirectory().getAbsolutePath();
++        String p = SekStorage.normalise(game.getAbsolutePath(), root), card = SekStorage.cardRoot(p, root);
++        File saves;
++        String dos;
++        if (card != null) {
++            File s = new File(p, "saves");
++            char letter = SekStorage.cardDriveFor(ctx, card);
++            if (letter == 0) {
++                saves = new File(root, "Games/Sekiro/saves"); dos = SekStorage.dosPath(saves.getPath(), root, 'F');
++                SekLog.w("save transfer: no drive letter for the SD card: the phone's Games/Sekiro/saves is used");
++                SekStorage.notePlace(ctx, "Phone storage: Games/Sekiro/saves",
++                        "No drive letter is free for the SD card in the Windows environment, so the saves folder is on the phone's storage.");
++            } else if (SekStorage.writable(new File(s, "import"))) {
++                saves = s; dos = SekStorage.dosPath(s.getPath(), card, letter);
++                SekStorage.notePlace(ctx, "SD card: " + rel(p, card) + "/saves", "Put a save in saves/import on the SD card; each start exports to saves.");
++            } else {
++                saves = new File(root, "Games/Sekiro/saves"); dos = SekStorage.dosPath(saves.getPath(), root, 'F');
++                SekLog.w("save transfer: the SD card cannot be written on this phone: the phone's Games/Sekiro/saves is used");
++                SekStorage.notePlace(ctx, "Phone storage: Games/Sekiro/saves",
++                        "This phone does not let the app write to the SD card, so the saves folder is on the phone's storage.");
++            }
++        } else if (SekStorage.under(p, root)) {
++            saves = new File(p, "saves"); dos = SekStorage.dosPath(saves.getPath(), root, 'F');
++            SekStorage.notePlace(ctx, "Phone storage: " + rel(p, root) + "/saves", "Put a save in saves/import; each start exports to saves.");
++        } else {
++            SekLog.w("save transfer off: the game folder is neither on the phone's storage nor on an SD card");
++            SekStorage.notePlace(ctx, "Off", "The game folder is neither on the phone's storage nor on an SD card.");
++            return null;
++        }
++        File imp = new File(saves, "import");
+         if (!imp.isDirectory() && !imp.mkdirs()) SekLog.w("save transfer: cannot create " + imp);
+-        return "F:" + p.substring(root.length()).replace('/', '\\') + "\\saves";
++        return dos;
+     }
+ 
++    private static String rel(String p, String root) { return p.length() > root.length() ? p.substring(root.length() + 1) : "."; }
++
+     /** A release build (sek_app_build.sh SEK_VERSION: assets/sek/release.txt): no diagnostics on by default. */
+     static boolean isRelease(Context ctx) {
+         try (InputStream in = ctx.getAssets().open("sek/release.txt")) { return true; } catch (IOException e) { return false; }
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekStorage.java b/app/src/main/java/com/sekirorecomp/app/SekStorage.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekStorage.java
+@@ -0,0 +1,272 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.os.Environment;
++
++import com.winlator.cmod.container.Container;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Sekiro port (patch 0076, 2026-12-25; the game on an SD card as with the other ports; modelled on another port's GameStorage,
++ * patches 0502/0504, and the common playbook's GameStorage.candidates).
++ *  - Reading: the app (targetSdk 28, all-files access) reads the game in place on any mounted volume (/storage/XXXX-XXXX/...).
++ *  - Finding: with no exe chosen, or one that is gone, sekiro.exe is looked for on every volume, phone storage first:
++ *    <volume>/Games/Sekiro, <volume>/Sekiro and the app's own folder there (<volume>/Android/data/<package>/files/Sekiro).
++ *  - Saves: the save transfer folder (saves/import, the exports) sits next to the exe. A card gets its own drive letter in the
++ *    container (E:, or the first free one from G: when E: is someone else's; cardLetter), so the stub reaches it by a DOS path.
++ *    A mapping made by hand is never changed or removed: the app removes only the letter it recorded (CARD_FILE). Android 11 and later let the app write to the card (another port checked 13); older
++ *    ones may refuse, so a write probe decides, and the phone's Games/Sekiro/saves is used instead (the Menu says so).
++ *  - A card taken out: the next start says the card is not in the phone instead of "no file".
++ * The String methods are pure (no Android calls) so tools/menu_test/storage tests them on the PC.
++ */
++public final class SekStorage {
++    private SekStorage() {}
++
++    /** The drive letter the game's SD card gets first in the container (C: Windows, D: Download, F: phone storage, Z: root);
++     *  when E: is taken by a mapping that is not a card, the first free letter from G: (cardLetter). */
++    public static final char CARD_DRIVE = 'E';
++    /** The letter the app gave the card and its root, "G\n/storage/XXXX-XXXX\n" (files/sek/card_drive.txt): only this letter is
++     *  ever taken away again (2026-12-25: never touch a mapping somebody made by hand). */
++    public static final String CARD_FILE = "sek/card_drive.txt";
++    /** The Menu's "Saves folder" row: line 1 the summary, line 2 the detail (files/sek/saves_place.txt). */
++    public static final String PLACE_FILE = "sek/saves_place.txt";
++
++    // ---- pure path rules ----
++
++    /** /sdcard/... as the primary volume's path; any other path as it is. */
++    public static String normalise(String p, String primary) {
++        if (p.equals("/sdcard") || p.startsWith("/sdcard/")) return primary + p.substring("/sdcard".length());
++        return p;
++    }
++
++    /** True when p is root or inside it. */
++    public static boolean under(String p, String root) { return p.equals(root) || p.startsWith(root + "/"); }
++
++    /** The card volume root (/storage/XXXX-XXXX) holding p, or null when p is on the phone's storage or not on a volume. */
++    public static String cardRoot(String p, String primary) {
++        p = normalise(p, primary);
++        if (under(p, primary) || under(p, "/storage/emulated") || under(p, "/storage/self")) return null;
++        if (!p.startsWith("/storage/") || p.length() <= 9) return null;
++        int s = p.indexOf('/', 9);
++        String root = s > 0 ? p.substring(0, s) : p;
++        return root.length() > 9 ? root : null;
++    }
++
++    /** p (inside root) as a DOS path on drive letter: F:\Games\Sekiro\saves. */
++    public static String dosPath(String p, String root, char letter) {
++        String rel = p.length() > root.length() ? p.substring(root.length()) : "";
++        return letter + ":" + (rel.isEmpty() ? "\\" : rel.replace('/', '\\'));
++    }
++
++    /** The container's drives string (upstream form "F:/path D:/path") with letter set to root, or removed when root is null. */
++    public static String drivesWith(String drives, char letter, String root) {
++        StringBuilder b = new StringBuilder();
++        int i = drives.indexOf(':');
++        while (i > 0) {
++            int next = drives.indexOf(':', i + 1);
++            char l = drives.charAt(i - 1);
++            String path = drives.substring(i + 1, next != -1 ? next - 1 : drives.length());
++            if (Character.toUpperCase(l) != Character.toUpperCase(letter)) b.append(l).append(':').append(path);
++            i = next;
++        }
++        if (root != null) b.append(Character.toUpperCase(letter)).append(':').append(root);
++        return b.toString();
++    }
++
++    /** The drives string as letter (upper case) -> path, in order (the same reading as drivesWith). */
++    static Map<Character, String> driveMap(String drives) {
++        Map<Character, String> m = new LinkedHashMap<>();
++        int i = drives.indexOf(':');
++        while (i > 0) {
++            int next = drives.indexOf(':', i + 1);
++            m.put(Character.toUpperCase(drives.charAt(i - 1)), drives.substring(i + 1, next != -1 ? next - 1 : drives.length()));
++            i = next;
++        }
++        return m;
++    }
++
++    /** The letter for the game's card (patch 0076, 2026-12-25), 0 when none is free:
++     *  1. a letter that already holds this card; 2. ours (the recorded letter) while it still holds a card; 3. E: when it holds a card
++     *  (left over from another card, or ours from a build before the record) or is free; 4. the first letter from G: to Y: that neither
++     *  the drives string nor used (Wine's: C, Z and what dosdevices holds) has. A letter holding a path that is not a card is never taken. */
++    public static char cardLetter(String drives, String used, String card, String primary, char ours) {
++        Map<Character, String> m = driveMap(drives);
++        String u = used.toUpperCase();
++        for (Map.Entry<Character, String> d : m.entrySet()) if (card.equals(d.getValue())) return d.getKey();
++        ours = Character.toUpperCase(ours);
++        if (ours != 0 && m.containsKey(ours) && cardRoot(m.get(ours), primary) != null) return ours;
++        String e = m.get(CARD_DRIVE);
++        if (e != null ? cardRoot(e, primary) != null : u.indexOf(CARD_DRIVE) < 0) return CARD_DRIVE;
++        for (char l = 'G'; l <= 'Y'; l++) if (!m.containsKey(l) && u.indexOf(l) < 0) return l;
++        return 0;
++    }
++
++    /** The game is back on the phone: the letter to take away, 0 for none. With a record (ours, ourRoot): ours only while it still
++     *  holds a card; one changed by hand stays. Without one (a build before the record): E: when it holds a card, as before. */
++    public static char letterToRemove(String drives, char ours, String primary) {
++        Map<Character, String> m = driveMap(drives);
++        char l = ours != 0 ? Character.toUpperCase(ours) : CARD_DRIVE;
++        String p = m.get(l);
++        return p != null && cardRoot(p, primary) != null ? l : 0;
++    }
++
++    /** /storage/XXXX-XXXX for the app folder /storage/XXXX-XXXX/Android/data/<package>/files; null for another shape. */
++    public static String volumeRootOfAppFolder(String appFiles) {
++        int a = appFiles.indexOf("/Android/data/");
++        return a > 0 ? appFiles.substring(0, a) : null;
++    }
++
++    /** The game folders to look in, in order: for each volume (phone first) <root>/Games/Sekiro, <root>/Sekiro, <app folder>/Sekiro. */
++    public static List<String> candidates(List<String> roots, List<String> appFolders) {
++        List<String> out = new ArrayList<>();
++        for (int i = 0; i < roots.size(); i++) {
++            String r = roots.get(i);
++            out.add(r + "/Games/Sekiro");
++            out.add(r + "/Sekiro");
++            String a = i < appFolders.size() ? appFolders.get(i) : null;
++            if (a != null) out.add(a + "/Sekiro");
++        }
++        return out;
++    }
++
++    /** The card id (XXXX-XXXX) when exe is on a card whose volume is not mounted now, else null. */
++    public static String missingCardId(String exe, String primary, boolean rootMounted) {
++        String card = cardRoot(exe, primary);
++        if (card == null || rootMounted) return null;
++        return card.substring("/storage/".length());
++    }
++
++    // ---- on the phone ----
++
++    /** Volume roots (phone storage first) and the app's own folder on each, from getExternalFilesDirs (it makes the folders). */
++    public static void volumes(Context ctx, List<String> roots, List<String> appFolders) {
++        String primary = Environment.getExternalStorageDirectory().getAbsolutePath();
++        roots.add(primary);
++        File own = ctx.getExternalFilesDir(null);
++        appFolders.add(own != null ? own.getAbsolutePath() : null);
++        File[] dirs;
++        try { dirs = ctx.getExternalFilesDirs(null); } catch (RuntimeException e) { dirs = null; }
++        if (dirs == null) return;
++        for (int i = 1; i < dirs.length; i++) {   // [0] is the phone's own storage; null: a volume not mounted now
++            if (dirs[i] == null) continue;
++            String root = volumeRootOfAppFolder(dirs[i].getAbsolutePath());
++            if (root == null || roots.contains(root)) continue;
++            roots.add(root);
++            appFolders.add(dirs[i].getAbsolutePath());
++        }
++    }
++
++    /** A game folder holds sekiro.exe and Data1.bhd. */
++    public static File exeIn(File dir) {
++        File[] c = dir.listFiles((d, n) -> n.equalsIgnoreCase("sekiro.exe"));
++        if (c == null || c.length == 0 || !c[0].isFile()) return null;
++        return new File(dir, "Data1.bhd").isFile() || new File(dir, "data1.bhd").isFile() ? c[0] : null;
++    }
++
++    /** The first sekiro.exe found on any volume, or null. */
++    public static File find(Context ctx) {
++        List<String> roots = new ArrayList<>(), apps = new ArrayList<>();
++        volumes(ctx, roots, apps);
++        for (String d : candidates(roots, apps)) {
++            File f = exeIn(new File(d));
++            if (f != null) return f;
++        }
++        return null;
++    }
++
++    /** The places find() looks in, for the "where is sekiro.exe" screen. */
++    public static String placesText(Context ctx) {
++        List<String> roots = new ArrayList<>(), apps = new ArrayList<>();
++        volumes(ctx, roots, apps);
++        return roots.size() > 1 ? "Games/Sekiro on the phone's storage or the SD card" : "Games/Sekiro on the phone's storage";
++    }
++
++    /** The card id when exe's SD card is not in the phone now, else null. */
++    public static String missingCard(String exe) {
++        String primary = Environment.getExternalStorageDirectory().getAbsolutePath();
++        String card = cardRoot(exe, primary);
++        if (card == null) return null;
++        boolean mounted = new File(card).isDirectory()
++                && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(new File(card)));
++        return missingCardId(exe, primary, mounted);
++    }
++
++    /** dir made if needed, and a file written and removed there (our own probe file, by its exact name). */
++    public static boolean writable(File dir) {
++        if (!dir.isDirectory() && !dir.mkdirs()) return false;
++        File probe = new File(dir, ".sek_write_probe");
++        try (FileOutputStream o = new FileOutputStream(probe)) { o.write('1'); }
++        catch (Exception e) { return false; }
++        return probe.delete() || !probe.exists();
++    }
++
++    /** Drive E: of the container on the game's SD card (the stub's save folder there is a DOS path), or taken away again when
++     *  the game is back on the phone and E: still points at a card. Saved at once: the start links the drives from the file. */
++    public static void ensureCardDrive(Context ctx, Container c, String exe) {
++        String primary = Environment.getExternalStorageDirectory().getAbsolutePath();
++        String card = exe == null || exe.isEmpty() ? null : cardRoot(exe, primary);
++        String drives = c.getDrives(), next = drives, msg = null;
++        File rec = new File(ctx.getFilesDir(), CARD_FILE);
++        String[] r = readLines(rec);
++        char ours = r.length >= 1 && r[0].length() == 1 ? r[0].charAt(0) : 0;
++        if (card != null) {
++            StringBuilder used = new StringBuilder("CZ");
++            String[] dos = new File(c.getRootDir(), ".wine/dosdevices").list();
++            if (dos != null) for (String n : dos) if (n.matches("[A-Za-z]::?")) used.append(n.charAt(0));
++            char l = cardLetter(drives, used.toString(), card, primary, ours);
++            if (l == 0) {
++                if (rec.isFile() && !rec.delete()) SekLog.w("drives: cannot remove " + rec);
++                SekLog.w("drives: no free drive letter for the SD card " + card + ": the saves folder stays on the phone's storage");
++                return;
++            }
++            writeLines(rec, l + "\n" + card + "\n");
++            next = drivesWith(drives, l, card);
++            msg = l + ": is the SD card " + card;
++        } else {
++            char l = letterToRemove(drives, ours, primary);
++            if (l != 0) { next = drivesWith(drives, l, null); msg = l + ": taken away (the game is on the phone)"; }
++            if (rec.isFile() && !rec.delete()) SekLog.w("drives: cannot remove " + rec);
++        }
++        if (next.equals(drives)) return;
++        c.setDrives(next);
++        c.saveData();
++        SekLog.i("drives: " + msg);
++    }
++
++    /** The SD card's letter for saveDirFor: the recorded one when it is this card's (ensureCardDrive runs first), else 0. */
++    static char cardDriveFor(Context ctx, String card) {
++        String[] r = readLines(new File(ctx.getFilesDir(), CARD_FILE));
++        return r.length >= 2 && r[0].length() == 1 && r[1].equals(card) ? r[0].charAt(0) : 0;
++    }
++
++    private static String[] readLines(File f) {
++        try { return f.isFile() ? new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8").trim().split("\n") : new String[0]; }
++        catch (Exception e) { SekLog.w("drives: " + e); return new String[0]; }
++    }
++
++    private static void writeLines(File f, String s) {
++        try {
++            f.getParentFile().mkdirs();
++            File tmp = new File(f.getPath() + ".tmp");
++            try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(s.getBytes("UTF-8")); }
++            if (!tmp.renameTo(f)) SekLog.w("drives: cannot write " + f);
++        } catch (Exception e) { SekLog.w("drives: " + e); }
++    }
++
++    /** The Menu's "Saves folder" row (see PLACE_FILE). */
++    static void notePlace(Context ctx, String summary, String detail) {
++        try {
++            File f = new File(ctx.getFilesDir(), PLACE_FILE);
++            f.getParentFile().mkdirs();
++            File tmp = new File(f.getPath() + ".tmp");
++            try (FileOutputStream o = new FileOutputStream(tmp)) { o.write((summary + "\n" + detail + "\n").getBytes("UTF-8")); }
++            if (!tmp.renameTo(f)) SekLog.w("saves place: cannot write " + f);
++        } catch (Exception e) { SekLog.w("saves place: " + e); }
++    }
++}

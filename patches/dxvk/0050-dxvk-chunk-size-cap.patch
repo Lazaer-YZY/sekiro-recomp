@@ -1,0 +1,71 @@
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 150bb4c..2d4508b 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <cstdlib>
+ #include <iomanip>
+ #include <sstream>
+ 
+@@ -596,6 +597,31 @@ namespace dxvk {
+ 
+ 
+ 
++  // Sekiro port: DXVK_SEK_CHUNK_MB=<n> caps the size of the memory blocks, for phones where GPU
++  // memory is the phone's own memory. Every pool ends in a partly filled block and keeps empty
++  // ones (freeEmptyChunksInPool: one of the pool's size, four when mapped), so 256 MB blocks can
++  // hold hundreds of unused megabytes. Unset or 0: as upstream.
++  static VkDeviceSize sekChunkCap() {
++    static const VkDeviceSize s_cap = [] {
++      std::string env = env::getEnvVar("DXVK_SEK_CHUNK_MB");
++      return VkDeviceSize(std::max(0, std::atoi(env.c_str()))) << 20u;
++    }();
++    return s_cap;
++  }
++
++
++  // Sekiro port: DXVK_SEK_DEFRAG_SHARE=<n>: memory is moved together once more than 1/n of the used
++  // pages is lost in holes. Unset: 8, as upstream (300 MB of holes stay on an 8 GB phone).
++  static uint32_t sekDefragShare() {
++    static const uint32_t s_share = [] {
++      std::string env = env::getEnvVar("DXVK_SEK_DEFRAG_SHARE");
++      int n = std::atoi(env.c_str());
++      return n > 0 ? uint32_t(n) : 8u;
++    }();
++    return s_share;
++  }
++
++
+   DxvkMemoryAllocator::DxvkMemoryAllocator(DxvkDevice* device)
+   : m_device(device), m_sharingModeInfo(m_device->getSharingMode()) {
+     VkPhysicalDeviceMemoryProperties memInfo = m_device->adapter()->memoryProperties();
+@@ -734,6 +760,9 @@ namespace dxvk {
+           maxChunkSize = std::min(maxChunkSize, type.heap->properties.size / MinAllocationsPerHeap);
+           maxChunkSize = std::max(maxChunkSize, selectedPool.maxChunkSize);
+ 
++          if (sekChunkCap())
++            maxChunkSize = selectedPool.maxChunkSize;
++
+           // Unlike on system memory heaps, we want to try and fit in multiple
+           // allocations into one chunk because these tend to get discarded often.
+           minResourcesPerChunk = std::clamp(uint32_t(maxChunkSize / size), 1u, 3u);
+@@ -1850,6 +1879,9 @@ namespace dxvk {
+     while (MinAllocationsPerHeap * size > type.heap->properties.size)
+       size /= 2u;
+ 
++    if (sekChunkCap())
++      size = std::min(size, sekChunkCap());
++
+     // Always use at least the minimum chunk size
+     return std::max(size, DxvkMemoryPool::MinChunkSize);
+   }
+@@ -2374,7 +2406,7 @@ namespace dxvk {
+ 
+       // Allow for more "wasted" system memory since it's usually less of an issue
+       uint32_t tolerance = (type.heap->properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+-        ? pagesUsed / 8u
++        ? pagesUsed / sekDefragShare()
+         : pagesUsed / 3u;
+ 
+       if (pagesUsed + tolerance + pagesPerChunk >= pagesTotal)

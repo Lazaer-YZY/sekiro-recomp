@@ -1,0 +1,19 @@
+Sekiro port (0074, 2026-12-25): the release check's first start can see the stub's log. A release keeps the stub's log off at every start;
+the debug twin of a release candidate (same stub DLL) turns it on for a start with files/sek/stub_log_on, which only run-as on a debuggable build
+can create, so the check can prove the DLL logs no "TEST:" line (a default compiled into the stub). A player's release never has it.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -249,7 +249,10 @@
+         // replaces the game's at the next start (the old one kept in saves/backup/); each start exports to saves/export/.
+         String saveDir = saveDirFor(SekSettings.get(ctx, SekSettings.EXE_PATH, ""));
+         if (saveDir != null) kv.putIfAbsent("save_dir", saveDir);
+-        if (isRelease(ctx)) kv.put("log", "0");   // a release (assets/sek/release.txt): the stub's log off (applyEnv: at every start)
++        // a release (assets/sek/release.txt): the stub's log off (applyEnv: at every start). Patch 0074: the
++        // release check's first start of the debug twin (same stub DLL) turns it on for that start with files/sek/stub_log_on, which only run-as
++        // on a debuggable build can create, so that it can prove the DLL logs no "TEST:" line. A player's release never has it.
++        if (isRelease(ctx) && !new File(ctx.getFilesDir(), "sek/stub_log_on").exists()) kv.put("log", "0");
+         else kv.putIfAbsent("log", "1");
+         StringBuilder b = new StringBuilder();
+         for (Map.Entry<String, Map<String, String>> s : secs.entrySet()) {

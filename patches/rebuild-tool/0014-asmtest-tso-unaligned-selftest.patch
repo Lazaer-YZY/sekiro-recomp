@@ -1,0 +1,115 @@
+diff -ruN a/src/asmtest.cpp b/src/asmtest.cpp
+--- a/src/asmtest.cpp
++++ b/src/asmtest.cpp
+@@ -578,6 +578,80 @@
+   return "PASS";
+ }
+ 
++// Ordered accesses that are not naturally aligned (lever 7, --tso-unaligned=trap): at --tso=full every guest load and store is ordered, and an x86
++// program may put them anywhere. Each is lowered with the alignment test (check: the unaligned path is a plain access + barrier) or without it
++// (trap: a plain acquire / release access; on an LSE2 host only one that crosses 16 bytes faults and the runtime emulates it). The values must be
++// the same either way; on this x86 host nothing faults, so this checks the lowering's values, the Thor's fault handler is checked by the bench.
++//   mov rbx, D ; rax = [rbx+0x0f] (8 bytes over 16) ; ecx = [rbx+0x1e] (4 over 32) ; edx = word [rbx+0x2f] (2 over 48) ; rsi = [rbx+0x41]
++//   (8, unaligned inside a 16-byte block) ; [rbx+0x5d] = rax (8 over 0x60) ; [rbx+0x6e] = ecx (4 over 0x70) ; rdi = [rbx+0x5d] ; r8d = [rbx+0x6e]
++//   r9 = movsx word [rbx+0x7f] (2 over 0x80, sign-extended) ; add rbx, 0x80 ; xmm0 = movdqu [rbx+7] (16 over 0x90) ; movdqu [rbx+0x29] = xmm0
++//   (16 over 0xb0) ; r10 = [rbx+0x29] ; r11 = [rbx+0x31] ; hlt
++std::string runTsoUnalignedTest(int opt) {
++  constexpr uint64_t D = 0xe0000000;
++  std::vector<uint8_t> code = {0x48, 0xbb};
++  for (int i = 0; i < 8; ++i) code.push_back(uint8_t(D >> (8 * i)));
++  const uint8_t rest[] = {0x48, 0x8b, 0x43, 0x0f,  0x8b, 0x4b, 0x1e,  0x0f, 0xb7, 0x53, 0x2f,  0x48, 0x8b, 0x73, 0x41,  0x48, 0x89, 0x43, 0x5d,
++                          0x89, 0x4b, 0x6e,  0x48, 0x8b, 0x7b, 0x5d,  0x44, 0x8b, 0x43, 0x6e,  0x4c, 0x0f, 0xbf, 0x4b, 0x7f,
++                          0x48, 0x81, 0xc3, 0x80, 0, 0, 0,  0xf3, 0x0f, 0x6f, 0x43, 0x07,  0xf3, 0x0f, 0x7f, 0x43, 0x29,  0x4c, 0x8b, 0x53, 0x29,
++                          0x4c, 0x8b, 0x5b, 0x31,  0xf4};
++  code.insert(code.end(), rest, rest + sizeof rest);
++  uint8_t pat[256];
++  for (int i = 0; i < 256; ++i) pat[i] = uint8_t(i * 37 + 11);
++  auto ld = [&](unsigned o, unsigned n) { uint64_t v = 0; memcpy(&v, pat + o, n); return v; };
++  const uint64_t wRax = ld(0x0f, 8), wRcx = ld(0x1e, 4), wRdx = ld(0x2f, 2), wRsi = ld(0x41, 8), wR9 = (uint64_t)(int64_t)(int16_t)ld(0x7f, 2);
++  const uint64_t wLo = ld(0x87, 8), wHi = ld(0x8f, 8);
++  for (bool check : {true, false}) {
++    const std::string mode = check ? "check" : "trap";
++    mapFixed(0xe8000000 - PageSz, PageSz * 2);
++    mapFixed(D, PageSz);
++    memcpy((void*)D, pat, sizeof pat);
++    mapFixed(CodeBase, PageSz);
++    memset((void*)CodeBase, 0xcc, PageSz);
++    memcpy((void*)CodeBase, code.data(), code.size());
++    static ElfImage img; img.base = 0;
++    LiftOptions lo; lo.gapUnits = false; lo.multiblock = true; lo.tso = TsoLevel::Full;
++    TargetSpec ts; ts.aarch64 = false; ts.opt = opt;
++    Jit jit(img, lo, ts);
++    g_jit = &jit;
++    jit.tsoAlignCheck = check;
++    const uint64_t hi = CodeBase + code.size();
++    jit.rangeEnd = [hi](uint64_t t) -> uint64_t { return t >= CodeBase && t < hi ? hi : 0; };
++    if (!jit.err.empty()) return "FAIL jit init: " + jit.err;
++    alignas(64) static CPUState st;
++    static CPUState::gdt_segment gdt[32];
++    new (&st) CPUState();
++    st.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_GDT] = gdt;
++    st.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_LDT] = gdt;
++    st.cs_idx = CPUState::DEFAULT_USER_CS << 3;
++    auto* cs = CPUState::GetSegmentFromIndex(st, st.cs_idx);
++    CPUState::SetGDTBase(cs, 0); CPUState::SetGDTLimit(cs, 0xFFFFFu); cs->L = 1; cs->D = 0;
++    st.gregs[4] = 0xe8000000;
++    st.rip = CodeBase;
++    if (!jit.compile(CodeBase, hi)) return "FAIL compile (" + mode + "): " + jit.err + jit.liftFailure;
++    Jit::Fn entry = jit.find(CodeBase);
++    if (!entry) return "FAIL no entry";
++    struct sigaction sa {}; sa.sa_handler = jitOnSignal; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_NODEFER | SA_ONSTACK;
++    static char altstack[1 << 16];
++    stack_t ss {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack; sigaltstack(&ss, nullptr);
++    for (int sg : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigaction(sg, &sa, nullptr);
++    alarm(20);
++    g_haltKind = 0;
++    if (sigsetjmp(g_halt, 1) == 0) entry(&st);
++    alarm(0);
++    if (g_haltKind != 1) return "FAIL " + mode + ": the unit did not reach hlt (halt kind " + std::to_string(g_haltKind) + ")";
++    const struct { const char* what; uint64_t got, want; } r[] = {
++      {"rax (8 bytes over 16)", st.gregs[0], wRax}, {"rcx (4 over 32)", st.gregs[1], wRcx}, {"rdx (2 over 48)", st.gregs[2], wRdx},
++      {"rsi (8, unaligned inside 16)", st.gregs[6], wRsi}, {"rdi (store + load over 0x60)", st.gregs[7], wRax},
++      {"r8 (store + load over 0x70)", st.gregs[8], wRcx}, {"r9 (sign-extended 2 over 0x80)", st.gregs[9], wR9},
++      {"xmm0 low (16 over 0x90)", st.xmm.sse.data[0][0], wLo}, {"xmm0 high", st.xmm.sse.data[0][1], wHi},
++      {"r10 (16-byte store over 0xb0, low)", st.gregs[10], wLo}, {"r11 (high)", st.gregs[11], wHi},
++    };
++    for (auto& x : r)
++      if (x.got != x.want) return "FAIL " + mode + ": " + x.what + ": got " + hex(x.got) + ", want " + hex(x.want);
++  }
++  return "PASS";
++}
++
+ // Hook slots (docs/RECOMP_ABI.md, "Hook slots"): at a hook site the unit tests bbr_hook_slot[k]; when set it spills the state, calls the slot and
+ // acts on the result: 0 = run the instruction, 1 = rip set by the callback (a resume point of the site, or the dispatcher), 2 = the callback
+ // returned from the function. The slot may be set and cleared while the code runs. Each case compiles its own unit set.
+@@ -957,7 +1031,7 @@
+ int main(int argc, char** argv) {
+   setpriority(PRIO_PROCESS, 0, 19);
+   std::string fexDir = "out/recomp-fex", nasm = BBR_NASM, outFile = "out/recomp/asmtest.txt", filter;
+-  int opt = 1; unsigned jobs = 22; bool verbose = false; bool listAll = false, resumeTest = false, hookTest = false, variantTest = false, granularTest = false, nullTest = false, dirtyBodyTest = false, bodyTrapTest = false, cpuidDiff = false;
++  int opt = 1; unsigned jobs = 22; bool verbose = false; bool listAll = false, tsoUnalignedTest = false, resumeTest = false, hookTest = false, variantTest = false, granularTest = false, nullTest = false, dirtyBodyTest = false, bodyTrapTest = false, cpuidDiff = false;
+   for (int i = 1; i < argc; ++i) {
+     auto is = [&](const char* s) { return !strcmp(argv[i], s); };
+     auto arg = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing argument\n"); exit(2); } return argv[++i]; };
+@@ -983,6 +1057,7 @@
+     else if (is("--granular-selftest")) granularTest = true;
+     else if (is("--variant-selftest")) variantTest = true;
+     else if (is("--null-selftest")) nullTest = true;
++    else if (is("--tso-unaligned-selftest")) tsoUnalignedTest = true; // lever 7: misaligned / 16-byte-crossing ordered accesses, check vs trap
+     else if (is("--dirty-body-selftest")) dirtyBodyTest = true;
+     else if (is("--body-trap-selftest")) bodyTrapTest = true;
+     else if (is("--cpuid-diff")) cpuidDiff = true;
+@@ -1028,6 +1103,13 @@
+     printf("dirty body self-test: %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "PASS" : "FAIL");
+     return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+   }
++  if (tsoUnalignedTest) {
++    const pid_t pid = fork();
++    if (pid == 0) { const std::string v = runTsoUnalignedTest(opt); puts(v.c_str()); fflush(stdout); _exit(v == "PASS" ? 0 : 1); }
++    int st = 0; waitpid(pid, &st, 0);
++    printf("unaligned ordered access self-test: %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "PASS" : "FAIL");
++    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
++  }
+   if (nullTest) {
+     const pid_t pid = fork();
+     if (pid == 0) { const std::string v = runNullAccessTest(opt); puts(v.c_str()); fflush(stdout); _exit(v == "PASS" ? 0 : 1); }

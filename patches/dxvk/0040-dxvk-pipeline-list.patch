@@ -1,0 +1,1217 @@
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index e401593..65e2113 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -135,6 +135,7 @@ namespace dxvk {
+     }
+     
+     *pShader = std::move(module);
++    pDevice->GetDXVKDevice()->notifyShaderCreated(pShader->GetShader());
+     return S_OK;
+   }
+   
+diff --git a/src/dxvk/dxvk_compute.cpp b/src/dxvk/dxvk_compute.cpp
+index 60465c5..926e5ec 100644
+--- a/src/dxvk/dxvk_compute.cpp
++++ b/src/dxvk/dxvk_compute.cpp
+@@ -18,6 +18,7 @@ namespace dxvk {
+           DxvkShaderPipelineLibrary*  library)
+   : m_device        (device),
+     m_stats         (&pipeMgr->m_stats),
++    m_manager       (pipeMgr),
+     m_library       (library),
+     m_libraryHandle (VK_NULL_HANDLE),
+     m_shaders       (std::move(shaders)),
+@@ -46,7 +47,12 @@ namespace dxvk {
+       // Retrieve actual pipeline handle on first use. This
+       // may wait for an ongoing compile job to finish, or
+       // compile the pipeline immediately on the calling thread.
++      int64_t t0 = m_manager->pipeList().now();
+       m_libraryHandle = m_library->acquirePipelineHandle().handle;
++
++      if (t0)
++        m_manager->pipeList().log('C', t0, str::format("lib ", m_shaders.cs->getShaderKey().sha1().toString().substr(0, 8)));
++
+       return m_libraryHandle;
+     } else {
+       // Slow path for compute shaders that do use spec constants
+@@ -56,8 +62,15 @@ namespace dxvk {
+         std::lock_guard<dxvk::mutex> lock(m_mutex);
+         instance = this->findInstance(state);
+ 
+-        if (!instance)
++        if (!instance) {
++          int64_t t0 = m_manager->pipeList().now();
+           instance = this->createInstance(state);
++
++          if (t0)
++            m_manager->pipeList().log('C', t0, str::format("spec ", m_shaders.cs->getShaderKey().sha1().toString().substr(0, 8)));
++
++          m_manager->pipeList().recordCompute(m_shaders.cs, state.sc);
++        }
+       }
+ 
+       return instance->handle;
+diff --git a/src/dxvk/dxvk_compute.h b/src/dxvk/dxvk_compute.h
+index 6252ef0..ca09739 100644
+--- a/src/dxvk/dxvk_compute.h
++++ b/src/dxvk/dxvk_compute.h
+@@ -128,6 +128,7 @@ namespace dxvk {
+     
+     DxvkDevice*                 m_device;    
+     DxvkPipelineStats*          m_stats;
++    DxvkPipelineManager*        m_manager;
+ 
+     DxvkShaderPipelineLibrary*  m_library;
+     VkPipeline                  m_libraryHandle;
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index a35626f..e26b89f 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -506,6 +506,12 @@ namespace dxvk {
+   }
+   
+   
++  void DxvkDevice::notifyShaderCreated(
++    const Rc<DxvkShader>&           shader) {
++    m_objects.pipelineManager().pipeList().notifyShader(shader);
++  }
++
++
+   void DxvkDevice::requestCompileShader(
+     const Rc<DxvkShader>&           shader) {
+     m_objects.pipelineManager().requestCompileShader(shader);
+@@ -543,6 +549,13 @@ namespace dxvk {
+     latencyInfo.frameId = frameId;
+ 
+     m_submissionQueue.present(presentInfo, latencyInfo, status);
++
++    { std::unique_lock<sync::Spinlock> drawLock(m_statLock);
++      uint64_t draws = m_statCounters.getCtr(DxvkStatCounter::CmdDrawCalls)
++                     + m_statCounters.getCtr(DxvkStatCounter::CmdDrawsMerged);
++      drawLock.unlock();
++      m_objects.pipelineManager().pipeList().notifyFrame(draws);
++    }
+     
+     std::lock_guard<sync::Spinlock> statLock(m_statLock);
+     m_statCounters.addCtr(DxvkStatCounter::QueuePresentCount, 1);
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index d77a888..196bd44 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -542,6 +542,13 @@ namespace dxvk {
+      */
+     void registerShader(
+       const Rc<DxvkShader>&         shader);
++
++    /**
++     * \brief Announces a shader the application can bind (Sekiro port, 0040)
++     * \param [in] shader The object every user of this shader gets
++     */
++    void notifyShaderCreated(
++      const Rc<DxvkShader>&         shader);
+     
+     /**
+      * \brief Prioritizes compilation of a given shader
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index b9fbaad..94a5c6a 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -1074,6 +1074,9 @@ namespace dxvk {
+       instance = this->findInstance(state);
+ 
+       if (!instance) {
++        auto& list = m_manager->pipeList();
++        int64_t t0 = list.now();
++
+         // Keep pipeline object locked, at worst we're going to stall
+         // a state cache worker and the current thread needs priority.
+         bool canCreateBasePipeline = this->canCreateBasePipeline(state);
+@@ -1083,6 +1086,11 @@ namespace dxvk {
+         // which will then acquire it to increment the use counter.
+         lock.unlock();
+ 
++        if (list.logging())
++          list.log('D', t0, str::format(instance->fastHandle.load() ? "opt " : "link ", DxvkSekPipeList::describe(m_shaders)));
++
++        list.recordGraphics(m_shaders, state);
++
+         // If necessary, compile an optimized pipeline variant
+         if (!instance->fastHandle.load())
+           m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::Low);
+@@ -1125,15 +1133,44 @@ namespace dxvk {
+      || instance->isCompiling.exchange(VK_TRUE, std::memory_order_acquire))
+       return;
+ 
++    int64_t t0 = m_manager->pipeList().now();
+     VkPipeline pipeline = this->getOptimizedPipeline(state);
+     instance->fastHandle.store(pipeline, std::memory_order_release);
+ 
++    if (t0)
++      m_manager->pipeList().log('O', t0, DxvkSekPipeList::describe(m_shaders));
++
+     // Log pipeline state on error
+     if (!pipeline)
+       this->logPipelineState(LogLevel::Error, state);
+   }
+ 
+ 
++  void DxvkGraphicsPipeline::prebuildPipeline(
++    const DxvkGraphicsPipelineStateInfo& state) {
++    if (this->findInstance(state) || !this->validatePipelineState(state, false))
++      return;
++
++    int64_t t0 = m_manager->pipeList().now();
++    VkPipeline pipeline = this->getOptimizedPipeline(state);
++
++    if (t0)
++      m_manager->pipeList().log('B', t0, DxvkSekPipeList::describe(m_shaders));
++
++    if (!pipeline)
++      return;
++
++    std::unique_lock<dxvk::mutex> lock(m_mutex);
++    DxvkGraphicsPipelineInstance* instance = this->findInstance(state);
++
++    // Finds the pipeline made above, so this does not compile again
++    if (!instance)
++      this->createInstance(state, false);
++    else if (!instance->fastHandle.load())
++      instance->fastHandle.store(pipeline, std::memory_order_release);
++  }
++
++
+   void DxvkGraphicsPipeline::acquirePipeline() {
+     if (!m_device->mustTrackPipelineLifetime())
+       return;
+diff --git a/src/dxvk/dxvk_graphics.h b/src/dxvk/dxvk_graphics.h
+index 3f0bcff..c7af41f 100644
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -574,6 +574,16 @@ namespace dxvk {
+      */
+     void acquirePipeline();
+ 
++    /**
++     * \brief Compiles a listed pipeline ahead of use (Sekiro port, 0040)
++     *
++     * Builds the optimized pipeline even where it could be fast-linked. The
++     * instance lock is only taken once the pipeline is ready, so a draw that
++     * can be fast-linked never waits for this.
++     */
++    void prebuildPipeline(
++      const DxvkGraphicsPipelineStateInfo& state);
++
+     /**
+      * \brief Releases the pipeline
+      *
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index e45686f..1882e7f 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -45,6 +45,25 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkPipelineWorkers::prebuildGraphicsPipeline(
++          DxvkGraphicsPipeline*           pipeline,
++    const DxvkGraphicsPipelineStateInfo&  state,
++          DxvkSekPipeList*                list) {
++    std::unique_lock lock(m_lock);
++    this->startWorkers();
++
++    pipeline->acquirePipeline();
++    m_tasksTotal += 1;
++
++    PipelineEntry entry(pipeline, state);
++    entry.prebuild = list;
++
++    // Ahead of the shader libraries the game's start queues by the thousand; the list keeps only a few jobs in flight
++    m_buckets[uint32_t(DxvkPipelinePriority::High)].queue.push(entry);
++    notifyWorkers(DxvkPipelinePriority::High);
++  }
++
++
+   void DxvkPipelineWorkers::stopWorkers() {
+     { std::unique_lock lock(m_lock);
+ 
+@@ -129,6 +148,9 @@ namespace dxvk {
+     const uint32_t maxPriorityIndex = uint32_t(maxPriority);
+     env::setThreadName(str::format("dxvk-shader-", suffixes.at(maxPriorityIndex)));
+ 
++    if (m_list && m_list->logging())
++      m_list->log('W', m_list->now(), std::string(1, suffixes.at(maxPriorityIndex)));
++
+     while (true) {
+       PipelineEntry entry;
+ 
+@@ -160,6 +182,15 @@ namespace dxvk {
+ 
+       if (entry.pipelineLibrary) {
+         entry.pipelineLibrary->compilePipeline();
++      } else if (entry.prebuild) {
++        try {
++          entry.graphicsPipeline->prebuildPipeline(entry.graphicsState);
++        } catch (const DxvkError& err) {
++          Logger::warn(str::format("SEK: pipeline list: entry skipped: ", err.message()));
++        }
++
++        entry.graphicsPipeline->releasePipeline();
++        entry.prebuild->notifyDone();
+       } else if (entry.graphicsPipeline) {
+         entry.graphicsPipeline->compilePipeline(entry.graphicsState);
+         entry.graphicsPipeline->releasePipeline();
+@@ -173,7 +204,9 @@ namespace dxvk {
+   DxvkPipelineManager::DxvkPipelineManager(
+           DxvkDevice*         device)
+   : m_device    (device),
++    m_pipeList  (this),
+     m_workers   (device) {
++    m_workers.setPipeList(&m_pipeList);
+     Logger::info(str::format("DXVK: Graphics pipeline libraries ",
+       (m_device->canUseGraphicsPipelineLibrary() ? "supported" : "not supported")));
+ 
+@@ -185,7 +218,8 @@ namespace dxvk {
+   
+   
+   DxvkPipelineManager::~DxvkPipelineManager() {
+-    
++    m_pipeList.stop();
++    m_workers.stopWorkers();
+   }
+   
+   
+@@ -311,7 +345,11 @@ namespace dxvk {
+       key.addShader(shader);
+ 
+       auto library = createShaderPipelineLibrary(key);
+-      m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
++
++      // Sekiro port (0040): the game creates every shader it has at start. With DXVK_SEK_PIPE_LAZYLIB=1 a
++      // graphics shader's library waits for requestCompileShader, i.e. for the first time the game binds it.
++      if (!m_pipeList.lazyLibraries() || shader->info().stage == VK_SHADER_STAGE_COMPUTE_BIT)
++        m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
+     }
+   }
+ 
+@@ -346,6 +384,7 @@ namespace dxvk {
+ 
+ 
+   void DxvkPipelineManager::stopWorkerThreads() {
++    m_pipeList.stop();
+     m_workers.stopWorkers();
+   }
+ 
+diff --git a/src/dxvk/dxvk_pipemanager.h b/src/dxvk/dxvk_pipemanager.h
+index 494ac9e..0214920 100644
+--- a/src/dxvk/dxvk_pipemanager.h
++++ b/src/dxvk/dxvk_pipemanager.h
+@@ -7,6 +7,7 @@
+ 
+ #include "dxvk_compute.h"
+ #include "dxvk_graphics.h"
++#include "dxvk_sek_pipelist.h"
+ 
+ namespace dxvk {
+ 
+@@ -107,6 +108,15 @@ namespace dxvk {
+      */
+     void stopWorkers();
+ 
++    /// Sekiro port (0040): compiles a listed pipeline ahead of its first use
++    void prebuildGraphicsPipeline(
++            DxvkGraphicsPipeline*           pipeline,
++      const DxvkGraphicsPipelineStateInfo&  state,
++            DxvkSekPipeList*                list);
++
++    /// Sekiro port (0040): the log and recorder, for the workers' thread names
++    void setPipeList(DxvkSekPipeList* list) { m_list = list; }
++
+   private:
+ 
+     struct PipelineEntry {
+@@ -122,6 +132,7 @@ namespace dxvk {
+       DxvkShaderPipelineLibrary*    pipelineLibrary;
+       DxvkGraphicsPipeline*         graphicsPipeline;
+       DxvkGraphicsPipelineStateInfo graphicsState;
++      DxvkSekPipeList*              prebuild = nullptr;
+     };
+ 
+     struct PipelineBucket {
+@@ -131,6 +142,7 @@ namespace dxvk {
+     };
+ 
+     DxvkDevice*                       m_device;
++    DxvkSekPipeList*                  m_list = nullptr;
+ 
+     std::atomic<uint64_t>             m_tasksTotal     = { 0ull };
+     std::atomic<uint64_t>             m_tasksCompleted = { 0ull };
+@@ -280,10 +292,20 @@ namespace dxvk {
+      * \brief Stops async compiler threads
+      */
+     void stopWorkerThreads();
++
++    /// Sekiro port (0040): pipeline log, record and prebuild
++    DxvkSekPipeList& pipeList() { return m_pipeList; }
++
++    void prebuildGraphicsPipeline(
++      const DxvkGraphicsPipelineShaders&    shaders,
++      const DxvkGraphicsPipelineStateInfo&  state) {
++      m_workers.prebuildGraphicsPipeline(createGraphicsPipeline(shaders), state, &m_pipeList);
++    }
+     
+   private:
+     
+     DxvkDevice*               m_device;
++    DxvkSekPipeList           m_pipeList;
+     DxvkPipelineWorkers       m_workers;
+     DxvkPipelineStats         m_stats;
+     
+diff --git a/src/dxvk/dxvk_sek_pipelist.cpp b/src/dxvk/dxvk_sek_pipelist.cpp
+new file mode 100755
+index 0000000..d11252a
+--- /dev/null
++++ b/src/dxvk/dxvk_sek_pipelist.cpp
+@@ -0,0 +1,605 @@
++#include <cstdio>
++
++#include "../util/util_env.h"
++#include "../util/log/log.h"
++
++#include "dxvk_graphics.h"
++#include "dxvk_compute.h"
++#include "dxvk_pipemanager.h"
++#include "dxvk_sek_pipelist.h"
++
++namespace dxvk {
++
++  static constexpr char ListMagic[8] = { 'S', 'E', 'K', 'P', 'I', 'P', 'E', '1' };
++
++  DxvkSekPipeList::DxvkSekPipeList(DxvkPipelineManager* manager)
++  : m_manager(manager) {
++    m_logPath       = env::getEnvVar("DXVK_SEK_PIPE_LOG");
++    m_recordPath    = env::getEnvVar("DXVK_SEK_PIPE_RECORD");
++    m_prebuildPaths = env::getEnvVar("DXVK_SEK_PIPE_PREBUILD");
++    m_statusPath    = env::getEnvVar("DXVK_SEK_PIPE_STATUS");
++    m_lazyLib       = env::getEnvVar("DXVK_SEK_PIPE_LAZYLIB") == "1";
++    m_logging       = !m_logPath.empty();
++    m_active        = !m_recordPath.empty() || !m_prebuildPaths.empty();
++
++    m_guardPath     = env::getEnvVar("DXVK_SEK_PIPE_GUARD");
++
++    auto number = [] (const char* name, uint32_t fallback) {
++      std::string text = env::getEnvVar(name);
++      return text.empty() ? fallback : uint32_t(std::max(std::atoi(text.c_str()), 0));
++    };
++
++    m_minFree   = uint64_t(number("DXVK_SEK_PIPE_MINFREE", 700u)) << 20;
++    m_playDraws = number("DXVK_SEK_PIPE_PLAYDRAWS", 150u);
++    m_threads   = std::max(number("DXVK_SEK_PIPE_THREADS",
++      clamp(dxvk::thread::hardware_concurrency() / 2u, 1u, 4u)), 1u);
++  }
++
++
++  DxvkSekPipeList::~DxvkSekPipeList() {
++    this->stop();
++  }
++
++
++  int64_t DxvkSekPipeList::time() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(
++      dxvk::high_resolution_clock::now().time_since_epoch()).count();
++  }
++
++
++  void DxvkSekPipeList::log(char kind, int64_t t0, const std::string& text) {
++    if (!m_logging)
++      return;
++
++    int64_t t1 = time();
++    std::string line = str::format(kind, " ", t0, " ", t1 - t0, " ", uint32_t(GetCurrentThreadId()), " ", text, "\n");
++
++    std::lock_guard lock(m_lock);
++    this->startLocked();
++    m_logText += line;
++  }
++
++
++  void DxvkSekPipeList::notifyFrame(uint64_t draws) {
++    if (!m_logging && !m_active)
++      return;
++
++    uint64_t count = draws - std::exchange(m_lastDraws, draws);
++
++    if (m_logging)
++      log('F', time(), str::format(count));
++
++    if (!m_playDraws || m_prebuildPaths.empty())
++      return;
++
++    bool full = count >= m_playDraws;
++    m_fullFrames  = full ? m_fullFrames + 1u : 0u;
++    m_lightFrames = full ? 0u : m_lightFrames + 1u;
++
++    if (!m_play.load() && m_fullFrames >= PlayFrames) {
++      m_play = true;
++    } else if (m_play.load() && m_lightFrames >= QuietFrames) {
++      m_play = false;
++      m_cond.notify_one();
++    }
++  }
++
++
++  uint32_t DxvkSekPipeList::slotOf(VkShaderStageFlagBits stage) {
++    switch (stage) {
++      case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:    return 1u;
++      case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: return 2u;
++      case VK_SHADER_STAGE_GEOMETRY_BIT:                return 3u;
++      case VK_SHADER_STAGE_FRAGMENT_BIT:                return 4u;
++      default:                                          return 0u;
++    }
++  }
++
++
++  std::string DxvkSekPipeList::shaderId(uint32_t slot, const std::array<uint8_t, 20>& sha) {
++    std::string id(1, char('0' + slot));
++    id.append(reinterpret_cast<const char*>(sha.data()), sha.size());
++    return id;
++  }
++
++
++  uint32_t DxvkSekPipeList::checksum(const Entry& e) {
++    // FNV-1a over everything but the check field itself
++    Entry copy = e;
++    copy.check = 0u;
++
++    auto data = reinterpret_cast<const uint8_t*>(&copy);
++    uint32_t h = 2166136261u;
++
++    for (size_t i = 0; i < sizeof(copy); i++)
++      h = (h ^ data[i]) * 16777619u;
++
++    return h;
++  }
++
++
++  constexpr uint32_t DxvkSekPipeList::layout() {
++    using S = DxvkGraphicsPipelineStateInfo;
++    uint32_t h = 2166136261u;
++
++    for (size_t v : { offsetof(S, ia), offsetof(S, il), offsetof(S, rs), offsetof(S, ms), offsetof(S, om), offsetof(S, rt),
++        offsetof(S, sc), offsetof(S, omSwizzle), offsetof(S, omBlend), offsetof(S, ilAttributes), offsetof(S, ilBindings),
++        offsetof(Entry, stages), offsetof(Entry, state), sizeof(S), sizeof(Entry) })
++      h = (h ^ uint32_t(v)) * 16777619u;
++
++    return h;
++  }
++
++
++  bool DxvkSekPipeList::usable(const Entry& e) {
++    constexpr uint32_t graphics = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
++      | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
++
++    if (e.check != checksum(e))
++      return false;
++
++    if (e.stages == VK_SHADER_STAGE_COMPUTE_BIT)
++      return true;
++
++    if (!(e.stages & VK_SHADER_STAGE_VERTEX_BIT) || (e.stages & ~graphics))
++      return false;
++
++    // validatePipelineState covers shaders, formats and vertex input; these are the values it takes on trust
++    const auto& s = e.state;
++    uint32_t rsSamples = s.rs.sampleCount(), msSamples = s.ms.sampleCount();
++
++    if ((rsSamples & (rsSamples - 1u)) || (msSamples & (msSamples - 1u)) || s.ia.patchVertexCount() > 32u
++     || s.rs.polygonMode() > VK_POLYGON_MODE_POINT || s.il.bindingCount() > MaxNumVertexBindings
++     || s.il.attributeCount() > MaxNumVertexAttributes)
++      return false;
++
++    for (const auto& b : s.omBlend) {
++      if (b.srcColorBlendFactor() > VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA || b.dstColorBlendFactor() > VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
++       || b.srcAlphaBlendFactor() > VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA || b.dstAlphaBlendFactor() > VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
++       || b.colorBlendOp() > VK_BLEND_OP_MAX || b.alphaBlendOp() > VK_BLEND_OP_MAX)
++        return false;
++    }
++
++    return true;
++  }
++
++
++  std::string DxvkSekPipeList::identity(const Entry& e) {
++    return std::string(reinterpret_cast<const char*>(&e), sizeof(e));
++  }
++
++
++  void DxvkSekPipeList::setShader(Entry& e, const Rc<DxvkShader>& shader) {
++    if (shader == nullptr)
++      return;
++
++    uint32_t slot = slotOf(shader->info().stage);
++    DxvkShaderKey key = shader->getShaderKey();
++
++    for (uint32_t i = 0; i < 5; i++) {
++      uint32_t dw = key.sha1().dword(i);
++      std::memcpy(&e.sha[slot][4 * i], &dw, 4);
++    }
++
++    e.stages |= shader->info().stage;
++  }
++
++
++  std::string DxvkSekPipeList::describe(const DxvkGraphicsPipelineShaders& shaders) {
++    std::string result;
++
++    for (const auto& s : { shaders.vs, shaders.tcs, shaders.tes, shaders.gs, shaders.fs })
++      result += s != nullptr ? s->getShaderKey().sha1().toString().substr(0, 8) + " " : std::string("- ");
++
++    return result;
++  }
++
++
++  void DxvkSekPipeList::notifyShader(const Rc<DxvkShader>& shader) {
++    if (!m_logging && !m_active)
++      return;
++
++    if (m_logging)
++      log('S', time(), str::format(uint32_t(shader->info().stage), " ", shader->getShaderKey().sha1().toString().substr(0, 8)));
++
++    if (m_prebuildPaths.empty())
++      return;
++
++    Entry e;
++    setShader(e, shader);
++    uint32_t slot = slotOf(shader->info().stage);
++    std::string id = shaderId(slot, e.sha[slot]);
++
++    std::lock_guard lock(m_lock);
++    this->startLocked();
++
++    // Only shaders of listed pipelines are of interest. The first object
++    // wins; the shader module set only ever hands out one per key.
++    auto waiting = m_waiting.find(id);
++
++    if (waiting == m_waiting.end() || !m_shaders.insert({ id, shader }).second)
++      return;
++
++    for (uint32_t index : waiting->second) {
++      if (!(--m_list[index].missing))
++        m_ready.push_back(index);
++    }
++
++    m_cond.notify_one();
++  }
++
++
++  void DxvkSekPipeList::addRecord(Entry& e) {
++    // DXVK's own shaders have no hash (their key is the SHA-1 of nothing) and are not the game's
++    static const std::array<uint8_t, 20> none = {{ 0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55,
++      0xbf, 0xef, 0x95, 0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09 }};
++
++    if (std::find(e.sha.begin(), e.sha.end(), none) != e.sha.end())
++      return;
++
++    e.check = checksum(e);
++
++    std::lock_guard lock(m_lock);
++    this->startLocked();
++
++    if (m_known.insert(identity(e)).second)
++      m_recorded.push_back(e);
++  }
++
++
++  void DxvkSekPipeList::recordGraphics(
++    const DxvkGraphicsPipelineShaders&    shaders,
++    const DxvkGraphicsPipelineStateInfo&  state) {
++    if (m_recordPath.empty())
++      return;
++
++    Entry e;
++    setShader(e, shaders.vs);
++    setShader(e, shaders.tcs);
++    setShader(e, shaders.tes);
++    setShader(e, shaders.gs);
++    setShader(e, shaders.fs);
++    e.state = state;
++    addRecord(e);
++  }
++
++
++  void DxvkSekPipeList::recordCompute(const Rc<DxvkShader>& cs, const DxvkScInfo& sc) {
++    if (m_recordPath.empty())
++      return;
++
++    Entry e;
++    setShader(e, cs);
++    e.state.sc = sc;
++    addRecord(e);
++  }
++
++
++  void DxvkSekPipeList::notifyDone() {
++    m_done += 1;
++    m_inFlight -= 1;
++    m_cond.notify_one();
++  }
++
++
++  void DxvkSekPipeList::stop() {
++    { std::lock_guard lock(m_lock);
++
++      if (!m_started || m_stop)
++        return;
++
++      m_stop = true;
++      m_cond.notify_all();
++    }
++
++    m_thread.join();
++  }
++
++
++  void DxvkSekPipeList::startLocked() {
++    if (std::exchange(m_started, true))
++      return;
++
++    size_t pos = 0;
++
++    while (pos < m_prebuildPaths.size()) {
++      size_t end = std::min(m_prebuildPaths.find(';', pos), m_prebuildPaths.size());
++
++      if (end > pos)
++        this->loadLocked(m_prebuildPaths.substr(pos, end - pos));
++
++      pos = end + 1;
++    }
++
++    // Recording without a prebuild must not write what the file already holds
++    if (!m_recordPath.empty() && m_prebuildPaths.find(m_recordPath) == std::string::npos) {
++      size_t keep = m_list.size();
++      this->loadLocked(m_recordPath);
++      m_list.resize(keep);
++    }
++
++    for (uint32_t i = 0; i < m_list.size(); i++) {
++      auto& e = m_list[i].entry;
++
++      for (uint32_t slot = 0; slot < 5; slot++) {
++        static const std::array<uint32_t, 5> stages = {{
++          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
++          VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
++          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
++          VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT }};
++
++        if (e.stages & stages[slot]) {
++          m_waiting[shaderId(slot, e.sha[slot])].push_back(i);
++          m_list[i].missing += 1;
++        }
++      }
++    }
++
++    m_thread = dxvk::thread([this] { run(); });
++    m_thread.set_priority(ThreadPriority::Lowest);
++
++    Logger::info(str::format("SEK: pipeline list: ", m_list.size(), " pipelines to prebuild, record ",
++      m_recordPath.empty() ? "off" : m_recordPath.c_str(), ", log ", m_logging ? "on" : "off"));
++  }
++
++
++  void DxvkSekPipeList::loadLocked(const std::string& path) {
++    FILE* f = std::fopen(path.c_str(), "rb");
++
++    if (!f)
++      return;
++
++    Header h = { };
++    uint32_t good = 0, bad = 0;
++
++    if (std::fread(&h, sizeof(h), 1, f) == 1
++     && !std::memcmp(h.magic, ListMagic, sizeof(ListMagic))
++     && h.version == Version
++     && h.stateSize == sizeof(DxvkGraphicsPipelineStateInfo)
++     && h.entrySize == sizeof(Entry)
++     && h.layout == layout()) {
++      Entry e;
++
++      while (good + bad < MaxEntries && std::fread(static_cast<void*>(&e), sizeof(e), 1, f) == 1) {
++        if (!usable(e)) {
++          bad += 1;
++        } else if (m_known.insert(identity(e)).second) {
++          Listed l;
++          l.entry = e;
++          m_list.push_back(l);
++          good += 1;
++        }
++      }
++    } else {
++      Logger::warn(str::format("SEK: pipeline list ", path, " is from another build, ignored"));
++    }
++
++    std::fclose(f);
++    Logger::info(str::format("SEK: pipeline list ", path, ": ", good, " pipelines, ", bad, " not usable"));
++  }
++
++
++  void DxvkSekPipeList::writeRecorded(const std::vector<Entry>& entries) {
++    // A file with another layout is replaced, not appended to
++    Header h = { };
++    bool valid = false;
++
++    if (FILE* f = std::fopen(m_recordPath.c_str(), "rb")) {
++      valid = std::fread(&h, sizeof(h), 1, f) == 1
++        && !std::memcmp(h.magic, ListMagic, sizeof(ListMagic))
++        && h.version == Version
++        && h.stateSize == sizeof(DxvkGraphicsPipelineStateInfo)
++        && h.entrySize == sizeof(Entry)
++        && h.layout == layout();
++
++      // A torn last entry (the process was killed) would shift all later ones
++      if (valid && !std::fseek(f, 0, SEEK_END))
++        valid = !((size_t(std::ftell(f)) - sizeof(h)) % sizeof(Entry));
++
++      std::fclose(f);
++    }
++
++    FILE* f = std::fopen(m_recordPath.c_str(), valid ? "ab" : "wb");
++
++    if (!f)
++      return;
++
++    if (!valid) {
++      h = { };
++      std::memcpy(h.magic, ListMagic, sizeof(ListMagic));
++      h.version   = Version;
++      h.stateSize = sizeof(DxvkGraphicsPipelineStateInfo);
++      h.entrySize = sizeof(Entry);
++      h.layout    = layout();
++      std::fwrite(&h, sizeof(h), 1, f);
++    }
++
++    std::fwrite(static_cast<const void*>(entries.data()), sizeof(Entry), entries.size(), f);
++    std::fclose(f);
++  }
++
++
++  bool DxvkSekPipeList::enoughMemory() const {
++    MEMORYSTATUSEX status = { };
++    status.dwLength = sizeof(status);
++    return !GlobalMemoryStatusEx(&status) || status.ullAvailPhys >= m_minFree;
++  }
++
++
++  bool DxvkSekPipeList::guardAllows() {
++    if (m_guardPath.empty())
++      return true;
++
++    uint32_t count = 0u;
++
++    if (FILE* f = std::fopen(m_guardPath.c_str(), "rb")) {
++      if (std::fscanf(f, "%u", &count) != 1)
++        count = 0u;
++
++      std::fclose(f);
++    }
++
++    bool allow = count < GuardFails || count >= GuardFails + GuardSkips;
++    this->guardWrite(allow && count >= GuardFails ? GuardFails : count + 1u);
++    m_guardOpen = allow;
++
++    if (!allow)
++      Logger::warn(str::format("SEK: pipeline list: left out, the last starts ended while it was compiling (", count, ")"));
++
++    return allow;
++  }
++
++
++  void DxvkSekPipeList::guardWrite(uint32_t count) {
++    if (FILE* f = std::fopen(m_guardPath.c_str(), "wb")) {
++      std::fprintf(f, "%u\n", count);
++      std::fclose(f);
++    }
++  }
++
++
++  void DxvkSekPipeList::compile(uint32_t index) {
++    std::array<Rc<DxvkShader>, 5> shaders;
++    Entry e;
++
++    { std::lock_guard lock(m_lock);
++      e = m_list[index].entry;
++
++      for (uint32_t slot = 0; slot < 5; slot++) {
++        auto entry = m_shaders.find(shaderId(slot, e.sha[slot]));
++
++        if (entry != m_shaders.end())
++          shaders[slot] = entry->second;
++      }
++    }
++
++    m_inFlight += 1;
++
++    try {
++    if (e.stages == VK_SHADER_STAGE_COMPUTE_BIT) {
++      DxvkComputePipelineShaders cs;
++      cs.cs = shaders[0];
++
++      DxvkComputePipelineStateInfo state;
++      state.sc = e.state.sc;
++
++      m_manager->createComputePipeline(cs)->compilePipeline(state);
++      this->notifyDone();
++    } else {
++      DxvkGraphicsPipelineShaders gp;
++      gp.vs  = shaders[0];
++      gp.tcs = shaders[1];
++      gp.tes = shaders[2];
++      gp.gs  = shaders[3];
++      gp.fs  = shaders[4];
++
++      m_manager->prebuildGraphicsPipeline(gp, e.state);
++    }
++    } catch (const DxvkError& err) {
++      Logger::warn(str::format("SEK: pipeline list: entry skipped: ", err.message()));
++      this->notifyDone();
++    }
++  }
++
++
++  void DxvkSekPipeList::run() {
++    env::setThreadName("sek-pipelist");
++
++    auto lastWrite = dxvk::high_resolution_clock::now();
++    uint32_t lastDone = ~0u;
++    bool paused = false;
++    bool playing = false;
++    bool allowed = true;
++    bool asked = false;
++    auto lastWork = lastWrite;
++
++    while (true) {
++      uint32_t index = ~0u;
++      bool stop = false;
++      bool ready = false;
++
++      { std::unique_lock lock(m_lock);
++
++        m_cond.wait_for(lock, std::chrono::milliseconds(paused || playing ? 1000 : 250), [this, paused, allowed] {
++          return m_stop || (allowed && !paused && !m_play.load() && !m_ready.empty() && m_inFlight.load() < m_threads);
++        });
++
++        stop = m_stop;
++        ready = !m_ready.empty();
++      }
++
++      if (!stop) {
++        bool wasPaused = std::exchange(paused, ready && !this->enoughMemory());
++
++        if (paused && !wasPaused)
++          Logger::warn(str::format("SEK: pipeline list: paused, low memory (", m_done.load(), " done)"));
++
++        if (std::exchange(playing, m_play.load()) != playing)
++          Logger::info(str::format("SEK: pipeline list: ", playing ? "play, waiting (" : "no play, going on (", m_done.load(), " done)"));
++
++        if (allowed && !paused && !playing && m_inFlight.load() < m_threads) {
++          std::lock_guard lock(m_lock);
++
++          if (!m_ready.empty()) {
++            index = m_ready.front();
++            m_ready.pop_front();
++            m_queued += 1;
++          }
++        }
++
++        if (index != ~0u && !std::exchange(asked, true))
++          allowed = this->guardAllows();
++
++        if (index != ~0u && allowed) {
++          this->compile(index);
++          lastWork = dxvk::high_resolution_clock::now();
++        }
++      }
++
++      auto now = dxvk::high_resolution_clock::now();
++
++      // Compiling went well: play has begun, the game ends in an orderly way, or nothing was left to do for a while
++      if (m_guardOpen && !m_inFlight.load() && (stop || playing || now - lastWork >= std::chrono::seconds(10))) {
++        m_guardOpen = false;
++        this->guardWrite(0u);
++      }
++
++      if (stop || now - lastWrite >= std::chrono::seconds(1)) {
++        lastWrite = now;
++
++        std::string text;
++        std::vector<Entry> recorded;
++
++        { std::lock_guard lock(m_lock);
++          std::swap(text, m_logText);
++          std::swap(recorded, m_recorded);
++        }
++
++        if (!text.empty()) {
++          if (FILE* f = std::fopen(m_logPath.c_str(), "ab")) {
++            std::fwrite(text.data(), 1, text.size(), f);
++            std::fclose(f);
++          }
++        }
++
++        if (!recorded.empty())
++          this->writeRecorded(recorded);
++
++        uint32_t done = m_done.load();
++
++        if (!m_statusPath.empty() && !m_list.empty() && done != lastDone) {
++          if (FILE* f = std::fopen(m_statusPath.c_str(), "wb")) {
++            std::fprintf(f, "%u %u %u\n", done, m_queued, uint32_t(m_list.size()));
++            std::fclose(f);
++          }
++
++          lastDone = done;
++        }
++      }
++
++      if (stop)
++        return;
++    }
++  }
++
++}
+diff --git a/src/dxvk/dxvk_sek_pipelist.h b/src/dxvk/dxvk_sek_pipelist.h
+new file mode 100755
+index 0000000..9e6d3ed
+--- /dev/null
++++ b/src/dxvk/dxvk_sek_pipelist.h
+@@ -0,0 +1,177 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "../util/thread.h"
++#include "../util/util_time.h"
++
++#include "dxvk_graphics_state.h"
++#include "dxvk_shader.h"
++
++namespace dxvk {
++
++  class DxvkPipelineManager;
++  struct DxvkGraphicsPipelineShaders;
++
++  /**
++   * \brief Pipeline list (Sekiro port)
++   *
++   * DXVK 2.7 has no state cache any more, so without the graphics pipeline library (our Adreno 6xx rule) every new
++   * pipeline is compiled inside the draw that needs it. This records the pipelines a play session uses (the SHA-1 of
++   * each shader plus the packed render state, never shader code) and compiles a recorded list on the worker threads as
++   * soon as the game has created the shaders. The driver's disk cache makes the later starts cheap, and a new driver
++   * misses in that cache, so the work is redone by itself.
++   *
++   * A list never does harm: one of another state layout is ignored as a whole, an entry whose shaders the game never
++   * creates just stays in memory, one this GPU cannot do is skipped. Compiling happens outside play only (start, title,
++   * loading screens), on a few threads, and if two starts in a row did not survive it, the next ones leave the list out.
++   *
++   * All off unless set:
++   *   DXVK_SEK_PIPE_LOG=<file>        one line per frame, shader, compile and draw-time miss (diagnostic)
++   *   DXVK_SEK_PIPE_RECORD=<file>     append pipelines that no loaded list holds
++   *   DXVK_SEK_PIPE_PREBUILD=<a;b>    lists to compile (the record file may be one of them)
++   *   DXVK_SEK_PIPE_STATUS=<file>     "<done> <queued> <listed>", rewritten once a second while it changes
++   *   DXVK_SEK_PIPE_MINFREE=<MB>      pause the prebuild below this much free memory (default 700)
++   *   DXVK_SEK_PIPE_THREADS=<n>       pipelines compiled at the same time (default: half the CPUs, at most 4)
++   *   DXVK_SEK_PIPE_PLAYDRAWS=<n>     frames with at least this many draws are play: no compiling (default 150, 0 = never pause)
++   *   DXVK_SEK_PIPE_GUARD=<file>      counts starts that ended while the list was compiling
++   *   DXVK_SEK_PIPE_LAZYLIB=1         with the pipeline library on: build a shader's library when it is first bound, not
++   *                                   for every shader the game creates
++   */
++  class DxvkSekPipeList {
++
++  public:
++
++    /// Packed list entry. sha[] is in the order vs/cs, tcs, tes, gs, fs; stages tells which ones are used.
++    struct alignas(32) Entry {
++      Entry() { std::memset(static_cast<void*>(this), 0, sizeof(*this)); }
++      std::array<std::array<uint8_t, 20>, 5> sha;
++      uint32_t                      stages;
++      uint32_t                      check;
++      uint32_t                      reserved[5];
++      DxvkGraphicsPipelineStateInfo state;
++    };
++
++    struct Header {
++      char     magic[8];
++      uint32_t version;
++      uint32_t stateSize;
++      uint32_t entrySize;
++      uint32_t layout;
++      uint32_t reserved[2];
++    };
++
++    DxvkSekPipeList(DxvkPipelineManager* manager);
++    ~DxvkSekPipeList();
++
++    bool logging()  const { return m_logging; }
++    bool lazyLibraries() const { return m_lazyLib; }
++
++    /// Current time in microseconds, 0 when the log is off
++    int64_t now() const { return m_logging ? time() : 0; }
++
++    /// Logs one event that began at t0 (from now()) and ends here
++    void log(char kind, int64_t t0, const std::string& text);
++
++    /// A frame was presented; draws = the device's running count of draw calls
++    void notifyFrame(uint64_t draws);
++
++    /// The game has created this shader object
++    void notifyShader(const Rc<DxvkShader>& shader);
++
++    /// A draw or dispatch needed a pipeline that did not exist
++    void recordGraphics(const DxvkGraphicsPipelineShaders& shaders, const DxvkGraphicsPipelineStateInfo& state);
++    void recordCompute(const Rc<DxvkShader>& cs, const DxvkScInfo& sc);
++
++    /// A worker has finished one prebuild job
++    void notifyDone();
++
++    void stop();
++
++    static std::string describe(const DxvkGraphicsPipelineShaders& shaders);
++
++  private:
++
++    static constexpr uint32_t Version       = 2u;     ///< raise it when a bit field of the state changes its meaning
++    static constexpr uint32_t MaxEntries    = 16384u; ///< per file
++    static constexpr uint32_t PlayFrames    = 20u;    ///< this many full frames in a row start play
++    static constexpr uint32_t QuietFrames   = 5u;     ///< this many light ones end it
++    static constexpr uint32_t GuardFails    = 2u;     ///< starts that may end during the prebuild before it is left out
++    static constexpr uint32_t GuardSkips    = 5u;     ///< starts without it before it is tried again
++
++    struct Listed {
++      Entry    entry;
++      uint32_t missing = 0u;
++    };
++
++    DxvkPipelineManager*      m_manager;
++
++    std::string               m_logPath;
++    std::string               m_recordPath;
++    std::string               m_prebuildPaths;
++    std::string               m_statusPath;
++    std::string               m_guardPath;
++    uint64_t                  m_minFree  = 0u;
++    uint32_t                  m_threads  = 1u;
++    uint32_t                  m_playDraws = 0u;
++    bool                      m_logging  = false;
++    bool                      m_active   = false;   ///< record or prebuild
++    bool                      m_lazyLib  = false;
++
++    dxvk::mutex               m_lock;
++    dxvk::condition_variable  m_cond;
++    dxvk::thread              m_thread;
++    bool                      m_started  = false;
++    bool                      m_stop     = false;
++
++    std::string               m_logText;
++    std::vector<Entry>        m_recorded;
++
++    std::vector<Listed>       m_list;
++    std::unordered_set<std::string> m_known;
++    std::unordered_map<std::string, std::vector<uint32_t>> m_waiting;
++    std::unordered_map<std::string, Rc<DxvkShader>>        m_shaders;
++    std::deque<uint32_t>      m_ready;
++
++    // presenting thread only
++    uint64_t                  m_lastDraws = 0u;
++    uint32_t                  m_fullFrames = 0u;
++    uint32_t                  m_lightFrames = 0u;
++
++    // list thread only
++    bool                      m_guardOpen = false;
++
++    std::atomic<bool>         m_play     = { false };
++    std::atomic<uint32_t>     m_inFlight = { 0u };
++    std::atomic<uint32_t>     m_done     = { 0u };
++    uint32_t                  m_queued   = 0u;
++
++    static int64_t time();
++    static std::string shaderId(uint32_t slot, const std::array<uint8_t, 20>& sha);
++    static uint32_t slotOf(VkShaderStageFlagBits stage);
++    static uint32_t checksum(const Entry& e);
++    static constexpr uint32_t layout();
++    static bool usable(const Entry& e);
++    static std::string identity(const Entry& e);
++    static void setShader(Entry& e, const Rc<DxvkShader>& shader);
++
++    void startLocked();
++    void loadLocked(const std::string& path);
++    void addRecord(Entry& e);
++    void compile(uint32_t index);
++    void writeRecorded(const std::vector<Entry>& entries);
++    bool enoughMemory() const;
++    bool guardAllows();
++    void guardWrite(uint32_t count);
++    void run();
++
++  };
++
++}
+diff --git a/src/dxvk/dxvk_shader.cpp b/src/dxvk/dxvk_shader.cpp
+index 68f7653..ddc693d 100644
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -1346,6 +1346,7 @@ namespace dxvk {
+     const DxvkShaderPipelineLibraryKey& key)
+   : m_device      (device),
+     m_stats       (&manager->m_stats),
++    m_manager     (manager),
+     m_shaders     (key.getShaderSet()),
+     m_layout      (device, manager, key.getLayout()) {
+ 
+@@ -1438,6 +1439,7 @@ namespace dxvk {
+     // try to get a cache hit using the shader module identifier
+     // so that we don't have to decompress our SPIR-V shader again.
+     DxvkShaderPipelineLibraryHandle pipeline = { VK_NULL_HANDLE, 0 };
++    int64_t t0 = m_manager->pipeList().now();
+ 
+     if (m_compiledOnce && canUsePipelineCacheControl())
+       pipeline = this->compileShaderPipeline(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+@@ -1445,6 +1447,9 @@ namespace dxvk {
+     if (!pipeline.handle)
+       pipeline = this->compileShaderPipeline(0);
+ 
++    if (t0)
++      m_manager->pipeList().log('L', t0, str::format(uint32_t(getShaderStages())));
++
+     // Well that didn't work
+     if (!pipeline.handle)
+       return { VK_NULL_HANDLE, 0 };
+diff --git a/src/dxvk/dxvk_shader.h b/src/dxvk/dxvk_shader.h
+index 0b852e7..a52e058 100644
+--- a/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/dxvk_shader.h
+@@ -551,6 +551,7 @@ namespace dxvk {
+     const DxvkDevice*               m_device;
+ 
+     DxvkPipelineStats*              m_stats;
++    DxvkPipelineManager*            m_manager;
+     DxvkShaderSet                   m_shaders;
+ 
+     DxvkPipelineBindings            m_layout;
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index f58db33..4627ba4 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -105,6 +105,7 @@ dxvk_src = [
+   'dxvk_options.cpp',
+   'dxvk_pipelayout.cpp',
+   'dxvk_pipemanager.cpp',
++  'dxvk_sek_pipelist.cpp',
+   'dxvk_platform_exts.cpp',
+   'dxvk_presenter.cpp',
+   'dxvk_queue.cpp',

@@ -1,0 +1,512 @@
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -2,6 +2,14 @@
+ #include "sek_hash.h" // (0017)
+ #include <mutex>
+ #include "compile.h"
++#include <llvm/IR/Instructions.h>
++#include <llvm/Transforms/Utils/Cloning.h>
++#include <llvm/IR/Dominators.h>
++#include <llvm/IR/CFG.h>
++#include <llvm/Passes/PassBuilder.h>
++#include <llvm/Transforms/Scalar/SROA.h>
++#include <llvm/Transforms/Scalar/EarlyCSE.h>
++#include <unordered_set>
+ #include <llvm/IR/CallingConv.h> // (LLVM_CALLINGCONV_BBRUNIT: patches/llvm/0001)
+ #include "bundle.h"
+ #include "progress.h"
+@@ -148,6 +156,134 @@
+ static std::mutex g_sekTablesMu;
+ static std::vector<uint64_t> g_sekFuncHash;
+ static std::vector<uint32_t> g_sekXr;
++// (0018, lever 10) BBR_INLINE_PAIRS: the listed (caller, callee) body pairs, sorted; their hash; sites inlined / not (leaf or size test)
++static std::unordered_set<uint64_t> g_sekInline;
++static std::vector<std::pair<uint64_t, uint64_t>> g_sekInlineList;
++static uint64_t g_sekInlineHash = 0;
++static std::atomic<uint64_t> g_sekInlined{0}, g_sekInlineSkipped{0};
++constexpr unsigned kSekInlineMaxInsts = 400; // LLVM instructions of the unoptimised copy (a 32-byte leaf body: ~170)
++// A body that calls nothing (LLVM intrinsics aside): its inlined copy needs no dispatch, unwinding or dirty path of its own.
++static bool sekLeafBody(const Function& f) {
++  for (auto& bb : f) for (auto& i : bb) if (auto* cb = dyn_cast<CallBase>(&i)) { const Function* c = cb->getCalledFunction(); if (!c || !c->isIntrinsic()) return false; }
++  return true;
++}
++// After inlining (0018): the copy's `ret` reloads the return address its caller has just pushed, and the caller compares it with the
++// address it pushed (the rip check). LLVM does not forward that plain store to the plain load across the acquire loads (--tso=full) and
++// the callee's own stores. Here, only for that pattern (a plain i64 load L compared with W, and the nearest earlier store to L's address
++// a plain i64 store of W), L becomes W. The walk (same block, then single-predecessor blocks, at most 256 instructions) stops at a call,
++// and at any store or read-modify-write through the same base address that overlaps the slot; a store through another base does not stop
++// it. That is the assumption: between a call and its ret, a small leaf does not overwrite its return address through another register
++// (the slot is the stack's; another thread writing it would be a race with the push).
++static std::atomic<uint64_t> g_sekRetForwarded{0};
++static std::pair<const Value*, int64_t> sekAddr(const Value* p) {
++  if (auto* c = dyn_cast<IntToPtrInst>(p)) p = c->getOperand(0);
++  else if (auto* ce = dyn_cast<ConstantExpr>(p); ce && ce->getOpcode() == Instruction::IntToPtr) p = ce->getOperand(0);
++  int64_t off = 0;
++  for (int k = 0; k < 4; ++k) {
++    auto* bo = dyn_cast<BinaryOperator>(p);
++    if (!bo) break;
++    auto* ci = dyn_cast<ConstantInt>(bo->getOperand(1));
++    if (!ci || (bo->getOpcode() != Instruction::Add && bo->getOpcode() != Instruction::Sub)) break;
++    off += bo->getOpcode() == Instruction::Add ? ci->getSExtValue() : -ci->getSExtValue();
++    p = bo->getOperand(0);
++  }
++  return {p, off};
++}
++// What an instruction does to the slot {base, off, 8 bytes}: 0 nothing, 1 an overlapping write or a call (stop), 2 the matching push of w.
++static int sekSlotEffect(const Instruction& x, const std::pair<const Value*, int64_t>& key, const Value* w, const DataLayout& dl) {
++  auto overlaps = [&](const Value* ptr, uint64_t size) {
++    const auto k = sekAddr(ptr);
++    return k.first == key.first && k.second < key.second + 8 && key.second < k.second + (int64_t)size;
++  };
++  if (auto* st = dyn_cast<StoreInst>(&x)) {
++    const uint64_t sz = dl.getTypeStoreSize(st->getValueOperand()->getType());
++    if (!overlaps(st->getPointerOperand(), sz)) return 0;
++    return st->isSimple() && sz == 8 && sekAddr(st->getPointerOperand()) == key && st->getValueOperand() == w ? 2 : 1;
++  }
++  if (auto* rmw = dyn_cast<AtomicRMWInst>(&x)) return overlaps(rmw->getPointerOperand(), 16) ? 1 : 0;
++  if (auto* cx = dyn_cast<AtomicCmpXchgInst>(&x)) return overlaps(cx->getPointerOperand(), 16) ? 1 : 0;
++  if (auto* cb = dyn_cast<CallBase>(&x)) { const Function* c = cb->getCalledFunction(); if (!c || !c->isIntrinsic() || cb->mayWriteToMemory()) return 1; }
++  return 0;
++}
++// The push is found up the dominator tree from the reload; every block on a path between them is then checked too (branches in the leaf).
++static void sekForwardRetSlots(Function& f) {
++  const DataLayout& dl = f.getParent()->getDataLayout();
++  std::vector<std::pair<LoadInst*, Value*>> cand;
++  for (auto& bb : f) for (auto& i : bb) {
++    auto* l = dyn_cast<LoadInst>(&i);
++    if (!l || !l->isSimple() || !l->getType()->isIntegerTy(64)) continue;
++    for (User* u : l->users()) if (auto* c = dyn_cast<ICmpInst>(u)) { cand.push_back({l, c->getOperand(0) == l ? c->getOperand(1) : c->getOperand(0)}); break; }
++  }
++  if (cand.empty()) return;
++  DominatorTree dt(f);
++  for (auto& [l, w] : cand) {
++    const auto key = sekAddr(l->getPointerOperand());
++    // 1. the nearest dominating instruction that touches the slot
++    const Instruction* push = nullptr;
++    bool stop = false;
++    unsigned budget = 512;
++    const BasicBlock* b = l->getParent();
++    BasicBlock::const_iterator it = l->getIterator();
++    while (!push && !stop && budget) {
++      while (it != b->begin() && budget) {
++        --it; --budget;
++        const int e = sekSlotEffect(*it, key, w, dl);
++        if (e == 2) { push = &*it; break; }
++        if (e == 1) { stop = true; break; }
++      }
++      if (push || stop || !budget) break;
++      auto* node = dt.getNode(b);
++      if (!node || !node->getIDom()) break;
++      b = node->getIDom()->getBlock();
++      it = b->end();
++    }
++    if (!push) continue;
++    // 2. blocks on a path push -> reload: reachable from the push's block and reaching the reload's, without passing through the push's block again
++    const BasicBlock *sb = push->getParent(), *lb = l->getParent();
++    if (sb != lb) {
++      std::set<const BasicBlock*> fwd, bwd;
++      std::vector<const BasicBlock*> work {sb};
++      while (!work.empty() && fwd.size() < 256) { const BasicBlock* x = work.back(); work.pop_back(); for (const BasicBlock* s2 : successors(x)) if (s2 != sb && fwd.insert(s2).second) work.push_back(s2); }
++      work = {lb}; bwd.insert(lb);
++      while (!work.empty() && bwd.size() < 256) { const BasicBlock* x = work.back(); work.pop_back(); if (x == sb) continue; for (const BasicBlock* p2 : predecessors(x)) if (bwd.insert(p2).second) work.push_back(p2); }
++      if (fwd.size() >= 256 || bwd.size() >= 256 || !fwd.count(lb)) continue;
++      bool clean = true;
++      for (const BasicBlock* x : fwd) {
++        if (!bwd.count(x) || x == lb || x == sb) continue;
++        for (const Instruction& i : *x) if (sekSlotEffect(i, key, w, dl) != 0) { clean = false; break; }
++        if (!clean) break;
++      }
++      // and the push's block after the push, the reload's block before the reload (a path meets the reload's block only at its end,
++      // and one that enters the push's block again pushes again)
++      for (auto i2 = lb->begin(); clean && &*i2 != l; ++i2) if (sekSlotEffect(*i2, key, w, dl) != 0) clean = false;
++      for (auto i2 = std::next(push->getIterator()); clean && i2 != sb->end(); ++i2) if (sekSlotEffect(*i2, key, w, dl) != 0) clean = false;
++      if (!clean) continue;
++    }
++    l->replaceAllUsesWith(w); l->eraseFromParent(); ++g_sekRetForwarded;
++  }
++}
++// Registers out of their allocas first (sroa, early-cse: the first two passes of every -O level), so that the pushed and the popped
++// address are one value.
++static void sekPromote(Function& f, TargetMachine& tm) {
++  PassBuilder pb(&tm);
++  LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cgam; ModuleAnalysisManager mam;
++  pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cgam); pb.registerFunctionAnalyses(fam);
++  pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cgam, mam);
++  FunctionPassManager fpm;
++  fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
++  fpm.addPass(EarlyCSEPass(true));
++  fpm.run(f, fam);
++}
++// After inlining: the bbri_ copies (and what only they used) leave the module; none is exported.
++static void sekDropCopies(Module& m) {
++  for (Function& f : m) if (!f.isDeclaration() && f.getName().starts_with("bbri_")) f.setLinkage(GlobalValue::InternalLinkage);
++  for (bool any = true; any;) {
++    any = false;
++    for (auto it = m.begin(); it != m.end();) { Function& f = *it++; if (f.hasLocalLinkage() && f.getName().starts_with("bbri_") && f.use_empty()) { f.eraseFromParent(); any = true; } }
++  }
++  for (auto it = m.global_begin(); it != m.global_end();) { GlobalVariable& g = *it++; if (g.hasLocalLinkage() && g.use_empty()) g.eraseFromParent(); }
++  for (auto it = m.begin(); it != m.end();) { Function& f = *it++; if (f.isDeclaration() && f.use_empty() && f.getName().starts_with("bbri_")) f.eraseFromParent(); }
++}
+ // (0017) Sets SHF_EXCLUDE on the sections called `name` of an ELF64 relocatable object in memory: the linker discards them (and their relocations).
+ static void sekExcludeSections(std::string& o, const char* name) {
+   auto rd = [&](size_t at, size_t n) -> uint64_t { uint64_t v = 0; if (at + n <= o.size()) memcpy(&v, &o[at], n); return v; };
+@@ -174,6 +310,13 @@
+ static void sekFuncHashes(const ElfImage& img, const std::vector<Func>& funcs, const std::vector<uint64_t>& units, const std::vector<uint64_t>& ends) {
+   g_sekFuncHash.assign(funcs.size(), 0); g_sekXr.clear();
+   std::vector<uint8_t> b;
++  std::map<size_t, std::vector<std::pair<uint64_t, uint64_t>>> inl; // (0018) function index -> callee unit ranges
++  for (auto& [caller, callee] : g_sekInlineList) {
++    auto fit = std::upper_bound(funcs.begin(), funcs.end(), caller, [](uint64_t v, const Func& f) { return v < f.start; });
++    const size_t u = std::lower_bound(units.begin(), units.end(), callee) - units.begin();
++    if (fit == funcs.begin() || u >= units.size() || units[u] != callee || ends[u] <= callee) continue;
++    inl[(size_t)(fit - funcs.begin() - 1)].push_back({callee, ends[u] - callee});
++  }
+   for (size_t fi = 0; fi < funcs.size(); ++fi) {
+     const Func& f = funcs[fi];
+     const uint64_t fend = fi + 1 < funcs.size() ? std::min(f.end, funcs[fi + 1].start) : f.end; // as bbr_funcs
+@@ -186,6 +329,10 @@
+       auto t = it->second; std::sort(t.begin(), t.end());
+       for (auto& [va, n] : t) rs.push_back({va, n});
+     }
++    if (auto it = inl.find(fi); it != inl.end()) { // (0018) the code of the callees listed for inlining into this function's units
++      auto t = it->second; std::sort(t.begin(), t.end()); t.erase(std::unique(t.begin(), t.end()), t.end());
++      for (auto& [va, n] : t) rs.push_back({va, n});
++    }
+     uint64_t h = bbrh::kSeed, total = 0;
+     for (size_t r = 0; r < rs.size(); ++r) {
+       sekBytes(img, rs[r].first, rs[r].second, b);
+@@ -307,6 +454,13 @@
+     auto* xt = ArrayType::get(i32, xs.size());
+     new GlobalVariable(m, xt, true, GlobalValue::ExternalLinkage, ConstantArray::get(xt, xs), "bbr_func_xrange");
+     new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, g_sekXr.size() / 3), "bbr_func_xrange_count");
++    if (!g_sekInlineList.empty()) { // (0018) the listed pairs (inlined where the callee was a small leaf)
++      std::vector<Constant*> ps;
++      for (auto& [a, c] : g_sekInlineList) { ps.push_back(ConstantInt::get(i32, a)); ps.push_back(ConstantInt::get(i32, c)); }
++      auto* pt = ArrayType::get(i32, ps.size());
++      new GlobalVariable(m, pt, true, GlobalValue::ExternalLinkage, ConstantArray::get(pt, ps), "bbr_inline_pair");
++      new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, g_sekInlineList.size()), "bbr_inline_pair_count");
++    }
+   }
+   {
+     // bbr_eh_frame_hdr[3 * n]: per module {base, size, .eh_frame_hdr vaddr}, image-relative; bbr_eh_frame_hdr_count = n. The
+@@ -886,6 +1040,27 @@
+     lo.inlineCache = true; lo.icCalls = &icCalls; lo.icJumps = &icJumps;
+   }
+   if (const char* pd = getenv("BBR_PASS_DISPATCH"); pd && *pd && strcmp(pd, "0") != 0) lo.passDispatch = true; // (rev 7, lever Q)
++  static std::atomic<uint64_t> memsetConst{0}; lo.memsetConstCount = &memsetConst; // (0018, RTC lever A)
++  if (const char* sc = getenv("BBR_STOS_CONST"); sc && *sc && strcmp(sc, "0") != 0) lo.stosConst = true;
++  if (const char* ip = getenv("BBR_INLINE_PAIRS"); ip && *ip) { // (0018, lever 10): lines "<caller body rva> <callee body rva>" (hex), '#' comments
++    if (!lo.regDispatch) { bbrError("BBR_INLINE_PAIRS needs --reg-dispatch"); return 1; }
++    if (lo.profGen) { bbrError("BBR_INLINE_PAIRS and BBR_PROF_GEN together (the counters would follow the inlined copies)"); return 1; }
++    FILE* f = fopen(ip, "r");
++    if (!f) { bbrError("%s: %s", ip, strerror(errno)); return 1; }
++    char line[256];
++    while (fgets(line, sizeof line, f)) {
++      unsigned long long a, c;
++      if (line[0] == '#' || sscanf(line, "%llx %llx", &a, &c) != 2 || a >> 32 || c >> 32) continue;
++      if (g_sekInline.insert(a << 32 | c).second) g_sekInlineList.push_back({a, c});
++    }
++    fclose(f);
++    std::sort(g_sekInlineList.begin(), g_sekInlineList.end());
++    uint64_t ih = 0xcbf29ce484222325ull;
++    for (auto& [a, c] : g_sekInlineList) for (uint64_t v : {a, c}) { ih ^= v; ih *= 0x100000001b3ull; }
++    g_sekInlineHash = ih;
++    lo.inlinePairs = &g_sekInline;
++    say("inline pairs (lever 10): %zu from %s (hash %016" PRIx64 ")\n", g_sekInlineList.size(), ip, ih);
++  }
+   static std::vector<std::pair<uint64_t, uint64_t>> runRanges;
+   static std::atomic<uint64_t> runColdEdges{0};
+   uint64_t runHash = 0;
+@@ -1017,6 +1192,8 @@
+     if (opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) { h.str("entry-diet"); h.u64((uint64_t)opt.entryPatch | (uint64_t)opt.resumeSymbols << 1); h.u64(opt.fixedImageBase); if (opt.entryPatch) h.str("nop-entries"); }
+     if (lo.passDispatch) h.str("pass-dispatch");
+     if (lo.inlineCache) h.str("inline-cache");
++    if (lo.stosConst) h.str("stos-const"); // (0018 r3)
++    if (lo.inlinePairs) { h.str("inline-pairs"); h.u64(g_sekInlineHash); h.u64(kSekInlineMaxInsts); } // (0018)
+     if (lo.tailSite) h.str("tail-site");
+     if (lo.profGen) h.str("prof-gen");
+     if (lo.prof) { h.str("pgo-counts"); h.u64(lo.prof->hash); }
+@@ -1170,6 +1347,46 @@
+         bbrWork("compile", workDone, workTotal);
+       }
+       if (aborted) break;
++      if (lo.inlinePairs) { // (0018, lever 10): copies of the listed callees' functions (prefix bbri_), then the leaf ones inlined
++        auto& sites = sekInlineSites();
++        if (!sites.empty()) {
++          std::set<size_t> fset;
++          for (auto& s : sites) {
++            auto it = std::upper_bound(funcs.begin(), funcs.end(), s.second, [](uint64_t v, const Func& f) { return v < f.start; });
++            if (it != funcs.begin()) fset.insert((size_t)(it - funcs.begin() - 1));
++          }
++          LowerOptions lc = lo;
++          lc.defPrefix = "bbri_"; lc.inlinePairs = nullptr; lc.tebInlined = nullptr; lc.runColdEdges = nullptr;
++          lc.profMatched = lc.profMismatched = lc.profBranches = nullptr; lc.icCalls = lc.icJumps = nullptr;
++          lc.regGuardCalls = lc.regGuardTargets = lc.regGuardTails = lc.regGuardTailTargets = nullptr;
++          std::set<const GlobalValue*> had; // what the module defined before the copies
++          for (Function& f : *mod) if (!f.isDeclaration()) had.insert(&f);
++          for (GlobalAlias& a : mod->aliases()) had.insert(&a);
++          {
++            UnitLowerer uc(ctx, *mod, lc);
++            ShardStats cst;
++            Sink csink(uc, cst);
++            for (size_t fi : fset) { FuncResult fr; lifter.lift(funcs[fi], fr, nullptr, nullptr, nullptr, &csink); }
++          }
++          // a copy also defines names without the prefix (the body dirty stubs bbr_r_<hex>_d): those belong to their own shard
++          for (Function& f : *mod) if (!f.isDeclaration() && !had.count(&f) && !f.getName().starts_with("bbri_") && !f.hasLocalLinkage()) f.deleteBody();
++          for (auto it = mod->alias_begin(); it != mod->alias_end();) { GlobalAlias& a = *it++; if (!had.count(&a) && a.use_empty()) a.eraseFromParent(); }
++          std::set<Function*> inlCallers;
++          for (auto& [ci, v] : sites) {
++            Function* cp = mod->getFunction(unitNameWith("bbri_r_", v));
++            if (!cp || cp->isDeclaration() || cp->getInstructionCount() > kSekInlineMaxInsts || !sekLeafBody(*cp)) { ++g_sekInlineSkipped; continue; }
++            Function* orig = ci->getCalledFunction();
++            ci->setCalledFunction(cp);
++            InlineFunctionInfo ifi;
++            Function* caller = ci->getFunction();
++            if (InlineFunction(*ci, ifi).isSuccess()) { ++g_sekInlined; inlCallers.insert(caller); }
++            else { ci->setCalledFunction(orig); ++g_sekInlineSkipped; }
++          }
++          sites.clear();
++          for (Function* f : inlCallers) { sekPromote(*f, *tm); sekForwardRetSlots(*f); }
++          sekDropCopies(*mod);
++        }
++      }
+       st.liftLower = since(t);
+       if (opt.verify) {
+         std::string e; raw_string_ostream os(e);
+@@ -1181,7 +1398,7 @@
+         if (ec) { bbrError("%s", ec.message().c_str()); failed = true; continue; }
+         mod->print(os, nullptr);
+       }
+-      if (wantCode) {
++      if (wantCode && !sekCallCensusOn()) { // (0018) a census build lowers every unit and stops before the code
+         t = clk::now();
+         optimizeModule(*mod, *tm, opt.target.opt);
+         if (haveGuards) {
+@@ -1246,6 +1463,10 @@
+   for (auto& t : th) t.join();
+   if (bbrStopRequested()) return 128 + g_bbrStopSignal.load();
+   if (failed) return 1;
++  if (std::string e; !sekCallCensusDump(e)) { bbrError("%s", e.c_str()); return 1; } // (0018)
++  say("rep stos with a constant length <= 256 bytes written straight-line: %" PRIu64 " sites (shards built this run)\n", memsetConst.load());
++  if (lo.inlinePairs) say("inline pairs (lever 10): %" PRIu64 " call sites inlined, %" PRIu64 " not (no leaf, too big or no copy), %" PRIu64 " return-address reloads forwarded; shards built this run only\n", g_sekInlined.load(), g_sekInlineSkipped.load(), g_sekRetForwarded.load());
++  if (sekCallCensusOn()) { printf("call census: %s (no library: BBR_CALL_CENSUS builds none)\n", getenv("BBR_CALL_CENSUS")); return 0; }
+   if (wantCode) for (unsigned k = 0; k < nshards; ++k) { opt.workFiles.push_back(objFiles[k]); if (opt.resume) opt.workFiles.push_back(objFiles[k] + ".stat"); shardSha[k] = stats[k].sha; }
+ 
+   // Totals.
+diff -ruN a/src/lower_impl.h b/src/lower_impl.h
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -222,13 +222,15 @@
+   llvm::GlobalVariable* profPE = nullptr;
+   std::vector<uint32_t> profKB, profKE;
+   uint32_t profCurBlk = 0;
++  std::vector<std::pair<uint64_t, uint64_t>> sekCalls; // (0018) census: callee rva, (profile block << 2) | kind
++  void sekCensus();
+   struct ProfBr { llvm::BranchInst* br; uint32_t blk, edge; };
+   std::vector<ProfBr> profBrs;
+   void profInc(llvm::IRBuilder<>& b, llvm::GlobalVariable* g, uint64_t idx);
+   void profFinish();
+   void edgeFix(uint64_t targetIn);        // before a branch: store the pass-through registers the target expects in the context
+   bool bodyTarget(const IR::IROp_ExitFunction* op, uint64_t& vaddr); // this exit calls a body (direct call to an ABI callee, direct jump)
+-  Value* callBody(uint64_t vaddr, bool tail); // call the body with the passed set from the allocas (tail: musttail on AArch64)
++  Value* callBody(uint64_t vaddr, bool tail, unsigned kind = 0); // call the body with the passed set from the allocas (tail: musttail on AArch64)
+   Value* callRegs(llvm::FunctionCallee f, Value* aux, Value* rip, bool tail); // the same for any BodyTy callee (aux: x23; rip: x20)
+   Value* icSlot();                         // (rev 8) a new 16-byte inline-cache slot {target, body} in .bss
+   bool hasCases = false;                  // full body: the unit has resume or granular cases (thin entries: it needs the copy <hex>_r)
+diff -ruN a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <functional>
+ #include <set>
++#include <mutex>
+ #include <string_view>
+ #include <cstdio>
+ #include <cinttypes>
+@@ -25,6 +26,22 @@
+ }
+ std::string unitName(uint64_t vaddr) { return unitNameWith("bbr_", vaddr); }
+ 
++std::vector<std::pair<llvm::CallInst*, uint64_t>>& sekInlineSites() { thread_local std::vector<std::pair<llvm::CallInst*, uint64_t>> v; return v; }
++static std::mutex g_sekCensusMu;
++static std::vector<std::string> g_sekCensus;
++bool sekCallCensusOn() { static const bool on = [] { const char* s = getenv("BBR_CALL_CENSUS"); return s && *s; }(); return on; }
++void sekCallCensusAdd(const std::string& s) { std::lock_guard<std::mutex> g(g_sekCensusMu); g_sekCensus.push_back(s); }
++bool sekCallCensusDump(std::string& err) {
++  if (!sekCallCensusOn()) return true;
++  const char* path = getenv("BBR_CALL_CENSUS");
++  FILE* f = fopen(path, "w");
++  if (!f) { err = std::string(path) + ": cannot write"; return false; }
++  std::lock_guard<std::mutex> g(g_sekCensusMu);
++  std::sort(g_sekCensus.begin(), g_sekCensus.end());
++  for (auto& s : g_sekCensus) fputs(s.c_str(), f);
++  return fclose(f) == 0;
++}
++
+ namespace bbr {
+ 
+ // ------------------------------------------------------------------------------- module context -----
+@@ -718,6 +735,7 @@
+ 
+ // (rev 11, P2) the end of a body: the counter array, keys and descriptor (BBR_PROF_GEN), or the weights from a matching profile (BBR_PGO_COUNTS)
+ void Lower::profFinish() {
++  if (sekCallCensusOn() && body && !asResume && m.O.defPrefix.empty()) sekCensus();
+   if (!profOn) return;
+   const uint32_t nb = profKB.size(), ne = profKE.size();
+   if (m.O.profGen) {
+@@ -767,7 +785,38 @@
+   if (st) spill(false, st);
+ }
+ 
+-Value* Lower::callBody(uint64_t vaddr, bool tail) { return callRegs(m.bodyFn(vaddr), nullptr, nullptr, tail); }
++Value* Lower::callBody(uint64_t vaddr, bool tail, unsigned kind) {
++  const bool own = body && !asResume && m.O.defPrefix.empty(); // (not in bbri_ copies)
++  if (sekCallCensusOn() && own) sekCalls.push_back({vaddr, (uint64_t)profCurBlk << 2 | (tail ? 1 : 0) | kind << 1});
++  Value* c = callRegs(m.bodyFn(vaddr), nullptr, nullptr, tail);
++  if (!tail && kind == 0 && own && m.O.inlinePairs && m.O.inlinePairs->count(entryVaddr << 32 | vaddr)) sekInlineSites().push_back({cast<CallInst>(c), vaddr});
++  return c;
++}
++
++void Lower::sekCensus() {
++  const ProfUnit* pu = nullptr;
++  if (profOn && m.O.prof) {
++    auto it = m.O.prof->units.find(entryVaddr);
++    if (it != m.O.prof->units.end()) {
++      const ProfUnit& u = it->second;
++      bool same = u.nblk == profKB.size() && u.nedge == profKE.size();
++      for (uint32_t i = 0; same && i < u.nblk + u.nedge; ++i) same = u.keys[i] == (i < u.nblk ? profKB[i] : profKE[i - u.nblk]);
++      if (same) pu = &u;
++    }
++  }
++  std::string s;
++  char ln[128];
++  snprintf(ln, sizeof ln, "U %" PRIx64 " %" PRIu64 " %u\n", entryVaddr, pu ? pu->counts[1] : 0, F->getInstructionCount());
++  s += ln;
++  for (auto& c : sekCalls) {
++    const uint32_t blk = (uint32_t)(c.second >> 2);
++    const uint64_t n = pu && blk < pu->nblk ? pu->counts[1 + blk] : 0;
++    snprintf(ln, sizeof ln, "C %" PRIx64 " %" PRIx64 " %u %" PRIu64 "\n", entryVaddr, c.first, (unsigned)(c.second & 3), n);
++    s += ln;
++  }
++  sekCalls.clear();
++  sekCallCensusAdd(s);
++}
+ 
+ Value* Lower::icSlot() {
+   // {u64 target, u64 body, u32 rewrites (the runtime's), u32 pad}: 32 bytes, 16-aligned, zero (target 0 never matches)
+@@ -1062,7 +1111,7 @@
+           auto* br = B.CreateCondBr(B.CreateICmpEQ(off, c64(gs.target[k])), hit, next);
+           br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights((uint32_t)std::max<uint64_t>(wHit, 1), (uint32_t)std::max<uint64_t>(wMiss, 1)));
+           B.SetInsertPoint(hit);
+-          takeRet(callBody(gs.target[k], false));
++          takeRet(callBody(gs.target[k], false, 1));
+           gRips.push_back({lastRip, B.GetInsertBlock()});
+           B.CreateBr(gjoin);
+           B.SetInsertPoint(next);
+@@ -1213,7 +1262,7 @@
+           auto* br = B.CreateCondBr(B.CreateICmpEQ(off, c64(gs.target[k])), hit, next);
+           br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights((uint32_t)std::max<uint64_t>(wHit, 1), (uint32_t)std::max<uint64_t>(wMiss, 1)));
+           B.SetInsertPoint(hit);
+-          B.CreateRet(callBody(gs.target[k], true));
++          B.CreateRet(callBody(gs.target[k], true, 1));
+           B.SetInsertPoint(next);
+           any = true;
+           if (m.O.regGuardTailTargets) ++*m.O.regGuardTailTargets;
+diff -ruN a/src/lower_llvm.h b/src/lower_llvm.h
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -9,11 +9,20 @@
+ #include <atomic>
+ #include <map>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <memory>
+ #include <string>
+ #include <vector>
+ 
+-namespace llvm { class LLVMContext; class Module; }
++namespace llvm { class LLVMContext; class Module; class CallInst; }
++// (0018, lever 10) the direct body calls of the current thread's module that BBR_INLINE_PAIRS lists: {call, callee rva}
++std::vector<std::pair<llvm::CallInst*, uint64_t>>& sekInlineSites();
++// (Sekiro port patch 0018, lever 10) BBR_CALL_CENSUS=<file>: one line per body ("U <rva> <entries> <IR instructions>") and per direct body
++// call ("C <caller rva> <callee rva> <kind> <count>"; kind bit 0 tail, bit 1 dispatch guard; count: the calling block's count in the
++// BBR_PGO_COUNTS profile, 0 without a matching one). Analysis only: the code is the same with or without it.
++bool sekCallCensusOn();
++void sekCallCensusAdd(const std::string& s);
++bool sekCallCensusDump(std::string& err);
+ 
+ // A native hook site (docs/RECOMP_ABI.md, "Hook slots"): at the start of the guest instruction at image vaddr `vaddr` the unit tests
+ // bbr_hook_slot[index]; when set it spills the state, calls the slot (GuestState*, index) and acts on the result: 0 = run the instruction as
+@@ -139,6 +148,11 @@
+   bool prefetch = false;                        // BBR_PREFETCH=1: x86 PREFETCH* (prefetchnta/t0/t1/t2/w) become llvm.prefetch (AArch64 PRFM), a hint with no
+                                                 // architectural effect; false: dropped, as before (patch 0010)
+   bool stableHookRefs = false;                  // reach a site's slot through the symbol bbr_hook_slot_<hex vaddr> (the table object defines it as &bbr_hook_slot[k]) and
++  // (Sekiro port patch 0018, lever 10) BBR_INLINE_PAIRS: keys (caller body rva << 32 | callee body rva) of the direct calls whose
++  // callee body, when it is a small leaf, is inlined (compile.cpp lowers a private copy bbri_r_<hex> into the caller's module).
++  const std::unordered_set<uint64_t>* inlinePairs = nullptr;
++  bool stosConst = false; // (0018 r3) BBR_STOS_CONST=1: RTC lever A on
++  std::atomic<uint64_t>* memsetConstCount = nullptr; // (0018, RTC lever A) rep stos with a constant length written straight-line
+                                                 // derive k at run time, so that no unit depends on the catalog order of the sites (delta rebuild); false: bbr_hook_slot[k] with k a constant
+ };
+ 
+diff -ruN a/src/lower_ops.cpp b/src/lower_ops.cpp
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -884,6 +884,44 @@
+     // splat of the value (then one 16-byte step and the remaining elements). Before, every element paid a select on the direction flag and a
+     // 1-, 2-, 4- or 8-byte store: MSVC /RTCs frames fill their locals with `rep stosd` 0xCCCCCCCC on every call, and the CRT memset takes
+     // `rep stosb` above 128 bytes (2026-12-12 profile: 8 of the 12 hottest units were in that loop).
++    // (0018, RTC lever A) a constant length of at most 256 bytes (MSVC /RTCs frames: `mov ecx, N; rep stosd`, mostly 32-48 bytes) is
++    // written straight-line on both direction paths: the same bytes in the same order as the loops below, but LLVM sees each store's
++    // address, so the frame slots around the fill stay visible to forwarding (a loop is an unknown write). The guard bytes are unchanged.
++    // (the count usually comes from `mov ecx, N` earlier in the block: the register's alloca then holds a constant store)
++    ConstantInt* cn = dyn_cast<ConstantInt>(n);
++    if (!cn) if (auto* ld = dyn_cast<LoadInst>(n); ld && isa<AllocaInst>(ld->getPointerOperand()) && ld->getParent() == B.GetInsertBlock()) {
++      for (auto it = ld->getIterator(); it != ld->getParent()->begin();) {
++        --it;
++        auto* st = dyn_cast<StoreInst>(&*it);
++        if (st && st->getPointerOperand() == ld->getPointerOperand()) { cn = dyn_cast<ConstantInt>(st->getValueOperand()); break; }
++        if (isa<CallBase>(&*it)) break;
++      }
++      if (cn && cn->getType() != I64) cn = nullptr;
++    }
++    static const bool stosConst = [] { const char* e = getenv("BBR_STOS_CONST"); return e && *e && strcmp(e, "0") != 0; }();
++    if (cn && stosConst && cn->getZExtValue() * es <= 256) { // (opt-in: BBR_STOS_CONST=1; also the asmtest)
++      const uint64_t nb = cn->getZExtValue() * es;
++      if (nb) {
++        auto* sf = newBB("mscf");
++        auto* sb = newBB("mscb");
++        auto* sd = newBB("mscd");
++        B.CreateCondBr(back, sb, sf);
++        B.SetInsertPoint(sf);
++        Value* v16c = B.CreateBitCast(B.CreateVectorSplat(16 / es, val), V128);
++        uint64_t o = 0;
++        for (; o + 16 <= nb; o += 16) B.CreateAlignedStore(v16c, B.CreateIntToPtr(B.CreateAdd(base, c64(o)), Ptr), Align(1));
++        for (; o < nb; o += es) B.CreateAlignedStore(val, B.CreateIntToPtr(B.CreateAdd(base, c64(o)), Ptr), Align(1));
++        B.CreateBr(sd);
++        B.SetInsertPoint(sb);
++        for (uint64_t b2 = 0; b2 < nb; b2 += es) B.CreateAlignedStore(val, B.CreateIntToPtr(B.CreateSub(base, c64(b2)), Ptr), Align(1));
++        B.CreateBr(sd);
++        B.SetInsertPoint(sd);
++        if (m.O.memsetConstCount) ++*m.O.memsetConstCount;
++      }
++      if (barriers) tsoFence(true);
++      def(node, B.CreateSelect(back, B.CreateSub(base, bytes), B.CreateAdd(base, bytes)));
++      return true;
++    }
+     auto* done = newBB("msdone");
+     auto* chk = newBB("mschk");
+     auto* fwd = newBB("msfwd");
+diff -ruN a/src/version.h b/src/version.h
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,6 +9,6 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "1-sek17" // (Sekiro port: bumped with each change of the lowering patches, so --resume never keeps a shard of another lowering)
++#define BBR_COMPILER_VERSION "1-sek18b" // (Sekiro port: bumped with each change of the lowering patches, so --resume never keeps a shard of another lowering)
+ constexpr unsigned kBbrAbiVersionDiet = 3; // Sekiro port patch 0012: a library built with --entry-patch, --resume-symbols or --fixed-image-base (tables bbr_unit_dstub, bbr_unit_resume, bbr_fixed_image_base)
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

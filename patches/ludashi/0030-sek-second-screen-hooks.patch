@@ -1,0 +1,65 @@
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index fad7784..9686bbd 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -178,6 +178,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     // Sekiro port: our on-screen controller and pad (com.sekirorecomp.controls; hooks patch 0009)
+     private com.sekirorecomp.controls.SekControls sekControls;
+     private Boolean sekFps;   // the Menu's FPS counter: null = Winlator's own HUD setting
++    private com.sekirorecomp.secondscreen.SecondScreen sekSecond;   // Sekiro port: the second screen (patch 0030)
+ 
+     /** Applies the Menu's FPS counter through Winlator's classic HUD, not saved into the shortcut; a call made before the
+      *  renderer exists waits for the HUD setup. */
+@@ -208,6 +209,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         };
+     }
+ 
++    /** Sekiro port, the second screen: drive_c of the prefix (the stub's reader writes C:\\sek\\second.state there). */
++    private File sekSecondDriveC() {
++        File root = imageFs != null ? imageFs.getRootDir() : new File(getFilesDir(), "imagefs");
++        return new File(root, "home/xuser/.wine/drive_c");
++    }
++
+     /** The folder the game runs from (steam_stub.ini lives there): the running shortcut's exe folder (the app's C:\sek\game,
+      *  or the game folder when a device script starts the exe in place). */
+     private File sekLaunchDir() {
+@@ -372,6 +379,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+         setContentView(R.layout.xserver_display_activity);
+         sekMenu = com.sekirorecomp.menu.SekMenu.attach(this, sekMenuHost());   // Sekiro port: the Menu
++        sekSecond = com.sekirorecomp.secondscreen.SecondScreen.attach(this, sekSecondDriveC());   // Sekiro port: the second screen
+         sidebarLocales = getResources().getConfiguration().getLocales();
+ 
+         preloaderDialog = new PreloaderDialog(this);
+@@ -921,6 +929,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     @Override
+     public void onResume() {
+         super.onResume();
++        if (sekSecond != null) sekSecond.onResume();   // Sekiro port: the second screen
+ 
+         if (!isInPictureInPictureMode()) {
+             if (shouldSuspendGuestOnPause(shortcut)) {
+@@ -938,6 +947,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     public void onPause() {
+         if (sekControls != null) sekControls.release();   // Sekiro port: the controls
+         if (taskManagerSidebar != null) taskManagerSidebar.stop();
++        if (sekSecond != null) sekSecond.onPause();   // Sekiro port: the second screen
+         super.onPause();
+ 
+         if (!isInPictureInPictureMode()) {
+@@ -1122,6 +1132,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     protected void onDestroy() {
++        if (sekSecond != null) { sekSecond.onDestroy(); sekSecond = null; }   // Sekiro port: the second screen
+         if (sekControls != null) { sekControls.destroy(); sekControls = null; }   // Sekiro port: the controls
+         if (sekPadReceiver != null) { unregisterReceiver(sekPadReceiver); sekPadReceiver = null; }   // Sekiro port
+         NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
+@@ -1414,6 +1425,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         if ("1".equals(envVars.get("SEK_PAD")) && sekPadReceiver == null)   // Sekiro port: bench pad
+             sekPadReceiver = com.winlator.cmod.core.SekPad.register(this, winHandler);
+         com.sekirorecomp.menu.SekMenuLaunch.apply(this, envVars, sekLaunchDir());   // Sekiro port: the Menu
++        com.sekirorecomp.secondscreen.SecondScreen.launchEnv(this, envVars, sekSecondDriveC());   // Sekiro port: the second screen
+         guestProgramLauncherComponent.setEnvVars(envVars);
+         guestProgramLauncherComponent.setTerminationCallback((status) -> runOnUiThread(this::exit));
+ 

@@ -1,0 +1,39 @@
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -853,9 +853,11 @@
+     if (K(o->Direction, dk)) back = ConstantInt::get(I1, (int64_t)dk == -1);
+     else back = B.CreateICmpNE(B.CreateAnd(A(o->Direction), c64(2)), c64(0));
+     Value* bytes = B.CreateMul(n, c64(es));
+-    // `rep stos` under Full and above: the block is written plainly, between two full barriers (what the thread stored before is ordered before
+-    // the block, the block before what follows).
+-    const bool barriers = tso >= TsoLevel::Full;
++    // `rep stos` under Paranoid: the block is written plainly, between two full barriers (what the thread stored before is ordered before the
++    // block, the block before what follows). Under Full it is written plainly with no barrier, as FEX's JIT does by default (MemcpySetTSOEnabled
++    // = false): x86 does not order the stores of a fast string op among themselves either, and a later release store (stlr) still orders the
++    // block before itself. (Sekiro port patch 0005: MSVC /RTCs functions run `rep stosd` on every call, two `dmb ish` each.)
++    const bool barriers = tso >= TsoLevel::Paranoid;
+     if (barriers) tsoFence(true);
+     // Sekiro port patch 0004: the direction is tested once, not per element, and a forward block is written 32 bytes per step from a 16-byte
+     // splat of the value (then one 16-byte step and the remaining elements). Before, every element paid a select on the direction flag and a
+@@ -1068,7 +1070,7 @@
+     if (K(o->Direction, dk)) back = ConstantInt::get(I1, (int64_t)dk == -1);
+     else back = B.CreateICmpNE(B.CreateAnd(A(o->Direction), c64(2)), c64(0));
+     Value* bytes = B.CreateMul(n, c64(es));
+-    const bool barriers = tso >= TsoLevel::Full; // `rep movs`: as `rep stos` above
++    const bool barriers = tso >= TsoLevel::Paranoid; // `rep movs`: as `rep stos` above
+     if (barriers) tsoFence(true);
+     auto* done = newBB("mcdone");
+     auto* chk = newBB("mcchk");
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -62,8 +62,8 @@
+         "  --no-multiblock      one basic block per unit (FEX default is multiblock; the game ships Multiblock=1)\n"
+         "  --tso=<level>        x86 memory ordering on the ARM target, off | mono | full | paranoid (default off; --tso alone is full):\n"
+         "                       mono: guest loads/stores are monotonic atomics (still ldr/str; the compiler may not hoist, forward or drop them);\n"
+-        "                       full: acquire loads and release stores (ldapr/stlr) except RSP-based operands, push and pop, a barrier around rep movs/stos;\n"
+-        "                       paranoid: full plus the stack, x87 and vector accesses (an oracle build, slow)\n"
++        "                       full: acquire loads and release stores (ldapr/stlr) except RSP-based operands, push and pop (rep movs/stos plain, as FEX's JIT);\n"
++        "                       paranoid: full plus the stack, x87 and vector accesses and a barrier around rep movs/stos (an oracle build, slow)\n"
+         "  --tso-ranges <file>  per-function levels: lines `[miss] +<hex>[-+<hex>] [off|mono|full|paranoid]` (no word: full; '#' comments). An address names\n"
+         "                       the function holding it, a range the functions starting in it; the last matching line wins\n"
+         "  --tso-unaligned=check|trap   an ordered 2/4/8-byte access tests its address and takes a plain access with a barrier when unaligned (check, the\n"

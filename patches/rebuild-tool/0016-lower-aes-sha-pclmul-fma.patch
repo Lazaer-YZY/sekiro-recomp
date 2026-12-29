@@ -1,0 +1,1163 @@
+diff -ruN a/src/codegen.cpp b/src/codegen.cpp
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -19,6 +19,7 @@
+ #include <llvm/Support/raw_ostream.h>
+ #include <llvm/Target/TargetMachine.h>
+ #include <llvm/Target/TargetOptions.h>
++#include <llvm/IR/ProfileSummary.h>
+ #include <llvm/Transforms/Instrumentation/InstrProfiling.h>
+ #include <llvm/Transforms/Instrumentation/PGOInstrumentation.h>
+ #include <llvm/TargetParser/Host.h>
+@@ -50,6 +51,36 @@
+   });
+ }
+ 
++bool loadProfData(const char* path, ProfData& pd, std::string& err) {
++  FILE* f = fopen(path, "rb");
++  if (!f) { err = std::string("profile ") + path + ": " + strerror(errno); return false; }
++  std::vector<uint8_t> b;
++  uint8_t buf[1 << 16];
++  for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
++  fclose(f);
++  if (b.size() < 8 || memcmp(b.data(), "SEKPROF1", 8) != 0) { err = std::string("profile ") + path + ": not SEKPROF1"; return false; }
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (uint8_t c : b) { h ^= c; h *= 0x100000001b3ull; } // (the whole file: another dump is another cache key)
++  pd.hash = h;
++  size_t o = 8;
++  bool ended = false;
++  while (o + 16 <= b.size()) {
++    if (memcmp(&b[o], "SEKPEND1", 8) == 0) { ended = true; break; } // the DLL's trailer: "SEKPEND1", u64 units, u64 seq
++    uint64_t rva; uint32_t nb, ne;
++    memcpy(&rva, &b[o], 8); memcpy(&nb, &b[o + 8], 4); memcpy(&ne, &b[o + 12], 4); o += 16;
++    const size_t nc = 1 + (size_t)nb + ne, nk = (size_t)nb + ne, need = nc * 8 + ((nk * 4 + 7) & ~(size_t)7);
++    if (o + need > b.size()) { err = std::string("profile ") + path + ": truncated at unit " + std::to_string(rva); return false; }
++    ProfUnit& u = pd.units[rva];
++    u.nblk = nb; u.nedge = ne; u.counts.resize(nc); u.keys.resize(nk);
++    memcpy(u.counts.data(), &b[o], nc * 8); memcpy(u.keys.data(), &b[o + nc * 8], nk * 4);
++    o += need;
++  }
++  if (!ended) { err = std::string("profile ") + path + ": no SEKPEND1 trailer (cut short; take the other file)"; return false; }
++  return true;
++}
++
++bool bbrSplitCold() { const char* s = getenv("BBR_SPLIT_COLD"); return s && *s && strcmp(s, "0") != 0; }
++
+ std::string targetFeatures(const TargetSpec& t) {
+   // +rcpc (Armv8.3 LRCPC, on every target device): an acquire load is ldapr, which is what x86 ordering needs; without it LLVM picks ldar, which
+   // also orders the load after earlier stores and costs far more. Code without acquire loads (the Off and Mono levels) is the same with or without.
+@@ -85,6 +116,14 @@
+   // the linker puts it changes. Unset or 0: one .text per object, as before. Never for the JIT.
+   const char* fsec = getenv("BBR_FUNC_SECTIONS");
+   opts.FunctionSections = !jit && fsec && *fsec && strcmp(fsec, "0") != 0;
++  // (patch 0016 rev 7) BBR_SPLIT_COLD=1 (lever C): LLVM's machine function splitter moves the cold blocks of every function to
++  // .text.split.<fn>. emitObject gives each function a synthetic entry count and the module an instrumentation profile summary, so a block
++  // whose count rounds to 0 (relative frequency under 1/1000 of the entry: the 2000:1 slow paths, the rip-mismatch paths) counts as cold.
++  if (!jit && bbrSplitCold()) {
++    opts.EnableMachineFunctionSplitter = true;
++    static std::once_flag mfsOnce;
++    std::call_once(mfsOnce, [] { static const char* argv[] = {"bb-recomp", "-mfs-psi-cutoff=0"}; cl::ParseCommandLineOptions(2, argv); });
++  }
+   CodeGenOptLevel ol = t.opt <= 0 ? CodeGenOptLevel::None : t.opt == 1 ? CodeGenOptLevel::Less : CodeGenOptLevel::Default;
+   auto reloc = jit ? Reloc::Static : Reloc::PIC_;
+   return std::unique_ptr<TargetMachine>(tg->createTargetMachine(tr, cpu, feat, opts, reloc, std::nullopt, ol, jit));
+@@ -190,14 +229,17 @@
+     unsigned long long site = 0, target = 0, count = 0, total = 0;
+     char why[96] = "";
+     char extra = 0;
+-    if (sscanf(line.c_str(), "%llx %llx %llu %llu %c", &site, &target, &count, &total, &extra) != 4) snprintf(why, sizeof why, "not `site target count site_total`");
++    const bool tail = line[0] == 't' && line.size() > 1 && (line[1] == ' ' || line[1] == '\t');
++    if (sscanf(line.c_str() + (tail ? 2 : 0), "%llx %llx %llu %llu %c", &site, &target, &count, &total, &extra) != 4) snprintf(why, sizeof why, "not `[t] site target count site_total`");
+     else if (count > total) snprintf(why, sizeof why, "count above the site total");
+     else {
+-      DispatchGuardSite& s = g.sites[site];
+-      if (s.n >= 2) snprintf(why, sizeof why, "a third target for site %llx", site);
++      DispatchGuardSite& s = (tail ? g.tails : g.sites)[site];
++      bool twice = false;
++      for (unsigned k = 0; k < s.n; ++k) twice |= s.target[k] == target;
++      if (s.n >= kGuardTargets) snprintf(why, sizeof why, "more than %u targets for site %llx", kGuardTargets, site);
+       else if (s.n && s.total != total) snprintf(why, sizeof why, "site %llx: another site total", site);
+-      else if (s.n && s.target[0] == target) snprintf(why, sizeof why, "site %llx: target %llx twice", site, target);
+-      else { s.target[s.n] = target; s.count[s.n] = count; s.total = total; ++s.n; ++g.targets; }
++      else if (twice) snprintf(why, sizeof why, "site %llx: target %llx twice", site, target);
++      else { s.target[s.n] = target; s.count[s.n] = count; s.total = total; ++s.n; ++(tail ? g.tailTargets : g.targets); }
+     }
+     if (*why) { err = std::string("dispatch guards ") + path + ":" + std::to_string(ln) + ": " + why; ok = false; }
+   }
+@@ -251,7 +293,7 @@
+     auto siteOf = [kSite](CallInst* c) { return cast<ConstantInt>(cast<ConstantAsMetadata>(c->getMetadata(kSite)->getOperand(0))->getValue())->getZExtValue(); };
+     std::stable_sort(calls.begin(), calls.end(), [&](CallInst* a, CallInst* b) { return siteOf(a) < siteOf(b); });
+     // Plan first (the dominator tree of the unchanged function), then rewrite: a split keeps an existing instruction's dominance.
+-    struct Plan { CallInst* call; const DispatchGuardSite* gs; uint64_t tg[2], cn[2]; unsigned n; Value* base; };
++    struct Plan { CallInst* call; const DispatchGuardSite* gs; uint64_t tg[kGuardTargets], cn[kGuardTargets]; unsigned n; Value* base; };
+     std::vector<Plan> plans;
+     std::vector<LoadInst*> baseLoads;
+     if (baseVar)
+@@ -320,6 +362,28 @@
+ }
+ 
+ bool emitObject(Module& m, TargetMachine& tm, std::string& out) {
++  // (Sekiro port patch 0016) functions with lowered AES / PCLMUL ops: the crypto extension for them only, so the rest of the code is the same
++  // (rev 8) inline-cache sites: +lse2, so the 16-byte {target, body} load is one single-copy-atomic ldp
++  for (Function& f : m) {
++    const bool cr = f.hasFnAttribute("bbr-crypto"), ic = f.hasFnAttribute("bbr-lse2");
++    if (!cr && !ic) continue;
++    f.removeFnAttr("bbr-crypto"); f.removeFnAttr("bbr-lse2");
++    f.addFnAttr("target-features", tm.getTargetFeatureString().str() + (cr ? ",+aes,+sha2" : "") + (ic ? ",+lse2" : ""));
++  }
++  if (tm.Options.EnableMachineFunctionSplitter) {
++    // (rev 7) the synthetic profile for the splitter: entry count 1000 on every function (relative block frequencies stay as the branch
++    // weights and BFI's static estimate make them); a summary whose thresholds make nothing hot and only count 0 cold
++    // (profile-guided size decisions touch only those), and -mfs-psi-cutoff=0, so only "count < 1" makes a block cold.
++    uint32_t nf = 0;
++    for (Function& f : m)
++      if (!f.isDeclaration()) { ++nf; if (!f.getEntryCount()) f.setEntryCount(1000); }
++    if (!m.getProfileSummary(false)) {
++      // detailed entries: the hot threshold (99 %) above any count (nothing is "hot"), the cold one (99.9999 %) 0 (only count 0 is "cold")
++      SummaryEntryVector det = {ProfileSummaryEntry(990000, 1ull << 40, 1), ProfileSummaryEntry(999999, 0, nf), ProfileSummaryEntry(1000000, 0, nf)};
++      ProfileSummary ps(ProfileSummary::PSK_Instr, det, 1000ull * nf, 1000, 1000, 1000, nf, nf);
++      m.setProfileSummary(ps.getMD(m.getContext()), ProfileSummary::PSK_Instr);
++    }
++  }
+   out.clear();
+   SmallVector<char, 0> buf;
+   raw_svector_ostream os(buf);
+diff -ruN a/src/codegen.h b/src/codegen.h
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
++#include <vector>
+ 
+ namespace llvm { class Module; class TargetMachine; class raw_pwrite_stream; }
+ 
+@@ -29,9 +30,13 @@
+ // line `site target count site_total` (hex, hex, decimal, decimal; image-relative) per guarded target, at most two a site; `#` lines are
+ // comments. guardDispatchSites() runs after optimizeModule() (after PGOInstrumentationUse) and rewrites each `bbr_dispatch(s, t)` call
+ // tagged `!bbr.site` with a listed site into `if (t - base == K1) bbr_K1(s) else if (t - base == K2) bbr_K2(s) else bbr_dispatch(s, t)`.
+-struct DispatchGuardSite { uint64_t target[2] = {0, 0}, count[2] = {0, 0}, total = 0; unsigned n = 0; };
++// (rev 9) up to kGuardTargets targets a site (2 before); "t <jmp rva> ..." lines: indirect-jump sites (--reg-dispatch only, `tails`)
++constexpr unsigned kGuardTargets = 8;
++struct DispatchGuardSite { uint64_t target[kGuardTargets] = {}, count[kGuardTargets] = {}, total = 0; unsigned n = 0; };
+ struct DispatchGuards {
+   std::unordered_map<uint64_t, DispatchGuardSite> sites;
++  std::unordered_map<uint64_t, DispatchGuardSite> tails; // (rev 9) indirect jmp rva -> its hot targets
++  size_t tailTargets = 0;
+   uint64_t hash = 0;    // FNV-1a of the data lines (not the comments)
+   size_t targets = 0;
+   bool localBase = false; // BBR_DISPATCH_GUARD_BASE=local: the image base from a load in the call's block or a new one, never a far one
+@@ -44,4 +49,11 @@
+ bool loadDispatchGuards(const char* path, DispatchGuards& g, std::string& err);
+ void guardDispatchSites(llvm::Module& m, const DispatchGuards& g, const std::function<bool(uint64_t)>& isKnownUnit, DispatchGuardStats& st);
+ // Machine code for the module as an ELF object.
++bool bbrSplitCold(); // (rev 7) BBR_SPLIT_COLD=1
++// (rev 11, lever P2) BBR_PGO_COUNTS=<file>: the counts of an instrumented run (BBR_PROF_GEN=1 library, dumped by the DLL: "SEKPROF1", then per
++// touched unit `u64 rva; u32 nblk; u32 nedge; u64 counts[1 + nblk + nedge]; u32 keys[nblk + nedge]; pad to 8`). counts[0]: first-touch
++// sequence; counts[1]: entries (key: the unit's rva); then the blocks in emission order; then the taken edges of the conditional jumps.
++struct ProfUnit { uint32_t nblk = 0, nedge = 0; std::vector<uint64_t> counts; std::vector<uint32_t> keys; };
++struct ProfData { std::unordered_map<uint64_t, ProfUnit> units; uint64_t hash = 0; };
++bool loadProfData(const char* path, ProfData& pd, std::string& err);
+ bool emitObject(llvm::Module& m, llvm::TargetMachine& tm, std::string& out);
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -45,6 +45,7 @@
+ #include <mach/mach.h>
+ #endif
+ 
++static const char* const kPatchableEntrySection = ".bbr_pfe"; // patch 0016, see the shard loop
+ using namespace llvm;
+ using clk = std::chrono::steady_clock;
+ 
+@@ -139,6 +140,9 @@
+ 
+ // bbr_units[] (sorted), bbr_unit_count, bbr_unit_end[], bbr_unit_hash[], bbr_unit_extra[], bbr_text_end, bbr_dirty[], bbr_funcs[],
+ // bbr_func_count, bbr_abi_flags, bbr_image_hash, bbr_abi_version, and the bbr_image_base the loader sets.
++static bool bbrProfGen() { const char* s = getenv("BBR_PROF_GEN"); return s && *s && strcmp(s, "0") != 0; } // (rev 11, P2)
++static bool bbrTailSite() { const char* s = getenv("BBR_TAIL_SITE"); return s && *s && strcmp(s, "0") != 0; } // (rev 9)
++static bool bbrInlineCache() { const char* s = getenv("BBR_INLINE_CACHE"); return s && *s && strcmp(s, "0") != 0; } // (rev 8)
+ struct HookTable { const HookSites* sites = nullptr; const std::vector<HookDecl>* decls = nullptr; std::vector<uint8_t> compiled; };
+ bool emitTable(const std::vector<uint64_t>& ehHdrs, const std::vector<uint64_t>& units, const std::vector<uint64_t>& ends, const std::vector<uint64_t>& hashes, const std::vector<uint64_t>& ehashes, const std::vector<uint8_t>& extra, uint64_t textEnd,
+                const std::vector<uint8_t>& dirtyInit, const std::vector<Func>& funcs, const std::vector<uint8_t>& granularFlags, uint64_t imageHash, const CompileOptions& opt, TargetMachine& tm, const std::string& path,
+@@ -219,10 +223,14 @@
+     auto* fent = StructType::get(ctx, {i32, i32, i32, i32}); // start, end, first unit index, unit count
+     std::vector<Constant*> fs;
+     fs.reserve(funcs.size());
+-    for (const Func& f : funcs) {
++    for (size_t fi = 0; fi < funcs.size(); ++fi) {
++      const Func& f = funcs[fi];
++      // (patch 0016) a function extended past a bogus start inside its first instruction (main.cpp) overlaps the next one: the table
++      // keeps the bounds without overlap, as the dispatcher's search expects
++      const uint64_t fend = fi + 1 < funcs.size() ? std::min(f.end, funcs[fi + 1].start) : f.end;
+       const size_t a = std::lower_bound(units.begin(), units.end(), f.start) - units.begin();
+-      const size_t b = std::lower_bound(units.begin(), units.end(), f.end) - units.begin();
+-      fs.push_back(ConstantStruct::get(fent, {ConstantInt::get(i32, f.start), ConstantInt::get(i32, f.end), ConstantInt::get(i32, a), ConstantInt::get(i32, b - a)}));
++      const size_t b = std::lower_bound(units.begin(), units.end(), fend) - units.begin();
++      fs.push_back(ConstantStruct::get(fent, {ConstantInt::get(i32, f.start), ConstantInt::get(i32, fend), ConstantInt::get(i32, a), ConstantInt::get(i32, b - a)}));
+     }
+     auto* faty = ArrayType::get(fent, fs.size());
+     new GlobalVariable(m, faty, true, GlobalValue::ExternalLinkage, ConstantArray::get(faty, fs), "bbr_funcs");
+@@ -302,11 +310,25 @@
+   }
+   // bit 1 (dirty test in the units) is off with --entry-patch (bit 5: the runtime patches dirty units' entries instead); bit 6: bbr_unit_resume;
+   // bit 7: bbr_fixed_image_base is set. bit 8 (patch 0013): register bodies, table bbr_unit_ifn (and bbr_unit_rdstub with bit 5: the runtime
+-  // patches a dirty unit's body entry too); bit 9: bodies import bbr_dispatch_r, bbr_dispatch_tail_r and bbr_unwound_r.
++  // patches a dirty unit's body entry too); bit 9: bodies import bbr_dispatch_r, bbr_dispatch_tail_r and bbr_unwound_r; bit 10 (rev 8, BBR_INLINE_CACHE): also bbr_dispatch_r_ic and
++  // bbr_dispatch_tail_r_ic, slot address in x20 (32-byte slots {target, body, u32 rewrites, pad}); bit 11 (rev 9,
++  // BBR_TAIL_SITE): bbr_dispatch_tail_r gets the indirect jmp's rva in x20.
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, (opt.resumeEntries ? 1 : 0) | (opt.dirtyCheck && !opt.entryPatch ? 2 : 0) | (haveVariants ? 4 : 0) | (haveHooks ? 8 : 0) |
+                                                                                                                 (std::find(granularFlags.begin(), granularFlags.end(), 1) != granularFlags.end() ? 16 : 0) |
+                                                                                                                 (opt.entryPatch ? 32 : 0) | (opt.resumeSymbols ? 64 : 0) | (opt.fixedImageBase ? 128 : 0) |
+-                                                                                                                (regBodies ? 256 : 0) | (opt.regDispatch ? 512 : 0)), "bbr_abi_flags");
++                                                                                                                (regBodies ? 256 : 0) | (opt.regDispatch ? 512 : 0) |
++                                                                                                                (opt.regDispatch && bbrInlineCache() ? 1024 : 0) |
++                                                                                                                (opt.regDispatch && bbrTailSite() ? 2048 : 0)), "bbr_abi_flags");
++  if (bbrProfGen()) {
++    // (rev 11, P2) the counting run's table: [__start_bbr_prof, __stop_bbr_prof) = the units' descriptors, and the first-touch sequence
++    auto* seq = new GlobalVariable(m, i64, false, GlobalValue::ExternalLinkage, ConstantInt::get(i64, 0), "bbr_prof_seq");
++    seq->setVisibility(GlobalValue::HiddenVisibility);
++    auto* b0 = new GlobalVariable(m, i8, true, GlobalValue::ExternalWeakLinkage, nullptr, "__start_bbr_prof");
++    auto* b1 = new GlobalVariable(m, i8, true, GlobalValue::ExternalWeakLinkage, nullptr, "__stop_bbr_prof");
++    b0->setVisibility(GlobalValue::HiddenVisibility); b1->setVisibility(GlobalValue::HiddenVisibility);
++    auto* rty = StructType::get(ctx, {ptr, ptr, ptr});
++    new GlobalVariable(m, rty, true, GlobalValue::ExternalLinkage, ConstantStruct::get(rty, {b0, b1, seq}), "bbr_prof_range");
++  }
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, imageHash), "bbr_image_hash");
+   // ABI 3 (patch 0012) only with an entry-diet option: a runtime that knows only 2 must refuse such a library (it would run dirty units, enter
+   // resume probes at the ordinary entry, or run the units for an image at another base).
+@@ -772,6 +794,77 @@
+   };
+   lo.dirtyCheck = opt.dirtyCheck && !opt.entryPatch; // --entry-patch: the runtime patches dirty units' entries instead (patch 0012)
+   lo.entryPatch = opt.entryPatch;
++  lo.splitCold = bbrSplitCold(); // (rev 7)
++  static std::atomic<uint64_t> icCalls{0}, icJumps{0};
++  if (bbrTailSite()) { // (rev 9)
++    if (!lo.regDispatch || bbrInlineCache()) { bbrError("BBR_TAIL_SITE needs --reg-dispatch and no BBR_INLINE_CACHE (both use x20)"); return 1; }
++    lo.tailSite = true;
++  }
++  static ProfData profData;
++  static std::atomic<uint64_t> profMatched{0}, profMismatched{0}, profBranches{0};
++  if (bbrProfGen()) { // (rev 11, P2)
++    if (!lo.regAbi) { bbrError("BBR_PROF_GEN needs register bodies"); return 1; }
++    lo.profGen = true;
++  }
++  if (const char* pc = getenv("BBR_PGO_COUNTS"); pc && *pc) {
++    std::string err;
++    if (lo.profGen) { bbrError("BBR_PGO_COUNTS and BBR_PROF_GEN together"); return 1; }
++    if (!loadProfData(pc, profData, err)) { bbrError("%s", err.c_str()); return 1; }
++    lo.prof = &profData; lo.profMatched = &profMatched; lo.profMismatched = &profMismatched; lo.profBranches = &profBranches;
++    say("profile counts: %zu touched units from %s (hash %016" PRIx64 ")\n", profData.units.size(), pc, profData.hash);
++  }
++  if (bbrInlineCache()) {
++    if (!lo.regDispatch) { bbrError("BBR_INLINE_CACHE needs --reg-dispatch"); return 1; }
++    lo.inlineCache = true; lo.icCalls = &icCalls; lo.icJumps = &icJumps;
++  }
++  if (const char* pd = getenv("BBR_PASS_DISPATCH"); pd && *pd && strcmp(pd, "0") != 0) lo.passDispatch = true; // (rev 7, lever Q)
++  static std::vector<std::pair<uint64_t, uint64_t>> runRanges;
++  static std::atomic<uint64_t> runColdEdges{0};
++  uint64_t runHash = 0;
++  if (const char* rp = getenv("BBR_SPLIT_PROFILE"); rp && *rp) {
++    if (!lo.splitCold) { bbrError("BBR_SPLIT_PROFILE needs BBR_SPLIT_COLD=1"); return 1; }
++    FILE* f = fopen(rp, "r");
++    if (!f) { bbrError("%s: %s", rp, strerror(errno)); return 1; }
++    char line[256];
++    runHash = 0xcbf29ce484222325ull;
++    while (fgets(line, sizeof line, f)) {
++      // "rva size": each field with its C prefix (the DLL's dump: rva 0x.., size decimal)
++      char ta[64], tn[64];
++      if (line[0] == '#' || sscanf(line, "%63s %63s", ta, tn) != 2) continue;
++      const unsigned long long a = strtoull(ta, nullptr, 0), n = strtoull(tn, nullptr, 0);
++      if (!n) continue;
++      runRanges.push_back({a, a + n});
++    }
++    fclose(f);
++    std::sort(runRanges.begin(), runRanges.end());
++    std::vector<std::pair<uint64_t, uint64_t>> merged;
++    for (auto& r : runRanges) { if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second); else merged.push_back(r); }
++    runRanges.swap(merged);
++    for (auto& r : runRanges) { runHash = (runHash ^ r.first) * 0x100000001b3ull; runHash = (runHash ^ r.second) * 0x100000001b3ull; }
++    lo.runRanges = &runRanges; lo.runColdEdges = &runColdEdges;
++    say("split profile: %zu run ranges (%.2f MB of guest code) from %s\n", runRanges.size(), [&] { uint64_t b = 0; for (auto& r : runRanges) b += r.second - r.first; return b / 1048576.0; }(), rp);
++  }
++  // (patch 0016) --inline-teb: the IAT slots of the TEB leaves (pe2elf's .imports list)
++  static std::unordered_map<uint64_t, uint8_t> tebLeaves;
++  static std::atomic<uint64_t> tebInlined{0};
++  if (!opt.inlineTeb.empty()) {
++    if (!lo.regDispatch) { bbrError("--inline-teb needs --reg-dispatch (the bodies inline the leaves at their register dispatch calls)"); return 1; }
++    FILE* f = fopen(opt.inlineTeb.c_str(), "r");
++    if (!f) { bbrError("%s: %s", opt.inlineTeb.c_str(), strerror(errno)); return 1; }
++    char line[512];
++    while (fgets(line, sizeof line, f)) {
++      unsigned long long slot = 0; char name[400] = {};
++      if (sscanf(line, "%llx %399s", &slot, name) != 2) continue;
++      std::string n = name; const size_t bang = n.find('!'); if (bang == std::string::npos) continue;
++      std::string dll = n.substr(0, bang), fn = n.substr(bang + 1);
++      for (auto& c : dll) c = (char)tolower((unsigned char)c);
++      if (dll != "kernel32.dll" && dll != "kernelbase.dll" && dll != "ntdll.dll") continue;
++      const uint8_t kind = (fn == "GetLastError" || fn == "RtlGetLastWin32Error") ? 1 : (fn == "SetLastError" || fn == "RtlSetLastWin32Error") ? 2 : fn == "TlsGetValue" ? 3 : 0;
++      if (kind) tebLeaves[slot] = kind;
++    }
++    fclose(f);
++    lo.tebLeaves = &tebLeaves; lo.tebInlined = &tebInlined;
++  }
+   lo.resumeSymbol = opt.resumeSymbols;
+   if (opt.fixedImageBase) { lo.fixedImageBase = true; lo.imageBase = opt.fixedImageBase; }
+   if ((opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) && !opt.variantPaths.empty()) {
+@@ -812,8 +905,13 @@
+     guards.fixedBase = opt.fixedImageBase;
+     if (gb && *gb && !guards.localBase && strcmp(gb, "reuse") != 0) { bbrError("BBR_DISPATCH_GUARD_BASE=%s: reuse (default) or local", gb); return 1; }
+     haveGuards = true;
+-    say("dispatch guards: %zu sites, %zu targets from %s (hash %016" PRIx64 ", image base %s)\n", guards.sites.size(), guards.targets, gp, guards.hash,
+-        guards.localBase ? "local" : "reuse");
++    // (patch 0016 rev 6) --reg-dispatch: the bodies' bbr_dispatch_r calls are guarded in the lowering
++    static std::atomic<uint64_t> regGuardCalls{0}, regGuardTargets{0};
++    static std::atomic<uint64_t> regGuardTails{0}, regGuardTailTargets{0};
++    if (lo.regDispatch) { lo.regGuards = &guards; lo.regGuardCalls = &regGuardCalls; lo.regGuardTargets = &regGuardTargets; lo.regGuardTails = &regGuardTails; lo.regGuardTailTargets = &regGuardTailTargets; }
++    say("dispatch guards: %zu sites, %zu targets, %zu jmp sites, %zu jmp targets from %s (hash %016" PRIx64 ", image base %s)\n", guards.sites.size(), guards.targets,
++        guards.tails.size(), guards.tailTargets, gp, guards.hash, guards.localBase ? "local" : "reuse");
++    if (!guards.tails.empty() && !lo.regDispatch) say("dispatch guards: the jmp sites need --reg-dispatch (ignored)\n");
+   }
+ 
+   // Resume: what a shard's code depends on. The global part is everything that is the same for all shards (the compiler version, not the tool's; the image; the options;
+@@ -840,7 +938,14 @@
+     if (haveGuards) { h.str("dispatch-guards"); h.u64(guards.hash); h.u64(guards.localBase); }
+     if (lo.prefetch) h.str("prefetch"); // (a build without it keeps its key)
+     // entry diet, patch 0012 (a build without it keeps its key)
+-    if (opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) { h.str("entry-diet"); h.u64((uint64_t)opt.entryPatch | (uint64_t)opt.resumeSymbols << 1); h.u64(opt.fixedImageBase); }
++    if (opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) { h.str("entry-diet"); h.u64((uint64_t)opt.entryPatch | (uint64_t)opt.resumeSymbols << 1); h.u64(opt.fixedImageBase); if (opt.entryPatch) h.str("nop-entries"); }
++    if (lo.passDispatch) h.str("pass-dispatch");
++    if (lo.inlineCache) h.str("inline-cache");
++    if (lo.tailSite) h.str("tail-site");
++    if (lo.profGen) h.str("prof-gen");
++    if (lo.prof) { h.str("pgo-counts"); h.u64(lo.prof->hash); }
++    if (lo.splitCold) h.str("split-cold"); if (lo.runRanges) { h.str("split-profile"); h.u64(runHash); }
++    if (lo.tebLeaves) { h.str("inline-teb"); for (auto& [k, v] : std::map<uint64_t, uint8_t>(lo.tebLeaves->begin(), lo.tebLeaves->end())) { h.u64(k); h.u64(v); } }
+   }
+   const std::string optionsKey = globalKey.hex();
+   // Per shard: the function range, the functions, and the hook sites (address, resume points) that lie in the code of the shard. That code is its functions plus
+@@ -1017,6 +1122,21 @@
+         }
+         st.opt = since(t);
+         t = clk::now();
++        // (Sekiro port patch 0016) --entry-patch: every unit entry bbr_<hex> and body bbr_r_<hex> starts with a NOP (patchable-function-entry), so
++        // the runtime may later rewrite it to `b <dirty stub>` while other cores run the unit (a NOP or B is the one instruction the
++        // architecture lets another core replace under execution without a stop). Without it the first instruction is whatever codegen and the
++        // linker leave (the `nop; adr` of a relaxed adrp/add is a linker side effect, not a promise). The address table LLVM adds goes into
++        // .bbr_pfe, stripped from the objects before the link (no section or relocations in the library).
++        if (opt.entryPatch && opt.target.aarch64)
++          for (Function& f : *mod) {
++            if (f.isDeclaration()) continue;
++            StringRef nm = f.getName();
++            if (!nm.consume_front("bbr_")) continue;
++            nm.consume_front("r_");
++            if (nm.empty() || nm.find_first_not_of("0123456789abcdef") != StringRef::npos) continue;
++            f.addFnAttr("patchable-function-entry", "1");
++            f.addFnAttr("patchable-function-entry-section", kPatchableEntrySection);
++          }
+         std::string obj;
+         if (!emitObject(*mod, *tm, obj)) { failed = true; continue; }
+         st.codegen = since(t);
+@@ -1168,6 +1288,9 @@
+     std::string cmd;
+     if (opt.target.aarch64) {
+       const std::string bin = opt.ndk + "/toolchains/llvm/prebuilt/" BBR_NDK_HOST;
++      if (opt.entryPatch) // the patchable-entry address tables (above): not wanted in the library
++        for (auto& o : objFiles)
++          if (!o.empty() && bbrSystem(opt.bundleDir, bin + "/bin/llvm-objcopy --remove-section=" + kPatchableEntrySection + " " + o) != 0) { bbrError("llvm-objcopy failed on %s", o.c_str()); return 1; }
+       cmd = "nice -n 19 " + bin + "/bin/ld.lld -shared -m aarch64linux --hash-style=gnu -z noexecstack -z max-page-size=16384 -Bsymbolic --build-id=none "
+             "-soname " + opt.soPath.substr(opt.soPath.rfind('/') + 1) + " -o " + opt.soPath;
+       for (auto& o : objFiles) cmd += " " + o;
+@@ -1285,6 +1408,13 @@
+     }
+   }
+   say("direct calls %" PRIu64 ", dispatch calls/jumps %" PRIu64 ", relocated constants %" PRIu64 "\n", tot.directCalls, tot.dispatchCalls, tot.relocConsts);
++  if (lo.runRanges) say("split profile: %" PRIu64 " branches weighted toward the run side\n", (uint64_t)lo.runColdEdges->load());
++  if (lo.profGen) say("profile counters (BBR_PROF_GEN): entries, blocks and taken edges in every body, descriptors in bbr_prof, exported bbr_prof_range\n");
++  if (lo.prof) say("profile counts applied: %" PRIu64 " units matched, %" PRIu64 " with other keys (skipped), %" PRIu64 " branch weights\n", (uint64_t)profMatched.load(), (uint64_t)profMismatched.load(), (uint64_t)profBranches.load());
++  if (lo.inlineCache) say("inline caches (BBR_INLINE_CACHE): %" PRIu64 " call sites, %" PRIu64 " jump sites (32-byte slots in .bss, abi bit 10)\n", (uint64_t)lo.icCalls->load(), (uint64_t)lo.icJumps->load());
++  if (lo.regGuards) say("dispatch guards in the bodies (--reg-dispatch): %" PRIu64 " sites, %" PRIu64 " direct body calls\n", (uint64_t)lo.regGuardCalls->load(), (uint64_t)lo.regGuardTargets->load());
++  if (lo.regGuards && lo.regGuardTails) say("tail guards in the bodies (--reg-dispatch): %" PRIu64 " jmp sites, %" PRIu64 " direct body tail calls\n", (uint64_t)lo.regGuardTails->load(), (uint64_t)lo.regGuardTailTargets->load());
++  if (lo.tebLeaves) say("TEB leaves inlined (--inline-teb): %zu IAT slots, %" PRIu64 " call sites\n", lo.tebLeaves->size(), (uint64_t)lo.tebInlined->load());
+   if (haveGuards)
+     say("dispatch guards: %" PRIu64 " tagged dispatch calls in the shards built, %" PRIu64 " guarded with %" PRIu64 " guards; %" PRIu64 " listed targets not a unit entry, %" PRIu64 " calls without bbr_image_base\n",
+         guardTot.tagged, guardTot.guardedCalls, guardTot.guards, guardTot.notUnit, guardTot.noBase);
+diff -ruN a/src/compile.h b/src/compile.h
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -43,6 +43,7 @@
+   // a dirty unit's entry to <unit>_d, table bbr_unit_dstub), --resume-symbols (the resume switch in <unit>_r, table bbr_unit_resume),
+   // --fixed-image-base <hex> (addresses are constants; the runtime must refuse an image elsewhere: bbr_fixed_image_base). --entry-diet <hex>: all three.
+   bool entryPatch = false;
++  std::string inlineTeb; // (patch 0016) --inline-teb <imports file>: pe2elf's "<slot rva> <dll>!<name>" list
+   bool resumeSymbols = false;
+   uint64_t fixedImageBase = 0;
+   bool tsoAlignCheck = true;      // see LowerOptions (--tso-unaligned=check|trap)
+diff -ruN a/src/lifter.cpp b/src/lifter.cpp
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -408,6 +408,18 @@
+   Dec.SetExternalBranches(nullptr);
+ }
+ 
++uint64_t Lifter::firstInstLength(uint64_t vaddr, uint64_t maxEnd) {
++  const uint64_t lo = impl_->img.base + vaddr, hi = impl_->img.base + std::min(maxEnd, vaddr + 15);
++  if (hi <= lo) return 0;
++  tl_range = {lo, hi};
++  tl_log = &log_;
++  impl_->tables.clear();
++  uint64_t len = 0;
++  const Impl::Step st = impl_->step(lo, lo, hi, hi, len, nullptr);
++  tl_log = nullptr;
++  return st == Impl::Step::Inst || st == Impl::Step::Pad ? len : 0;
++}
++
+ // Recognises switch tables among the indirect jumps of the current decode (lo..hi: the unit's range).
+ std::vector<jt::Jump> Lifter::Impl::analyseJumps(uint64_t lo, uint64_t hi, Gen* g) {
+   std::vector<jt::Ins> ins;
+diff -ruN a/src/lifter.h b/src/lifter.h
+--- a/src/lifter.h
++++ b/src/lifter.h
+@@ -164,6 +164,10 @@
+   static size_t sizeHistSlots();
+   static void sizeSlotDecode(size_t slot, size_t& op, unsigned& sizeBits, unsigned& elemBits);
+ 
++  // (Sekiro port patch 0016) Length of the instruction at image vaddr (decoded within [vaddr, maxEnd), at most 15 bytes), 0 when it is not
++  // one (data, invalid, not executable). For function bounds: a function that ends inside its first instruction cannot be lifted.
++  uint64_t firstInstLength(uint64_t vaddr, uint64_t maxEnd);
++
+   // Messages FEX logged during the last lift (decode errors, "Invalid or Unknown instruction"...).
+   const std::string& log() const { return log_; }
+ 
+diff -ruN a/src/lower_impl.h b/src/lower_impl.h
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -213,10 +213,24 @@
+   void pinToHost();                       // the pinned registers this unit changed, back to their host home (before a call, jump or return)
+   void pinFromCtxAll();                   // all eight host homes from the context (after the runtime ran guest code that may have changed them)
+   Value* passedVal(unsigned bit);         // value of a passed-set register (`dirty` bit numbering) to hand on
++  std::unordered_map<uint32_t, uint64_t> blockVaddr; // (rev 7, runRanges) IR block id -> image offset of its first guest instruction
++  bool ranAt(uint64_t v) const;           // (rev 7) v is inside a range the profiling run compiled
++  void coldBr(llvm::BranchInst* br);       // (rev 7) mark successor 1 rare under BBR_SPLIT_COLD
++  // (rev 11, P2) counters: placeholders for the block and edge arrays (real arrays at the end of run()); keys in emission order
++  bool profOn = false;
++  llvm::GlobalVariable* profPB = nullptr;
++  llvm::GlobalVariable* profPE = nullptr;
++  std::vector<uint32_t> profKB, profKE;
++  uint32_t profCurBlk = 0;
++  struct ProfBr { llvm::BranchInst* br; uint32_t blk, edge; };
++  std::vector<ProfBr> profBrs;
++  void profInc(llvm::IRBuilder<>& b, llvm::GlobalVariable* g, uint64_t idx);
++  void profFinish();
+   void edgeFix(uint64_t targetIn);        // before a branch: store the pass-through registers the target expects in the context
+   bool bodyTarget(const IR::IROp_ExitFunction* op, uint64_t& vaddr); // this exit calls a body (direct call to an ABI callee, direct jump)
+   Value* callBody(uint64_t vaddr, bool tail); // call the body with the passed set from the allocas (tail: musttail on AArch64)
+-  Value* callRegs(llvm::Function* f, Value* aux, Value* rip, bool tail); // the same for any BodyTy callee (aux: x23; rip: x20)
++  Value* callRegs(llvm::FunctionCallee f, Value* aux, Value* rip, bool tail); // the same for any BodyTy callee (aux: x23; rip: x20)
++  Value* icSlot();                         // (rev 8) a new 16-byte inline-cache slot {target, body} in .bss
+   bool hasCases = false;                  // full body: the unit has resume or granular cases (thin entries: it needs the copy <hex>_r)
+   void takeRet(Value* r);                 // the returned passed set into the allocas
+   void retRegs(Value* rip = nullptr);     // return the passed set from the allocas (full: rip as given, or the context's)
+diff -ruN a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -2,10 +2,12 @@
+ // FEX IR -> LLVM IR: unit setup, blocks, flags, exits (docs/RECOMP_ABI.md). Scalar/memory/atomic ops are in
+ // lower_ops.cpp, vector and FP ops in lower_vector.cpp.
+ #include "lower_impl.h"
++#include "codegen.h" // DispatchGuards (patch 0016 rev 6)
+ 
+ #include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Verifier.h>
+ #include <llvm/Transforms/Utils/Local.h>
++#include <llvm/Transforms/Utils/ModuleUtils.h>
+ 
+ #include <algorithm>
+ #include <functional>
+@@ -203,6 +205,9 @@
+     IRBuilder<> b(BasicBlock::Create(m.C, "entry", w));
+     b.CreateCall(thunkCommon(m), {w->getArg(0), body})->setTailCall(true);
+     b.CreateRetVoid();
++    // (patch 0016) --reg-dispatch: unit-to-unit dispatch goes from body to body (bbr_unit_ifn), the thin entry is only for the runtime
++    // (JIT, native callbacks, resume): cold, out of the hot pages and the order file's way (one section per object, like the dirty stubs)
++    if (m.O.regDispatch) w->setSection(".text.bbr_thin");
+     return;
+   }
+   emitRegWrapperCode(m, w, body);
+@@ -695,6 +700,68 @@
+   return m.unitFn(vaddr);
+ }
+ 
++// (rev 7) the second successor of br is a rare path (BBR_SPLIT_COLD only, so other builds keep their layout)
++bool Lower::ranAt(uint64_t v) const {
++  const auto& r = *m.O.runRanges;
++  auto it = std::upper_bound(r.begin(), r.end(), std::pair<uint64_t, uint64_t>(v, ~uint64_t(0)));
++  return it != r.begin() && v < std::prev(it)->second;
++}
++
++void Lower::coldBr(llvm::BranchInst* br) {
++  if (m.O.splitCold) br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
++}
++
++void Lower::profInc(IRBuilder<>& b, GlobalVariable* g, uint64_t idx) {
++  Value* p = b.CreateConstInBoundsGEP1_64(I64, g, idx);
++  b.CreateAlignedStore(b.CreateAdd(b.CreateAlignedLoad(I64, p, Align(8)), c64(1)), p, Align(8));
++}
++
++// (rev 11, P2) the end of a body: the counter array, keys and descriptor (BBR_PROF_GEN), or the weights from a matching profile (BBR_PGO_COUNTS)
++void Lower::profFinish() {
++  if (!profOn) return;
++  const uint32_t nb = profKB.size(), ne = profKE.size();
++  if (m.O.profGen) {
++    auto* cty = ArrayType::get(I64, 1 + (uint64_t)nb + ne);
++    char nm[48];
++    snprintf(nm, sizeof nm, "bbr_pc_%" PRIx64, entryVaddr);
++    auto* cnt = new GlobalVariable(m.M, cty, false, GlobalValue::InternalLinkage, ConstantAggregateZero::get(cty), nm);
++    cnt->setAlignment(Align(8));
++    profPB->replaceAllUsesWith(cnt);
++    profPE->replaceAllUsesWith(ConstantExpr::getInBoundsGetElementPtr(I64, cnt, ArrayRef<Constant*>{c64(1 + (uint64_t)nb)}));
++    profPB->eraseFromParent(); profPE->eraseFromParent(); profPB = profPE = nullptr;
++    std::vector<uint32_t> keys(profKB);
++    keys.insert(keys.end(), profKE.begin(), profKE.end());
++    auto* kty = ArrayType::get(I32, keys.size());
++    snprintf(nm, sizeof nm, "bbr_pk_%" PRIx64, entryVaddr);
++    auto* kg = new GlobalVariable(m.M, kty, true, GlobalValue::InternalLinkage, ConstantDataArray::get(C, keys), nm);
++    auto* dty = StructType::get(C, {I64, I32, I32, Ptr, Ptr});
++    snprintf(nm, sizeof nm, "bbr_pd_%" PRIx64, entryVaddr);
++    auto* dg = new GlobalVariable(m.M, dty, true, GlobalValue::InternalLinkage,
++                                  ConstantStruct::get(dty, {c64(entryVaddr), ConstantInt::get(I32, nb), ConstantInt::get(I32, ne), cnt, kg}), nm);
++    dg->setSection("bbr_prof");
++    dg->setAlignment(Align(8));
++    appendToUsed(m.M, {dg});
++    return;
++  }
++  if (!m.O.prof) return;
++  auto it = m.O.prof->units.find(entryVaddr);
++  if (it == m.O.prof->units.end()) return;
++  const ProfUnit& u = it->second;
++  bool same = u.nblk == nb && u.nedge == ne;
++  for (uint32_t i = 0; same && i < nb; ++i) same = u.keys[i] == profKB[i];
++  for (uint32_t i = 0; same && i < ne; ++i) same = u.keys[nb + i] == profKE[i];
++  if (!same) { if (m.O.profMismatched) ++*m.O.profMismatched; return; }
++  if (m.O.profMatched) ++*m.O.profMatched;
++  F->setEntryCount(u.counts[1]);
++  for (auto& pb : profBrs) {
++    uint64_t total = u.counts[1 + pb.blk], taken = u.counts[1 + nb + pb.edge];
++    uint64_t wt = taken, wf = total > taken ? total - taken : 0;
++    while (wt > 0x7fffffffull || wf > 0x7fffffffull) { wt >>= 1; wf >>= 1; }
++    pb.br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights((uint32_t)wt, (uint32_t)wf));
++    if (m.O.profBranches) ++*m.O.profBranches;
++  }
++}
++
+ void Lower::edgeFix(uint64_t targetIn) {
+   const uint64_t st = dirty & pMask & ~targetIn;
+   if (st) spill(false, st);
+@@ -702,7 +769,16 @@
+ 
+ Value* Lower::callBody(uint64_t vaddr, bool tail) { return callRegs(m.bodyFn(vaddr), nullptr, nullptr, tail); }
+ 
+-Value* Lower::callRegs(Function* f, Value* aux, Value* rip, bool tail) {
++Value* Lower::icSlot() {
++  // {u64 target, u64 body, u32 rewrites (the runtime's), u32 pad}: 32 bytes, 16-aligned, zero (target 0 never matches)
++  auto* ty = ArrayType::get(I64, 4);
++  auto* g = new GlobalVariable(m.M, ty, false, GlobalValue::InternalLinkage, ConstantAggregateZero::get(ty), "bbr_ic");
++  g->setAlignment(Align(16));
++  if (m.O.aarch64) F->addFnAttr("bbr-lse2");
++  return g;
++}
++
++Value* Lower::callRegs(FunctionCallee f, Value* aux, Value* rip, bool tail) {
+   std::vector<Value*> args(m.BodyTy->getNumParams());
+   for (unsigned i = 0; i < 16; ++i)
+     if (m.argGpr[i] >= 0) args[m.argGpr[i]] = m.regMask >> i & 1 ? passedVal(i) : (Value*)B.CreateLoad(I64, gpr[i]);
+@@ -886,7 +962,7 @@
+     if (!op->CallReturnBlock.IsInvalid()) {
+       auto* ok = newBB("retok");
+       auto* other = newBB("retother");
+-      B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
++      coldBr(B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other));
+       B.SetInsertPoint(other);
+       unwoundBody();
+       B.SetInsertPoint(ok);
+@@ -906,17 +982,135 @@
+     ++res->callExits;
+     ++res->dispatchCalls;
+     spill(m.O.storeFlagsAtCalls, ~m.regMask);
+-    auto* dc = cast<CallInst>(callRegs(m.regHelper("bbr_dispatch_r"), target, nullptr, false));
++    // (patch 0016) --inline-teb: `call [IAT slot]` of a TEB leaf (GetLastError, SetLastError, TlsGetValue): the native's few instructions
++    // here instead of the dispatch. The IR already pushed the return address; the inline path pops it again (the ret) and leaves the
++    // registers as the dispatch path does at its return block (every passed register in its alloca, the flags unknown).
++    if (m.O.tebLeaves && !op->CallReturnBlock.IsInvalid()) {
++      uint8_t kind = 0;
++      if (auto* lop = opOf(op->NewRIP); lop && (lop->Op == IR::OP_LOADMEM || lop->Op == IR::OP_LOADMEMTSO)) {
++        W addrW = lop->Op == IR::OP_LOADMEM ? lop->C<IR::IROp_LoadMem>()->Addr : lop->C<IR::IROp_LoadMemTSO>()->Addr;
++        W offW = lop->Op == IR::OP_LOADMEM ? lop->C<IR::IROp_LoadMem>()->Offset : lop->C<IR::IROp_LoadMemTSO>()->Offset;
++        uint64_t la = 0;
++        if (sz(lop) == 8 && offW.IsInvalid() && addrConst(addrW, la)) {
++          auto it = m.O.tebLeaves->find(la - m.O.liftBase);
++          if (it != m.O.tebLeaves->end()) kind = it->second;
++        }
++      }
++      if (kind) {
++        if (m.O.tebInlined) ++*m.O.tebInlined;
++        const uint64_t d0 = dirty;
++        const FlagDesc fd0 = fd;
++        Value* teb = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, gs_cached)), Align(8));
++        auto tebPtr = [&](Value* off) { return B.CreateGEP(I8, B.CreateIntToPtr(teb, Ptr), off); };
++        auto* inl = newBB("teb_done");
++        BasicBlock* slow = nullptr;
++        if (kind == 1) {
++          B.CreateStore(zx(B.CreateAlignedLoad(I32, tebPtr(c64(0x68)), Align(4))), gpr[0]);
++          B.CreateBr(inl);
++        } else if (kind == 2) {
++          B.CreateAlignedStore(tr(passedVal(1), 32), tebPtr(c64(0x68)), Align(4));
++          B.CreateBr(inl);
++        } else {
++          Value* idx = tr(passedVal(1), 32);
++          B.CreateAlignedStore(c32(0), tebPtr(c64(0x68)), Align(4));
++          auto* fast = newBB("teb_tls");
++          slow = newBB("teb_slow");
++          B.CreateCondBr(B.CreateICmpULE(idx, c32(63)), fast, slow);
++          B.SetInsertPoint(fast);
++          Value* off = B.CreateAdd(B.CreateShl(B.CreateZExt(idx, I64), 3), c64(0x1480));
++          B.CreateStore(B.CreateAlignedLoad(I64, tebPtr(off), Align(8)), gpr[0]);
++          B.CreateBr(inl);
++        }
++        B.SetInsertPoint(inl);
++        // the ret: rsp past the pushed return address; then every passed register into its alloca (as takeRet leaves them)
++        if (kind == 2) B.CreateStore(passedVal(0), gpr[0]); // (SetLastError returns nothing: rax as it was)
++        dirty |= 1; // rax is in its alloca now
++        B.CreateStore(B.CreateAdd(passedVal(4), c64(8)), gpr[4]);
++        dirty |= 1ull << 4;
++        for (unsigned i = 0; i < 16; ++i) if ((m.regMask >> i & 1) && i != 0 && i != 4) B.CreateStore(passedVal(i), gpr[i]);
++        for (unsigned x = 0; x < m.nXmm; ++x) B.CreateStore(passedVal(NumStaticGPR + x), xmm[x]);
++        dirty |= m.regMask;
++        fd = FlagDesc{};
++        if (pMask) edgeFix(dirtyIn[op->CallReturnBlock.ID().Value]);
++        B.CreateBr(bbOf[op->CallReturnBlock.ID().Value]);
++        dirty = d0;
++        fd = fd0;
++        if (!slow) return;
++        B.SetInsertPoint(slow); // TlsGetValue with an expansion index: the real call below
++      }
++    }
+     uint64_t ra = 0;
+-    if (addrConst(op->CallReturnAddress, ra)) dc->setMetadata("bbr.site", MDNode::get(C, ConstantAsMetadata::get(c64(ra - m.O.liftBase))));
++    const bool haveRa = addrConst(op->CallReturnAddress, ra);
++    // (patch 0016 rev 6) dispatch guards: target == a hot unit of this site -> its body, directly (as a direct call: the body's NOP entry
++    // sends a dirty unit to its stub). The rip check below covers every path; lastRip is a phi of the paths' returned rip.
++    BasicBlock* gjoin = nullptr;
++    std::vector<std::pair<Value*, BasicBlock*>> gRips;
++    if (m.O.regGuards && haveRa && m.O.isKnownUnit) {
++      auto it = m.O.regGuards->sites.find(ra - m.O.liftBase);
++      if (it != m.O.regGuards->sites.end()) {
++        const DispatchGuardSite& gs = it->second;
++        uint64_t left = gs.total;
++        Value* off = nullptr;
++        for (unsigned k = 0; k < gs.n; ++k) {
++          if (!m.O.isKnownUnit(gs.target[k])) continue;
++          if (!gjoin) { gjoin = newBB("gjoin"); off = B.CreateSub(target, img()); }
++          auto* hit = newBB("ghit");
++          auto* next = newBB("gchk");
++          uint64_t wHit = std::min(gs.count[k], left), wMiss = left - wHit;
++          left = wMiss;
++          while (wHit > 0x7fffffffull || wMiss > 0x7fffffffull) { wHit >>= 1; wMiss >>= 1; }
++          auto* br = B.CreateCondBr(B.CreateICmpEQ(off, c64(gs.target[k])), hit, next);
++          br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights((uint32_t)std::max<uint64_t>(wHit, 1), (uint32_t)std::max<uint64_t>(wMiss, 1)));
++          B.SetInsertPoint(hit);
++          takeRet(callBody(gs.target[k], false));
++          gRips.push_back({lastRip, B.GetInsertBlock()});
++          B.CreateBr(gjoin);
++          B.SetInsertPoint(next);
++          if (m.O.regGuardTargets) ++*m.O.regGuardTargets;
++        }
++        if (gjoin && m.O.regGuardCalls) ++*m.O.regGuardCalls;
++      }
++    }
++    Value* icPtr = nullptr;
++    if (m.O.inlineCache) {
++      // (rev 8) the inline cache, after the guards: hit -> the cached body, miss -> bbr_dispatch_r_ic (slot address in x20)
++      if (!gjoin) gjoin = newBB("gjoin");
++      icPtr = icSlot();
++      // one 16-byte atomic load (ldp under +lse2): the runtime rewrites the pair with one stp, so target and body always match
++      auto* pr = B.CreateAlignedLoad(I128, icPtr, Align(16));
++      pr->setAtomic(AtomicOrdering::Monotonic);
++      Value* lt = B.CreateTrunc(pr, I64);
++      Value* body = B.CreateTrunc(B.CreateLShr(pr, ConstantInt::get(I128, 64)), I64);
++      auto* hit = newBB("ichit");
++      auto* miss = newBB("icmiss");
++      auto* br = B.CreateCondBr(B.CreateICmpEQ(lt, target), hit, miss);
++      br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(64, 1));
++      B.SetInsertPoint(hit);
++      takeRet(callRegs(FunctionCallee(m.BodyTy, B.CreateIntToPtr(body, Ptr)), nullptr, nullptr, false));
++      gRips.push_back({lastRip, B.GetInsertBlock()});
++      B.CreateBr(gjoin);
++      B.SetInsertPoint(miss);
++      if (m.O.icCalls) ++*m.O.icCalls;
++    }
++    auto* dc = cast<CallInst>(icPtr ? callRegs(m.regHelper("bbr_dispatch_r_ic"), target, B.CreatePtrToInt(icPtr, I64), false)
++                                    : callRegs(m.regHelper("bbr_dispatch_r"), target, nullptr, false));
++    if (haveRa) dc->setMetadata("bbr.site", MDNode::get(C, ConstantAsMetadata::get(c64(ra - m.O.liftBase))));
+     takeRet(dc);
++    if (gjoin) {
++      gRips.push_back({lastRip, B.GetInsertBlock()});
++      B.CreateBr(gjoin);
++      B.SetInsertPoint(gjoin);
++      auto* phi = B.CreatePHI(I64, (unsigned)gRips.size(), "grip");
++      for (auto& [v, bb] : gRips) phi->addIncoming(v, bb);
++      lastRip = phi;
++    }
+     dirty |= m.regMask;
+     Value* rip = lastRip;
+     auto unwoundR = [&] { B.CreateRet(callRegs(m.regHelper("bbr_unwound_r"), nullptr, rip, true)); };
+     if (!op->CallReturnBlock.IsInvalid()) {
+       auto* ok = newBB("retok");
+       auto* other = newBB("retother");
+-      B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
++      coldBr(B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other));
+       B.SetInsertPoint(other);
+       unwoundR();
+       B.SetInsertPoint(ok);
+@@ -961,7 +1155,7 @@
+     if (!op->CallReturnBlock.IsInvalid()) {
+       auto* ok = newBB("retok");
+       auto* other = newBB("retother");
+-      B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
++      coldBr(B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other));
+       B.SetInsertPoint(other);
+       unwound();
+       B.SetInsertPoint(ok);
+@@ -1000,7 +1194,54 @@
+     // --reg-dispatch: an indirect jump from a body: a real tail call of bbr_dispatch_tail_r (identical prototypes), target in aux
+     spill(true, ~m.regMask);
+     ++res->dispatchCalls;
+-    B.CreateRet(callRegs(m.regHelper("bbr_dispatch_tail_r"), target, nullptr, true));
++    if (m.O.regGuards && m.O.isKnownUnit) {
++      // (rev 9) tail guards: target == a hot unit of this jmp -> a tail call of its body (as a direct jmp: the NOP entry covers dirty units)
++      auto it = m.O.regGuards->tails.find(entryRip - m.O.liftBase + curGuest);
++      if (it != m.O.regGuards->tails.end()) {
++        const DispatchGuardSite& gs = it->second;
++        uint64_t left = gs.total;
++        Value* off = nullptr;
++        bool any = false;
++        for (unsigned k = 0; k < gs.n; ++k) {
++          if (!m.O.isKnownUnit(gs.target[k])) continue;
++          if (!off) off = B.CreateSub(target, img());
++          auto* hit = newBB("thit");
++          auto* next = newBB("tchk");
++          uint64_t wHit = std::min(gs.count[k], left), wMiss = left - wHit;
++          left = wMiss;
++          while (wHit > 0x7fffffffull || wMiss > 0x7fffffffull) { wHit >>= 1; wMiss >>= 1; }
++          auto* br = B.CreateCondBr(B.CreateICmpEQ(off, c64(gs.target[k])), hit, next);
++          br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights((uint32_t)std::max<uint64_t>(wHit, 1), (uint32_t)std::max<uint64_t>(wMiss, 1)));
++          B.SetInsertPoint(hit);
++          B.CreateRet(callBody(gs.target[k], true));
++          B.SetInsertPoint(next);
++          any = true;
++          if (m.O.regGuardTailTargets) ++*m.O.regGuardTailTargets;
++        }
++        if (any && m.O.regGuardTails) ++*m.O.regGuardTails;
++      }
++    }
++    if (m.O.inlineCache) {
++      // (rev 8) the inline cache: hit -> a tail call of the cached body, miss -> bbr_dispatch_tail_r_ic (slot address in x20)
++      Value* icPtr = icSlot();
++      // one 16-byte atomic load (ldp under +lse2): the runtime rewrites the pair with one stp, so target and body always match
++      auto* pr = B.CreateAlignedLoad(I128, icPtr, Align(16));
++      pr->setAtomic(AtomicOrdering::Monotonic);
++      Value* lt = B.CreateTrunc(pr, I64);
++      Value* body = B.CreateTrunc(B.CreateLShr(pr, ConstantInt::get(I128, 64)), I64);
++      auto* hit = newBB("ichit");
++      auto* miss = newBB("icmiss");
++      auto* br = B.CreateCondBr(B.CreateICmpEQ(lt, target), hit, miss);
++      br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(64, 1));
++      B.SetInsertPoint(hit);
++      B.CreateRet(callRegs(FunctionCallee(m.BodyTy, B.CreateIntToPtr(body, Ptr)), nullptr, nullptr, true));
++      B.SetInsertPoint(miss);
++      B.CreateRet(callRegs(m.regHelper("bbr_dispatch_tail_r_ic"), target, B.CreatePtrToInt(icPtr, I64), true));
++      if (m.O.icJumps) ++*m.O.icJumps;
++      return;
++    }
++    B.CreateRet(callRegs(m.regHelper("bbr_dispatch_tail_r"), target,
++                         m.O.tailSite ? c64(entryRip - m.O.liftBase + curGuest) : nullptr, true)); // (rev 9) x20 = the jmp's RVA
+     return;
+   }
+   spill(true);
+@@ -1093,7 +1334,30 @@
+     }
+     materialize();
+     if (pMask) edgeFix(dirtyIn[o->TrueBlock.ID().Value] & dirtyIn[o->FalseBlock.ID().Value]);
+-    B.CreateCondBr(c, bbOf[o->TrueBlock.ID().Value], bbOf[o->FalseBlock.ID().Value]);
++    BasicBlock* tgtT = bbOf[o->TrueBlock.ID().Value];
++    if (profOn && m.O.profGen) {
++      // (rev 11, P2) the taken edge counts through its own block
++      auto* pe = newBB("pedge");
++      IRBuilder<> pb(pe);
++      profInc(pb, profPE, profKE.size());
++      pb.CreateBr(tgtT);
++      tgtT = pe;
++    }
++    auto* cbr = B.CreateCondBr(c, tgtT, bbOf[o->FalseBlock.ID().Value]);
++    if (profOn) {
++      profBrs.push_back({cbr, profCurBlk, (uint32_t)profKE.size()});
++      profKE.push_back((uint32_t)(entryRip - m.O.liftBase + curGuest));
++    }
++    if (m.O.runRanges) {
++      auto t = blockVaddr.find(o->TrueBlock.ID().Value), f = blockVaddr.find(o->FalseBlock.ID().Value);
++      if (t != blockVaddr.end() && f != blockVaddr.end()) {
++        const bool rt = ranAt(t->second), rf = ranAt(f->second);
++        if (rt != rf) {
++          cbr->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(rt ? 2000 : 1, rf ? 2000 : 1));
++          if (m.O.runColdEdges) ++*m.O.runColdEdges;
++        }
++      }
++    }
+     return true;
+   }
+   case IR::OP_EXITFUNCTION: emitExit(node, op->C<IR::IROp_ExitFunction>()); return true;
+@@ -1201,6 +1465,7 @@
+     BlockInfo bi{BlockNode, BlockHeader, {}};
+     int64_t lastGuest = -1;
+     if (m.O.hookSites || granular) hookBlockAt[entryRip - m.O.liftBase + BlockHeader->C<IR::IROp_CodeBlock>()->GuestEntryOffset] = id;
++    if (m.O.runRanges || m.O.profGen || m.O.prof) blockVaddr[id] = entryRip - m.O.liftBase + BlockHeader->C<IR::IROp_CodeBlock>()->GuestEntryOffset;
+     for (auto [Node, op] : IR.GetCode(BlockNode)) {
+       if (op->Op == IR::OP_GUESTOPCODE) {
+         lastGuest = op->C<IR::IROp_GuestOpcode>()->GuestEntryOffset;
+@@ -1332,6 +1597,14 @@
+             if (eo->Hint == IR::BranchHint::Call && !eo->CallReturnBlock.IsInvalid()) {
+               retBlock = eo->CallReturnBlock.ID().Value;
+               toRet = bodyTarget(eo, bv) ? pMask : 0;
++              // (rev 7, lever Q) --reg-dispatch: an indirect call from a full body goes through bbr_dispatch_r, which hands every passed
++              // register back in registers (takeRet puts them in the allocas), as a body call does. Without this its return block expected
++              // the pass-through registers in the context, and every such call stored all of them (up to 30, the q registers too).
++              if (!toRet && m.full && m.O.regDispatch && m.O.passDispatch) {
++                uint64_t ta = 0;
++                const bool directK = addrConst(eo->NewRIP, ta) && m.O.isKnownUnit && m.O.isKnownUnit(ta - m.O.liftBase);
++                if (!directK) toRet = pMask;
++              }
+             }
+           }
+         }
+@@ -1383,11 +1656,25 @@
+     for (uint32_t id : order) if (!index.count(id)) strong(id);
+   }
+ 
++  profOn = body && !asResume && (m.O.profGen || m.O.prof);
++  if (profOn) {
++    profKB.push_back((uint32_t)entryVaddr); // block 0: the entries (counted in the prologue)
++    if (m.O.profGen) {
++      auto* z = ArrayType::get(I64, 0);
++      profPB = new GlobalVariable(m.M, z, false, GlobalValue::InternalLinkage, ConstantAggregateZero::get(z), "bbr_pcb_tmp");
++      profPE = new GlobalVariable(m.M, z, false, GlobalValue::InternalLinkage, ConstantAggregateZero::get(z), "bbr_pce_tmp");
++    }
++  }
+   std::set<uint32_t> emitted;
+   for (uint32_t id : post) {
+     emitted.insert(id);
+     curBlock = id;
+     B.SetInsertPoint(bbOf[id]);
++    if (profOn) {
++      profCurBlk = profKB.size();
++      profKB.push_back((uint32_t)blockVaddr[id]);
++      if (m.O.profGen) profInc(B, profPB, 1 + (uint64_t)profCurBlk);
++    }
+     fd = FlagDesc{};
+     ++curRegion;
+     dirty = dirtyIn[id];
+@@ -1410,6 +1697,22 @@
+   // Prologue exit: into the unit's entry block, or (resume entries, granular entries) into the switch that re-enters at a call-return block or at
+   // any instruction boundary of the unit when the dispatcher asks for it with the resume flag in the guest state (docs/RECOMP_ABI.md).
+   B.SetInsertPoint(proEnd);
++  if (profOn && m.O.profGen) {
++    // (rev 11, P2) first touch: the global sequence, once; then the entry count
++    auto* seq = cast<GlobalVariable>(m.M.getOrInsertGlobal("bbr_prof_seq", I64));
++    seq->setVisibility(GlobalValue::HiddenVisibility); seq->setDSOLocal(true);
++    Value* p0 = B.CreateConstInBoundsGEP1_64(I64, profPB, 0);
++    auto* ft = newBB("pfirst");
++    auto* fj = newBB("pfirst_done");
++    auto* br = B.CreateCondBr(B.CreateICmpEQ(B.CreateAlignedLoad(I64, p0, Align(8)), c64(0)), ft, fj);
++    br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
++    B.SetInsertPoint(ft);
++    Value* old = B.CreateAtomicRMW(AtomicRMWInst::Add, seq, c64(1), MaybeAlign(8), AtomicOrdering::Monotonic);
++    B.CreateAlignedStore(B.CreateAdd(old, c64(1)), p0, Align(8));
++    B.CreateBr(fj);
++    B.SetInsertPoint(fj);
++    profInc(B, profPB, 1);
++  }
+   std::vector<std::pair<uint64_t, uint32_t>> cases;
+   std::vector<std::pair<uint64_t, BasicBlock*>> bbCases;   // granular: the targets as blocks (instruction boundaries inside blocks are split blocks)
+   if (m.O.resumeEntries) for (auto& rb : retBlocks) if (emitted.count(rb.second)) cases.push_back(rb);
+@@ -1470,6 +1773,7 @@
+   for (auto& [v, bb] : hookSplit)
+     if (bb->empty()) { IRBuilder<> ub(bb); ub.CreateUnreachable(); } // a resume point whose instruction was never reached: nothing jumps here
+ 
++  profFinish();
+   for (auto& s : unsup) res->unsupported.push_back(s);
+ }
+ 
+diff -ruN a/src/lower_llvm.h b/src/lower_llvm.h
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -6,7 +6,9 @@
+ #include "lifter.h" // UnitMeta
+ #include <cstdint>
+ #include <functional>
++#include <atomic>
+ #include <map>
++#include <unordered_map>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -86,6 +88,42 @@
+   // entry (no flag load and branch there) but in <name>_r, a copy of the unit entered only by the runtime with the resume flag set (section
+   // .text.bbr_resume); a unit without cases gets <name>_r = a shared `ret` that declines (the flag stays set). Every unit defines both symbols.
+   bool entryPatch = false;
++  // (patch 0016) --inline-teb: IAT slot (image offset) -> TEB leaf the body inlines at a `call [slot]` under --reg-dispatch instead of calling
++  // the native: 1 GetLastError (eax = TEB+0x68), 2 SetLastError (TEB+0x68 = ecx), 3 TlsGetValue (TEB+0x68 = 0; index < 64: rax =
++  // TEB+0x1480[index], else the real call). As Wine's kernelbase / ntdll do it (proton 11.0-3 arm64ec). tebInlined counts the sites.
++  const std::unordered_map<uint64_t, uint8_t>* tebLeaves = nullptr;
++  std::atomic<uint64_t>* tebInlined = nullptr;
++  // (patch 0016 rev 6) BBR_DISPATCH_GUARDS under --reg-dispatch: a body's indirect call at a listed site compares the target with the
++  // site's one or two hot units and calls their bodies directly (codegen.cpp's pass guards only the memory-ABI bbr_dispatch calls).
++  // (rev 7) BBR_SPLIT_PROFILE=<file> ("rva size" lines, C number syntax: 0x.. hex, else decimal): guest code ranges [lo, hi) (image offsets, sorted and merged) the JIT compiled in a profiling run.
++  // A conditional branch between a block inside them and one outside gets 2000:1 toward the inside, so the outside goes cold.
++  const std::vector<std::pair<uint64_t, uint64_t>>* runRanges = nullptr;
++  std::atomic<uint64_t>* runColdEdges = nullptr;
++  bool passDispatch = false; // (rev 7, lever Q) BBR_PASS_DISPATCH=1: pass-through registers stay in registers across bbr_dispatch_r calls
++  // (rev 8) BBR_INLINE_CACHE=1 (--reg-dispatch): each indirect call or jump of a body gets a slot {u64 target, u64 body, u32 rewrites,
++  // u32 pad} (32 bytes, 16-aligned, .bss). Hit: the pair loaded by one ldp (single-copy atomic: +lse2 on that function), target ==
++  // slot.target -> a call or tail call of slot.body. Miss: bbr_dispatch_r_ic / bbr_dispatch_tail_r_ic with the target in x23 and the slot
++  // address in x20 (the rip argument, undefined on dispatch entries); the runtime fills the pair with one stp, for a clean unit only.
++  // (rev 9) BBR_TAIL_SITE=1 (--reg-dispatch, not with the inline cache): bbr_dispatch_tail_r gets the indirect jmp's image offset (RVA) in x20
++  // (the rip argument, undefined there otherwise), so the runtime can key tail sites (census, later tail guards). One mov per tail site.
++  bool tailSite = false;
++  // (rev 11, lever P2) profGen (BBR_PROF_GEN=1): every body counts its entries, blocks and the taken edges of its conditional jumps, and
++  // stamps its first touch; a descriptor per unit in section bbr_prof (the table module exports bbr_prof_range). prof (BBR_PGO_COUNTS):
++  // the counts of such a run: exact branch weights and entry counts for the units whose keys match.
++  bool profGen = false;
++  const struct ProfData* prof = nullptr;
++  std::atomic<uint64_t>* profMatched = nullptr;
++  std::atomic<uint64_t>* profMismatched = nullptr;
++  std::atomic<uint64_t>* profBranches = nullptr;
++  bool inlineCache = false;
++  std::atomic<uint64_t>* icCalls = nullptr;
++  std::atomic<uint64_t>* icJumps = nullptr;
++  bool splitCold = false; // (rev 7) BBR_SPLIT_COLD: the rip-mismatch paths after calls get 1:2000 weights (cold for the splitter)
++  const struct DispatchGuards* regGuards = nullptr;
++  std::atomic<uint64_t>* regGuardCalls = nullptr;   // sites guarded
++  std::atomic<uint64_t>* regGuardTargets = nullptr; // direct body calls added
++  std::atomic<uint64_t>* regGuardTails = nullptr;   // (rev 9) indirect jumps guarded
++  std::atomic<uint64_t>* regGuardTailTargets = nullptr; // direct body tail calls added
+   bool resumeSymbol = false;
+   bool hiddenUnits = true;      // hidden visibility for the unit functions (off for the in-process JIT)
+   std::function<bool(uint64_t)> isKnownUnit; // image vaddr -> a unit with that entry exists (direct call)
+diff -ruN a/src/lower_vector.cpp b/src/lower_vector.cpp
+--- a/src/lower_vector.cpp
++++ b/src/lower_vector.cpp
+@@ -6,6 +6,8 @@
+ // Conventions: a vector value is <2 x i64> (128 bits). An op of IR size S < 16 works on the low S bytes and zeroes the
+ // rest (what NEON's D/S/H forms do); S = 16 uses all lanes. `n` = S / ElementSize lanes.
+ #include "lower_impl.h"
++#include <llvm/IR/IntrinsicsAArch64.h>
++#include <llvm/IR/IntrinsicsX86.h>
+ #include "bbr_x87.h"
+ 
+ using namespace llvm;
+@@ -671,6 +673,149 @@
+     def(node, insertLane0(v1, fromFp(r, e), e));
+     return true;
+   }
++  // ---- Sekiro port patch 0016: ops that made the game's 86 trap units (the runtime sends a trap unit to the JIT on every entry)
++  case OP_VFMLASCALARINSERT: case OP_VFNMLASCALARINSERT: case OP_VFMLSSCALARINSERT: case OP_VFNMLSSCALARINSERT: {
++    // x86 FMA3 scalar (vfmadd/vfnmadd/vfmsub/vfnmsub ss/sd): one rounding (llvm.fma: fmadd/fnmadd/fmsub/fnmsub), lane 0 into Upper
++    W wu, w1, w2, wa;
++    switch (op->Op) {
++    case OP_VFMLASCALARINSERT: { auto* o = op->C<IROp_VFMLAScalarInsert>(); wu = o->Upper; w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; break; }
++    case OP_VFNMLASCALARINSERT: { auto* o = op->C<IROp_VFNMLAScalarInsert>(); wu = o->Upper; w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; break; }
++    case OP_VFMLSSCALARINSERT: { auto* o = op->C<IROp_VFMLSScalarInsert>(); wu = o->Upper; w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; break; }
++    default: { auto* o = op->C<IROp_VFNMLSScalarInsert>(); wu = o->Upper; w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; break; }
++    }
++    if (e != 4 && e != 8) return false;
++    Value *a = toFp(lane0(A(w1), e), e), *b = toFp(lane0(A(w2), e), e), *c = toFp(lane0(A(wa), e), e);
++    if (op->Op == OP_VFNMLASCALARINSERT || op->Op == OP_VFNMLSSCALARINSERT) a = B.CreateFNeg(a); // -(a*b) = (-a)*b exactly
++    if (op->Op == OP_VFMLSSCALARINSERT || op->Op == OP_VFNMLSSCALARINSERT) c = B.CreateFNeg(c);
++    Value* r = B.CreateIntrinsic(Intrinsic::fma, {a->getType()}, {a, b, c});
++    def(node, insertLane0(A(wu), fromFp(r, e), e));
++    return true;
++  }
++  case OP_VFMLA: case OP_VFMLS: case OP_VFNMLA: case OP_VFNMLS: {
++    // x86 FMA3 packed, 128 bits at most (the 256-bit forms stay traps)
++    W w1, w2, wa;
++    if (op->Op == OP_VFMLA) { auto* o = op->C<IROp_VFMLA>(); w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; }
++    else if (op->Op == OP_VFMLS) { auto* o = op->C<IROp_VFMLS>(); w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; }
++    else if (op->Op == OP_VFNMLA) { auto* o = op->C<IROp_VFNMLA>(); w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; }
++    else { auto* o = op->C<IROp_VFNMLS>(); w1 = o->Vector1; w2 = o->Vector2; wa = o->Addend; }
++    if (isz > 16 || (e != 4 && e != 8)) return false;
++    const unsigned sz2 = (e == isz ? e : 16u);
++    Value *a = lanesF(A(w1), sz2, e), *b = lanesF(A(w2), sz2, e), *c = lanesF(A(wa), sz2, e);
++    if (op->Op == OP_VFNMLA || op->Op == OP_VFNMLS) a = B.CreateFNeg(a);
++    if (op->Op == OP_VFMLS || op->Op == OP_VFNMLS) c = B.CreateFNeg(c);
++    return ret(B.CreateIntrinsic(Intrinsic::fma, {a->getType()}, {a, b, c}));
++  }
++  case OP_VAESENC: case OP_VAESENCLAST: case OP_VAESDEC: case OP_VAESDECLAST: {
++    // AESENC = MixColumns(SubBytes(ShiftRows(s))) ^ k; on AArch64 AESE(s, 0) is SubBytes(ShiftRows(s)), AESMC MixColumns (AESD / AESIMC the
++    // inverses). 128 bits (the VEX 256-bit forms stay traps). AArch64 needs +aes: the function is marked and codegen adds the feature to it.
++    W ws, wk;
++    switch (op->Op) {
++    case OP_VAESENC: { auto* o = op->C<IROp_VAESEnc>(); ws = o->State; wk = o->Key; break; }
++    case OP_VAESENCLAST: { auto* o = op->C<IROp_VAESEncLast>(); ws = o->State; wk = o->Key; break; }
++    case OP_VAESDEC: { auto* o = op->C<IROp_VAESDec>(); ws = o->State; wk = o->Key; break; }
++    default: { auto* o = op->C<IROp_VAESDecLast>(); ws = o->State; wk = o->Key; break; }
++    }
++    if (isz > 16) return false;
++    const bool dec = op->Op == OP_VAESDEC || op->Op == OP_VAESDECLAST, last = op->Op == OP_VAESENCLAST || op->Op == OP_VAESDECLAST;
++    Value *st = A(ws), *key = A(wk);
++    if (m.O.aarch64) {
++      Type* v16 = VT(I8, 16);
++      Value* t = B.CreateIntrinsic(dec ? Intrinsic::aarch64_crypto_aesd : Intrinsic::aarch64_crypto_aese, {}, {B.CreateBitCast(st, v16), ConstantAggregateZero::get(v16)});
++      if (!last) t = B.CreateIntrinsic(dec ? Intrinsic::aarch64_crypto_aesimc : Intrinsic::aarch64_crypto_aesmc, {}, {t});
++      F->addFnAttr("bbr-crypto");
++      def(node, B.CreateXor(B.CreateBitCast(t, V128), key));
++    } else {
++      const Intrinsic::ID id = dec ? (last ? Intrinsic::x86_aesni_aesdeclast : Intrinsic::x86_aesni_aesdec) : (last ? Intrinsic::x86_aesni_aesenclast : Intrinsic::x86_aesni_aesenc);
++      def(node, B.CreateIntrinsic(id, {}, {st, key}));
++    }
++    return true;
++  }
++  case OP_VSHA1H: case OP_VSHA1C: case OP_VSHA1M: case OP_VSHA1P: case OP_VSHA1SU1:
++  case OP_VSHA256H: case OP_VSHA256H2: case OP_VSHA256U0: case OP_VSHA256U1: {
++    // FEX's SHA IR ops already have the AArch64 instructions' semantics (its JIT emits one sha1c / sha256h / ... each, like this);
++    // there is no x86 equivalent, so on the x86-64 test host they stay traps (the Thor check, tools/aot/test/aes_check.c, covers them)
++    if (!m.O.aarch64) return false;
++    Type* v4 = VT(I32, 4);
++    auto q = [&](W w) { return B.CreateBitCast(A(w), v4); };
++    Value* r = nullptr;
++    switch (op->Op) {
++    case OP_VSHA1H: { // sha1h s, s: the 32-bit result, the rest zero
++      Value* x = B.CreateExtractElement(q(op->C<IROp_VSha1H>()->Src), (uint64_t)0);
++      Value* h = B.CreateIntrinsic(Intrinsic::aarch64_crypto_sha1h, {}, {x});
++      def(node, toV(B.CreateZExt(h, I128)));
++      F->addFnAttr("bbr-crypto");
++      return true;
++    }
++    case OP_VSHA1C: case OP_VSHA1M: case OP_VSHA1P: {
++      W a, b, c;
++      if (op->Op == OP_VSHA1C) { auto* o = op->C<IROp_VSha1C>(); a = o->Src1; b = o->Src2; c = o->Src3; }
++      else if (op->Op == OP_VSHA1M) { auto* o = op->C<IROp_VSha1M>(); a = o->Src1; b = o->Src2; c = o->Src3; }
++      else { auto* o = op->C<IROp_VSha1P>(); a = o->Src1; b = o->Src2; c = o->Src3; }
++      const Intrinsic::ID id = op->Op == OP_VSHA1C ? Intrinsic::aarch64_crypto_sha1c : op->Op == OP_VSHA1M ? Intrinsic::aarch64_crypto_sha1m : Intrinsic::aarch64_crypto_sha1p;
++      r = B.CreateIntrinsic(id, {}, {q(a), B.CreateExtractElement(q(b), (uint64_t)0), q(c)}); // sha1c q, s, v.4s
++      break;
++    }
++    case OP_VSHA1SU1: { auto* o = op->C<IROp_VSha1SU1>(); r = B.CreateIntrinsic(Intrinsic::aarch64_crypto_sha1su1, {}, {q(o->Src1), q(o->Src2)}); break; }
++    case OP_VSHA256H: { auto* o = op->C<IROp_VSha256H>(); r = B.CreateIntrinsic(Intrinsic::aarch64_crypto_sha256h, {}, {q(o->Src1), q(o->Src2), q(o->Src3)}); break; }
++    case OP_VSHA256H2: { auto* o = op->C<IROp_VSha256H2>(); r = B.CreateIntrinsic(Intrinsic::aarch64_crypto_sha256h2, {}, {q(o->Src1), q(o->Src2), q(o->Src3)}); break; }
++    case OP_VSHA256U0: { auto* o = op->C<IROp_VSha256U0>(); r = B.CreateIntrinsic(Intrinsic::aarch64_crypto_sha256su0, {}, {q(o->Src1), q(o->Src2)}); break; }
++    default: { // FEX: sha256su1 into a zeroed register
++      auto* o = op->C<IROp_VSha256U1>();
++      r = B.CreateIntrinsic(Intrinsic::aarch64_crypto_sha256su1, {}, {ConstantAggregateZero::get(v4), q(o->Src1), q(o->Src2)});
++      break;
++    }
++    }
++    F->addFnAttr("bbr-crypto");
++    def(node, B.CreateBitCast(r, V128));
++    return true;
++  }
++  case OP_VAESIMC: {
++    // AESIMC: InvMixColumns, 128 bits
++    auto* o = op->C<IROp_VAESImc>();
++    Value* v = A(o->Vector);
++    if (m.O.aarch64) {
++      Type* v16 = VT(I8, 16);
++      F->addFnAttr("bbr-crypto");
++      def(node, B.CreateBitCast(B.CreateIntrinsic(Intrinsic::aarch64_crypto_aesimc, {}, {B.CreateBitCast(v, v16)}), V128));
++    } else {
++      def(node, B.CreateIntrinsic(Intrinsic::x86_aesni_aesimc, {}, {v}));
++    }
++    return true;
++  }
++  case OP_VAESKEYGENASSIST: {
++    // AESKEYGENASSIST as FEX's JIT does it: AESE(src, 0) = SubBytes(ShiftRows(src)), TBL with FEX's swizzle (undoes ShiftRows and
++    // places the RotWord / SubWord lanes), then EOR the round constant into bits 32-63 and 96-127
++    auto* o = op->C<IROp_VAESKeyGenAssist>();
++    Value* src = A(o->Src);
++    if (m.O.aarch64) {
++      Type* v16 = VT(I8, 16);
++      Value* t = B.CreateIntrinsic(Intrinsic::aarch64_crypto_aese, {}, {B.CreateBitCast(src, v16), ConstantAggregateZero::get(v16)});
++      t = B.CreateIntrinsic(Intrinsic::aarch64_neon_tbl1, {v16}, {t, B.CreateBitCast(A(o->KeyGenTBLSwizzle), v16)});
++      Value* r = B.CreateBitCast(t, V128);
++      if (o->RCON) r = B.CreateXor(r, ConstantVector::getSplat(ElementCount::getFixed(2), ConstantInt::get(I64, (uint64_t)o->RCON << 32)));
++      F->addFnAttr("bbr-crypto");
++      def(node, r);
++    } else {
++      def(node, B.CreateIntrinsic(Intrinsic::x86_aesni_aeskeygenassist, {}, {src, ConstantInt::get(I8, o->RCON)}));
++    }
++    return true;
++  }
++  case OP_PCLMUL: {
++    // carry-less 64x64 -> 128: Selector bit 0 picks Src1's half, bit 4 Src2's (AArch64 PMULL, needs +aes like the AES ops)
++    auto* o = op->C<IROp_PCLMUL>();
++    if (isz > 16) return false;
++    Value *v1 = A(o->Src1), *v2 = A(o->Src2);
++    if (m.O.aarch64) {
++      Value* x = B.CreateExtractElement(v1, (uint64_t)(o->Selector & 1));
++      Value* y = B.CreateExtractElement(v2, (uint64_t)((o->Selector >> 4) & 1));
++      Value* r = B.CreateIntrinsic(Intrinsic::aarch64_neon_pmull64, {}, {x, y});
++      F->addFnAttr("bbr-crypto");
++      def(node, B.CreateBitCast(r, V128));
++    } else {
++      def(node, B.CreateIntrinsic(Intrinsic::x86_pclmulqdq, {}, {v1, v2, ConstantInt::get(I8, o->Selector)}));
++    }
++    return true;
++  }
+   case OP_VFSQRTSCALARINSERT: case OP_VFRSQRTSCALARINSERT: case OP_VFRECPSCALARINSERT: {
+     W w1, w2;
+     if (op->Op == OP_VFSQRTSCALARINSERT) { w1 = op->C<IROp_VFSqrtScalarInsert>()->Vector1; w2 = op->C<IROp_VFSqrtScalarInsert>()->Vector2; }
+diff -ruN a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -16,6 +16,7 @@
+ #ifdef BB_RECOMP_PLAYER
+ #include "aot_json.h"
+ #endif
++#include <algorithm>
+ #include <chrono>
+ #include <cerrno>
+ #include <cinttypes>
+@@ -292,6 +293,7 @@
+     else if (is("--no-callee-saved")) cc.calleeSaved = false;
+     else if (is("--win64-callee-saved")) cc.win64CalleeSaved = true;
+     else if (is("--entry-patch")) cc.entryPatch = true;
++    else if (is("--inline-teb")) cc.inlineTeb = arg();
+     else if (is("--resume-symbols")) cc.resumeSymbols = true;
+     else if (is("--fixed-image-base") || is("--entry-diet")) {
+       const bool all = is("--entry-diet");
+@@ -459,6 +461,26 @@
+              d.extraGiven, d.extraFuncStarts, d.extraMid, d.extraNew, d.extraRejected);
+     if (bbrStopRequested()) return stoppedStatus();
+   }
++  {
++    // (Sekiro port patch 0016) A function ends where the next one starts; when that start is a bogus one inside this function's first
++    // instruction (a mis-decoded discovery target: Sekiro 0x13c7c87 inside the movsxd at 0x13c7c85), or the range is empty, the lifter
++    // cannot decode even the first instruction: the unit is a fetch-fault trap and every entry goes to the JIT (~10k/s at the view for
++    // 0x13c7c85). Such a function is extended to the first function start at or past the end of its first instruction.
++    Lifter lf(img, co.lift);
++    size_t fixed = 0;
++    for (Func& f : funcs) {
++      if (f.end >= f.start + 15) continue;
++      uint64_t segEnd = 0;
++      for (const ElfSegment& s : img.loads) if ((s.flags & 1) && f.start >= s.vaddr && f.start < s.vaddr + s.filesz) segEnd = s.vaddr + s.filesz;
++      if (!segEnd) continue;
++      const uint64_t len = lf.firstInstLength(f.start, segEnd);
++      if (!len || f.start + len <= f.end) continue;
++      auto it = std::lower_bound(funcs.begin(), funcs.end(), f.start + len, [](const Func& g, uint64_t v) { return g.start < v; });
++      f.end = std::min(it != funcs.end() ? it->start : segEnd, segEnd);
++      ++fixed;
++    }
++    if (fixed) printf("short functions: %zu ended inside their first instruction (or were empty): each now ends at the first function start past it\n", fixed);
++  }
+   if (scanOnly) return 0;
+   if (dump) return dumpFunction(img, funcs, strtoull(dumpArg.c_str(), nullptr, 16), co.lift);
+ #ifdef BB_RECOMP_LLVM

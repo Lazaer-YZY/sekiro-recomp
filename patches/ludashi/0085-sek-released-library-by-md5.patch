@@ -1,0 +1,86 @@
+Sekiro port (0085, 2026-12-27; after 0.2.3, needs 0081): mt_fast on a library brought from the PC. 0081 counts a library
+as complete only with source=phone and an identity from lib_id or tool; a test phone holds the released library 73c2a708 with source=pc and
+no tool line (once brought from the PC), so test4 wrote mt_fast=0 there. Now such a library counts as complete with the
+released identity when its md5 is in assets/sekupd/released_md5.txt (computed once, kept in aot_build.ini as lib_md5=<size>:<mtime>:<md5>).
+Stage-1 libraries, a library with needs_rebuild or a failed pair check never count. SekLibUpdate.releasedIdFor is tested on the PC (Cases).
+Each such start says in one log line which way it went: "its md5 ... is the released <id>" or "... is not a released library (unknown, or a
+listed one that changed): mt_fast stays off".
+
+diff --git a/app/src/main/assets/sekupd/released_md5.txt b/app/src/main/assets/sekupd/released_md5.txt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/assets/sekupd/released_md5.txt
+@@ -0,0 +1,6 @@
++# Sekiro port (patch 0085): the released package's complete libraries by content, for a library whose record does not prove it (brought from
++# the PC: source=pc, no tool line). One line each: <library id = tool sha/data hash of the package> <md5 of libsekaot.so>. Never a stage 1.
++# The Thor (Snapdragon 8 Gen 2), released library 73c2a708 (sha256 70456a2b).
++47dbf72a/ea3b4009 73c2a70884e70bcdc68a8bfb4f313574
++# The Galaxy S10 (armv8.2), released complete library 39469c53: the PC build of the released package for that profile.
++47dbf72a/ea3b4009 39469c535c725cb97b44210cbfb74679
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+@@ -130,4 +130,19 @@ public final class SekLibUpdate {
+         if (tool == null || tool.isEmpty() || toolApk == null || toolApk.isEmpty()) return "drop";
+         return tool.equals(toolApk) ? "resume" : "drop";
+     }
++    /**
++     * Patch 0085: the identity of a released complete library by its content. table: assets/sekupd/released_md5.txt,
++     * "<library id> <md5 of libsekaot.so, 32 hex>" per line, '#' comments. "" when md5 is not listed (or anything is empty or malformed).
++     */
++    public static String releasedIdFor(String table, String md5) {
++        if (table == null || md5 == null || md5.length() != 32) return "";
++        String want = md5.toLowerCase(Locale.ROOT);
++        for (String l : table.split("\n")) {
++            String t = l.trim();
++            if (t.isEmpty() || t.startsWith("#")) continue;
++            String[] w = t.split("\\s+");
++            if (w.length >= 2 && w[1].length() == 32 && w[1].toLowerCase(Locale.ROOT).equals(want) && w[0].contains("/")) return w[0];
++        }
++        return "";
++    }
+ }
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+@@ -99,11 +99,40 @@ public final class SekLibWire {
+         boolean complete = lib && "built".equals(m.get("state")) && "phone".equals(m.get("source")) && !"1".equals(m.get("build_stage"))
+                 && !"1".equals(m.get("needs_rebuild")) && !m.containsKey("pair_fail");
+         String id = installedLibId(m), dll = pieceSha(c, "libarm64ecfex.dll"), stub = pieceSha(c, "stub/steam_api64.dll");
++        // 0085: a library whose record does not prove it (brought from the PC: source=pc, no tool line, as on a test phone) counts as
++        // complete with the released identity when its content is a released complete library (assets/sekupd/released_md5.txt)
++        if (lib && !complete && "built".equals(m.get("state")) && !"1".equals(m.get("build_stage")) && !"1".equals(m.get("needs_rebuild"))
++                && !m.containsKey("pair_fail")) {
++            String md5 = libMd5(c, new File(dc, "sek/libsekaot.so"));
++            String rid = SekLibUpdate.releasedIdFor(asset(c, RELEASED), md5);
++            if (!rid.isEmpty()) { complete = true; id = rid; SekLog.i("mt_fast: the library's record does not prove it (source " + m.get("source") + "), its md5 " + short8(md5) + " is the released " + rid); }
++            else SekLog.i("mt_fast: the library's record does not prove it (source " + m.get("source") + ") and its md5 " + (md5.isEmpty() ? "?" : short8(md5))
++                    + " is not a released library (unknown, or a listed one that changed): mt_fast stays off");
++        }
+         boolean on = SekLibUpdate.mtFastAllowed(asset(c, TRIOS), id, complete, dll, stub);
+         SekLog.i("mt_fast=" + (on ? 1 : 0) + ": library " + (id.isEmpty() ? "?" : id) + (complete ? " complete" : lib ? " not complete" : " none")
+                 + ", FEX DLL " + short8(dll) + ", stub " + short8(stub) + (on ? ": a listed trio" : ": not a listed trio"));
+         return on ? 1 : 0;
+     }
++    static final String RELEASED = "sekupd/released_md5.txt";   // 0085
++
++    /** 0085: md5 of the library, computed once and kept in aot_build.ini as lib_md5=<size>:<mtime>:<md5> until the file changes. "" on error. */
++    static String libMd5(Context c, File f) {
++        String key = f.length() + ":" + f.lastModified() + ":";
++        Map<String, String> m = SekAot.read(c);
++        String had = m.get("lib_md5");
++        if (had != null && had.startsWith(key) && had.length() == key.length() + 32) return had.substring(key.length());
++        try (InputStream in = new java.io.FileInputStream(f)) {
++            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
++            byte[] buf = new byte[1 << 20];
++            for (int n; (n = in.read(buf)) > 0; ) md.update(buf, 0, n);
++            StringBuilder sb = new StringBuilder();
++            for (byte b : md.digest()) sb.append(String.format(java.util.Locale.ROOT, "%02x", b));
++            String md5 = sb.toString();
++            m = SekAot.read(c); m.put("lib_md5", key + md5); SekAot.write(c, m);
++            return md5;
++        } catch (Exception e) { SekLog.w("mt_fast: md5 of the library failed: " + e); return ""; }
++    }
+     static String short8(String s) { return s == null || s.isEmpty() ? "?" : s.substring(0, Math.min(8, s.length())); }
+ 
+     // ---- an open build of another package ----

@@ -1,0 +1,22 @@
+Sekiro port, 2026-12-24: the debug twin's native libraries built as RelWithDebInfo, the type AGP gives the release build (-O2 -g
+-DNDEBUG: CMAKE_BUILD_TYPE=Debug gave -O0 to the C++ of ludashix11 and vulkan_renderer), so a debug APK measures what players run.
+
+diff --git a/app/build.gradle b/app/build.gradle
+index 8f98689..9479a5f 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -281,6 +281,14 @@ android {
+     buildTypes {
+         debug {
+             minifyEnabled false
++            // Sekiro port (0062, 2026-12-24): the debug twin's native libraries built like the release's, RelWithDebInfo (we found
++            // CMAKE_BUILD_TYPE=Debug gave -O0 to all C++ of ludashix11 and vulkan_renderer: every debug-APK measurement ran a slower
++            // picture and input path than players have). The twin then differs from the release only in being debuggable (run-as).
++            externalNativeBuild {
++                cmake {
++                    arguments "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
++                }
++            }
+         }
+         release {
+             minifyEnabled false

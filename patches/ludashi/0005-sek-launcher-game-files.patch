@@ -1,0 +1,1664 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index c83ebaf..227745b 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -118,11 +118,21 @@
+             android:screenOrientation="sensor"
+             android:exported="true"
+             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation">
++        </activity>
++
++        <!-- Sekiro port: the app's entry (pick sekiro.exe once, set up, start the game); Winlator's screens stay reachable from it. -->
++        <activity
++            android:name="com.sekirorecomp.app.SekLauncherActivity"
++            android:theme="@style/AppTheme.Dark"
++            android:screenOrientation="sensorLandscape"
++            android:exported="true"
++            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN"/>
+                 <category android:name="android.intent.category.LAUNCHER"/>
+             </intent-filter>
+         </activity>
++        <service android:name="com.sekirorecomp.app.SekSetupService" android:foregroundServiceType="dataSync" android:exported="false" />
+ 
+         <activity android:name="com.winlator.cmod.BigPictureActivity" android:theme="@style/Theme.AppCompat" android:exported="false" />
+ 
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekExe.java b/app/src/main/java/com/sekirorecomp/app/SekExe.java
+new file mode 100644
+index 0000000..32c2306
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekExe.java
+@@ -0,0 +1,384 @@
++package com.sekirorecomp.app;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++import javax.crypto.Cipher;
++import javax.crypto.spec.IvParameterSpec;
++import javax.crypto.spec.SecretKeySpec;
++
++/**
++ * Sekiro port: analysis of the player's sekiro.exe (plain Java, no Android classes: the same file runs on the PC with
++ * {@code java SekExe.java <exe> [out.exe]}). Design: our notes.
++ *
++ * Nothing here compares the exe with a list of known hashes. The PE shape, a SteamStub wrapper, the version and the
++ * patch sites are read from the file itself; the SHA-256 only keys the cache and the stamps.
++ *
++ * The Steam version's wrapper needs the Steam client, which Android does not have: the copy that runs in the app is made without it
++ * (own code). The player's file is only read, and the player needs their own copy of the game. The result is checked by its
++ * structure before it is used.
++ */
++public final class SekExe {
++    public static final int UNWRAP_VERSION = 1;
++    static final int STUB_SIG = 0xC0DEC0DF;
++    static final int STUB31_X64_HEADER = 0xF0;
++
++    public static final class Section {
++        public String name; public int va, vsize, raw, rsize, chars;
++        boolean exec() { return (chars & 0x20000000) != 0; }
++    }
++
++    /** One AOB pattern: bytes, -1 = any. */
++    public static final class Pattern {
++        public final String name, feature; public final short[] bytes;
++        public Pattern(String name, String feature, String hex) {
++            this.name = name; this.feature = feature;
++            String[] t = hex.trim().split("\\s+"); bytes = new short[t.length];
++            for (int i = 0; i < t.length; i++) bytes[i] = t[i].startsWith("?") ? -1 : (short) Integer.parseInt(t[i], 16);
++        }
++    }
++
++    public static final class PatternHit { public String name, feature; public int matches; public long rva = -1; }
++
++    /** The analysis result; toJson() is what the cache and the Menu's status list read. */
++    public static final class Report {
++        public String path, sha256, error;
++        public long size;
++        public boolean pe64, wrapped, unwrapOk, encrypted;
++        public String stubVariant = "", fileVersion = "", productName = "", note = "";
++        public int stubFlags, appId, entryRva, oepRva;
++        public double codeEntropy = -1, unwrappedEntropy = -1;
++        public int pdataChecked, pdataBad;
++        public List<String> extraExecSections = new ArrayList<>();
++        public List<PatternHit> patterns = new ArrayList<>();
++
++        public String toJson() {
++            StringBuilder b = new StringBuilder("{");
++            kv(b, "path", path); kv(b, "sha256", sha256); kv(b, "size", size); kv(b, "pe64", pe64);
++            kv(b, "wrapped", wrapped); kv(b, "stubVariant", stubVariant); kv(b, "stubFlags", stubFlags); kv(b, "appId", appId);
++            kv(b, "unwrapOk", unwrapOk); kv(b, "encrypted", encrypted); kv(b, "entryRva", entryRva); kv(b, "oepRva", oepRva);
++            kv(b, "codeEntropy", Math.round(codeEntropy * 1000) / 1000.0);
++            kv(b, "unwrappedEntropy", Math.round(unwrappedEntropy * 1000) / 1000.0);
++            kv(b, "fileVersion", fileVersion); kv(b, "productName", productName);
++            kv(b, "pdataChecked", pdataChecked); kv(b, "pdataBad", pdataBad);
++            b.append("\"extraExecSections\":["); for (int i = 0; i < extraExecSections.size(); i++) b.append(i > 0 ? "," : "").append(q(extraExecSections.get(i))); b.append("],");
++            b.append("\"patterns\":[");
++            for (int i = 0; i < patterns.size(); i++) {
++                PatternHit h = patterns.get(i);
++                b.append(i > 0 ? "," : "").append("{\"name\":").append(q(h.name)).append(",\"feature\":").append(q(h.feature))
++                        .append(",\"matches\":").append(h.matches).append(",\"rva\":").append(h.rva).append('}');
++            }
++            b.append("],");
++            kv(b, "note", note); b.append("\"error\":").append(q(error)).append('}');
++            return b.toString();
++        }
++        private static void kv(StringBuilder b, String k, Object v) {
++            b.append(q(k)).append(':').append(v instanceof String ? q((String) v) : String.valueOf(v)).append(',');
++        }
++        static String q(String s) {
++            if (s == null) return "null";
++            StringBuilder b = new StringBuilder("\"");
++            for (char c : s.toCharArray()) {
++                if (c == '"' || c == '\\') b.append('\\').append(c);
++                else if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
++                else b.append(c);
++            }
++            return b.append('"').toString();
++        }
++    }
++
++    // ---- PE ----
++    final byte[] d;
++    final ByteBuffer bb;
++    int peOff, optOff, fileAlign, entryRva;
++    final List<Section> sections = new ArrayList<>();
++
++    SekExe(byte[] data) {
++        d = data; bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN);
++    }
++
++    boolean parse() {
++        if (d.length < 0x400 || bb.getShort(0) != 0x5A4D) return false;
++        peOff = bb.getInt(0x3c);
++        if (peOff <= 0 || peOff + 0x108 > d.length || bb.getInt(peOff) != 0x00004550) return false;
++        if ((bb.getShort(peOff + 4) & 0xffff) != 0x8664) return false;   // AMD64
++        int nsec = bb.getShort(peOff + 6) & 0xffff, optSize = bb.getShort(peOff + 20) & 0xffff;
++        optOff = peOff + 24;
++        if ((bb.getShort(optOff) & 0xffff) != 0x20b) return false;      // PE32+
++        entryRva = bb.getInt(optOff + 16);
++        fileAlign = bb.getInt(optOff + 36);
++        int s = optOff + optSize;
++        for (int i = 0; i < nsec; i++, s += 40) {
++            if (s + 40 > d.length) return false;
++            Section x = new Section();
++            x.name = new String(d, s, 8, StandardCharsets.ISO_8859_1).replace("\0", "");
++            x.vsize = bb.getInt(s + 8); x.va = bb.getInt(s + 12); x.rsize = bb.getInt(s + 16); x.raw = bb.getInt(s + 20);
++            x.chars = bb.getInt(s + 36);
++            sections.add(x);
++        }
++        return !sections.isEmpty();
++    }
++
++    Section sectionOf(int rva) {
++        for (Section x : sections) if (rva >= x.va && rva < x.va + Math.max(x.vsize, x.rsize)) return x;
++        return null;
++    }
++
++    int fileOff(int rva) {
++        Section x = sectionOf(rva);
++        if (x == null || rva - x.va >= x.rsize) return -1;
++        return x.raw + (rva - x.va);
++    }
++
++    int dirRva(int i) { return bb.getInt(optOff + 112 + 8 * i); }
++    int dirSize(int i) { return bb.getInt(optOff + 116 + 8 * i); }
++
++    // ---- SteamStub 3.1 x64 ----
++    byte[] stubHeader() {
++        int ho = fileOff(entryRva - STUB31_X64_HEADER);
++        if (ho < 0 || ho + STUB31_X64_HEADER > d.length) return null;
++        ByteBuffer src = ByteBuffer.wrap(d, ho, STUB31_X64_HEADER).slice().order(ByteOrder.LITTLE_ENDIAN);
++        ByteBuffer out = ByteBuffer.allocate(STUB31_X64_HEADER).order(ByteOrder.LITTLE_ENDIAN);
++        int key = src.getInt(0); out.putInt(0, key);
++        for (int i = 4; i < STUB31_X64_HEADER; i += 4) { int v = src.getInt(i); out.putInt(i, v ^ key); key = v; }
++        return out.getInt(4) == STUB_SIG ? out.array() : null;
++    }
++
++    /** Unwraps into a new byte array (null + r.error on failure). */
++    byte[] unwrap(Report r) throws Exception {
++        byte[] h = stubHeader();
++        if (h == null) { r.error = "no SteamStub 3.1 x64 header"; return null; }
++        ByteBuffer hb = ByteBuffer.wrap(h).order(ByteOrder.LITTLE_ENDIAN);
++        long oep = hb.getLong(0x20);
++        int codeVa = (int) hb.getLong(0x48), codeRaw = (int) hb.getLong(0x50);
++        Section code = sectionOf(codeVa);
++        if (code == null || code.va != codeVa || codeRaw > code.rsize || oep <= 0 || sectionOf((int) oep) != code) {
++            r.error = "SteamStub header does not fit the section table"; return null;
++        }
++        if (codeRaw % 16 != 0 || codeRaw < 32) { r.error = "SteamStub code size " + codeRaw + " is not whole AES blocks"; return null; }
++        byte[] out = Arrays.copyOf(d, d.length);
++        r.encrypted = r.codeEntropy >= 7.9;
++        if (r.encrypted) {
++            byte[] key = Arrays.copyOfRange(h, 0x58, 0x78), ivEnc = Arrays.copyOfRange(h, 0x78, 0x88), stolen = Arrays.copyOfRange(h, 0x88, 0x98);
++            Cipher ecb = Cipher.getInstance("AES/ECB/NoPadding");
++            ecb.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"));
++            byte[] iv = ecb.doFinal(ivEnc);
++            Cipher cbc = Cipher.getInstance("AES/CBC/NoPadding");
++            cbc.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
++            byte[] first = cbc.update(stolen);                        // the 16 bytes the stub moved into its header
++            System.arraycopy(first, 0, out, code.raw, 16);
++            int done = 16, chunk = 1 << 20;
++            for (int off = 0; off < codeRaw - 16; off += chunk) {      // the rest, streamed (one block behind the input)
++                int n = Math.min(chunk, codeRaw - 16 - off);
++                byte[] p = cbc.update(d, code.raw + off, n);
++                System.arraycopy(p, 0, out, code.raw + done, p.length); done += p.length;
++            }
++            byte[] tail = cbc.doFinal(d, code.raw + codeRaw - 16, 16);   // the last input block; its output is dropped
++            int keep = Math.min(tail.length, codeRaw - done);
++            System.arraycopy(tail, 0, out, code.raw + done, keep); done += keep;
++            if (done != codeRaw) { r.error = "decrypted " + done + " of " + codeRaw + " bytes"; return null; }
++        }
++        ByteBuffer ob = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
++        ob.putInt(optOff + 16, (int) oep);     // entry point
++        ob.putInt(optOff + 64, 0);              // checksum
++        if (out.length > 0xd0 && out[0x40] == 'V' && out[0x41] == 'L' && out[0x42] == 'V' && out[0x43] == 0)
++            Arrays.fill(out, 0x40, 0xd0, (byte) 0);   // the stub's "VLV" block in the DOS stub area
++        // The last section's raw data padded to FileAlignment, then the overlay (Authenticode blob) as it was.
++        int end = 0;
++        for (Section x : sections) end = Math.max(end, x.raw + x.rsize);
++        int pad = fileAlign > 0 ? (fileAlign - end % fileAlign) % fileAlign : 0;
++        if (pad > 0 && end <= out.length) {
++            byte[] o2 = new byte[out.length + pad];
++            System.arraycopy(out, 0, o2, 0, end);
++            System.arraycopy(out, end, o2, end + pad, out.length - end);
++            out = o2;
++        }
++        r.oepRva = (int) oep;
++        r.unwrappedEntropy = entropy(out, code.raw, codeRaw);
++        if (r.unwrappedEntropy > 7.2) { r.error = "code section still looks encrypted after the unwrap (entropy " + r.unwrappedEntropy + ")"; return null; }
++        r.unwrapOk = true;
++        return out;
++    }
++
++    // ---- checks ----
++    static double entropy(byte[] a, int off, int len) {
++        if (len <= 0) return 0;
++        long[] c = new long[256];
++        for (int i = off; i < off + len; i++) c[a[i] & 0xff]++;
++        double e = 0;
++        for (long n : c) if (n > 0) { double p = (double) n / len; e -= p * Math.log(p) / Math.log(2); }
++        return e;
++    }
++
++    /** .pdata sample: begin < end, both inside one executable section, unwind info inside the image. */
++    void checkPdata(byte[] img, Report r) {
++        int rva = dirRva(3), size = dirSize(3);
++        if (rva == 0 || size < 12) return;
++        Section ps = sectionOf(rva); if (ps == null) return;
++        ByteBuffer ib = ByteBuffer.wrap(img).order(ByteOrder.LITTLE_ENDIAN);
++        int n = size / 12, step = Math.max(1, n / 4096);
++        for (int i = 0; i < n; i += step) {
++            int fo = ps.raw + (rva - ps.va) + i * 12;
++            int b = ib.getInt(fo), e = ib.getInt(fo + 4), u = ib.getInt(fo + 8);
++            Section s = sectionOf(b);
++            boolean ok = s != null && s.exec() && e > b && e <= s.va + Math.max(s.vsize, s.rsize) && sectionOf(u & ~1) != null;
++            if (ok && (u & 1) == 0) {      // a real UNWIND_INFO: version 1 or 2, prolog size <= function size
++                int uo = fileOffIn(u);
++                ok = uo >= 0 && ((img[uo] & 7) == 1 || (img[uo] & 7) == 2) && (img[uo + 1] & 0xff) <= e - b;
++            }
++            r.pdataChecked++; if (!ok) r.pdataBad++;
++        }
++    }
++
++    int fileOffIn(int rva) { return fileOff(rva); }
++
++    /** VS_FIXEDFILEINFO and the ProductName string from the resource section. */
++    void readVersion(Report r) {
++        int rva = dirRva(2), size = dirSize(2), fo = fileOff(rva);
++        if (fo < 0) return;
++        int end = Math.min(d.length, fo + size);
++        byte[] key = "VS_VERSION_INFO".getBytes(StandardCharsets.UTF_16LE);
++        int at = indexOf(d, key, fo, end);
++        if (at < 0) return;
++        int ff = indexOf(d, new byte[]{(byte) 0xbd, 0x04, (byte) 0xef, (byte) 0xfe}, at, Math.min(end, at + 0x80));
++        if (ff >= 0) {
++            int ms = bb.getInt(ff + 8), ls = bb.getInt(ff + 12);
++            r.fileVersion = (ms >>> 16) + "." + (ms & 0xffff) + "." + (ls >>> 16) + "." + (ls & 0xffff);
++        }
++        byte[] pn = "ProductName".getBytes(StandardCharsets.UTF_16LE);
++        int p = indexOf(d, pn, at, end);
++        if (p >= 0) {
++            int s = p + pn.length; while (s < end - 1 && d[s] == 0 && d[s + 1] == 0) s += 2;
++            int e = s; while (e < end - 1 && !(d[e] == 0 && d[e + 1] == 0)) e += 2;
++            r.productName = new String(d, s, e - s, StandardCharsets.UTF_16LE);
++        }
++    }
++
++    static int indexOf(byte[] a, byte[] k, int from, int to) {
++        outer:
++        for (int i = from; i <= to - k.length; i++) {
++            for (int j = 0; j < k.length; j++) if (a[i + j] != k[j]) continue outer;
++            return i;
++        }
++        return -1;
++    }
++
++    /** Counts every pattern's matches in the executable sections of img (exactly one = usable). */
++    void scanPatterns(byte[] img, List<Pattern> pats, Report r) {
++        for (Pattern p : pats) {
++            PatternHit h = new PatternHit(); h.name = p.name; h.feature = p.feature;
++            short[] pb = p.bytes; int n = pb.length;
++            for (Section s : sections) {
++                if (!s.exec()) continue;
++                int lim = s.raw + Math.min(s.rsize, Math.max(s.vsize, 0)) - n;
++                for (int i = s.raw; i <= lim; i++) {
++                    if (pb[0] >= 0 && (img[i] & 0xff) != pb[0]) continue;
++                    int k = 1;
++                    for (; k < n; k++) if (pb[k] >= 0 && (img[i + k] & 0xff) != pb[k]) break;
++                    if (k == n) { if (h.matches++ == 0) h.rva = (long) s.va + (i - s.raw); }
++                }
++            }
++            if (h.matches != 1) h.rva = -1;
++            r.patterns.add(h);
++        }
++    }
++
++    // ---- entry points ----
++
++    public static String sha256(byte[] a) throws Exception {
++        MessageDigest md = MessageDigest.getInstance("SHA-256");
++        byte[] h = md.digest(a);
++        StringBuilder b = new StringBuilder();
++        for (byte x : h) b.append(String.format("%02x", x));
++        return b.toString();
++    }
++
++    /**
++     * Analyses exe; when it is SteamStub-wrapped and out != null, writes the unwrapped image there (via a .tmp file).
++     * Returns the report (error != null = the exe cannot be used as it is).
++     */
++    public static Report analyse(File exe, File out, List<Pattern> patterns) {
++        Report r = new Report();
++        r.path = exe.getPath();
++        try {
++            byte[] data = readAll(exe);
++            r.size = data.length; r.sha256 = sha256(data);
++            SekExe x = new SekExe(data);
++            if (!x.parse()) { r.error = "not an x86-64 Windows program (PE32+ AMD64)"; return r; }
++            r.pe64 = true; r.entryRva = x.entryRva; r.oepRva = x.entryRva;
++            Section ep = x.sectionOf(x.entryRva), code = x.sections.get(0);
++            for (Section s : x.sections) if (s.exec() && s != code && s != ep) r.extraExecSections.add(s.name);
++            r.codeEntropy = entropy(data, code.raw, Math.min(code.rsize, data.length - code.raw));
++            x.readVersion(r);
++            byte[] img = data;
++            byte[] h = x.stubHeader();
++            if (h != null) {
++                ByteBuffer hb = ByteBuffer.wrap(h).order(ByteOrder.LITTLE_ENDIAN);
++                r.wrapped = true; r.stubVariant = "3.1 x64"; r.appId = hb.getInt(0x38); r.stubFlags = hb.getInt(0x3c);
++                img = x.unwrap(r);
++                if (img == null) return r;
++                if (out != null) writeAtomic(out, img);
++            } else if (ep != null && ep != code && ".bind".equals(ep.name)) {
++                r.wrapped = true; r.stubVariant = "unknown";
++                r.error = "unknown Steam wrapper";
++                return r;
++            } else if (r.codeEntropy >= 7.9) {
++                r.error = "the code section is encrypted but no SteamStub header was found"; return r;
++            }
++            x.checkPdata(img, r);
++            if (patterns != null) x.scanPatterns(img, patterns, r);
++        } catch (Exception e) {
++            r.error = e.getClass().getSimpleName() + ": " + e.getMessage();
++        }
++        return r;
++    }
++
++    static byte[] readAll(File f) throws IOException {
++        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
++            long n = raf.length();
++            if (n > Integer.MAX_VALUE - 64) throw new IOException("file too large");
++            byte[] a = new byte[(int) n]; raf.readFully(a); return a;
++        }
++    }
++
++    static void writeAtomic(File out, byte[] a) throws IOException {
++        File tmp = new File(out.getPath() + ".tmp");
++        try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(a); o.getFD().sync(); }
++        if (!tmp.renameTo(out)) { out.delete(); if (!tmp.renameTo(out)) throw new IOException("rename " + tmp + " failed"); }
++    }
++
++    /**
++     * Patterns from a text catalogue: one per line, "name feature hex-bytes-with-??", '#' comments.
++     */
++    public static List<Pattern> parsePatterns(String text) {
++        List<Pattern> l = new ArrayList<>();
++        for (String line : text.split("\n")) {
++            line = line.trim();
++            if (line.isEmpty() || line.startsWith("#")) continue;
++            String[] t = line.split("\\s+", 3);
++            if (t.length == 3) l.add(new Pattern(t[0], t[1], t[2]));
++        }
++        return l;
++    }
++
++    /** PC use: java SekExe.java <exe> [unwrapped out] [patterns.txt] */
++    public static void main(String[] a) throws Exception {
++        List<Pattern> pats = a.length > 2 ? parsePatterns(new String(readAll(new File(a[2])), StandardCharsets.UTF_8)) : null;
++        long t = System.nanoTime();
++        Report r = analyse(new File(a[0]), a.length > 1 && !a[1].isEmpty() ? new File(a[1]) : null, pats);
++        System.out.println(r.toJson());
++        System.err.printf("%.2f s%n", (System.nanoTime() - t) / 1e9);
++        if (a.length > 1 && !a[1].isEmpty() && r.unwrapOk) System.err.println("unwrapped sha256 " + sha256(readAll(new File(a[1]))));
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLaunch.java b/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
+new file mode 100644
+index 0000000..15cc6ee
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
+@@ -0,0 +1,34 @@
++package com.sekirorecomp.app;
++
++import android.util.Log;
++
++import com.winlator.cmod.container.Container;
++import com.winlator.cmod.core.FileUtils;
++
++import java.io.File;
++
++/**
++ * Sekiro port: hooks the upstream launch path calls (XServerDisplayActivity.setupWineSystemFiles).
++ * SEK_DXVK=1 in the container's environment: our ARM64EC DXVK (C:\sek\dxvk\*.dll, put there by SekSetup.installPieces)
++ * goes over the container's DXVK in system32 at every start, after the app extracted its own; a size check skips equal
++ * files. Without SEK_DXVK nothing is touched (device scripts that push DXVK themselves keep working).
++ */
++public final class SekLaunch {
++    private SekLaunch() {}
++
++    public static void applyDxvk(Container container, File windowsDir) {
++        if (!(" " + container.getEnvVars() + " ").contains(" SEK_DXVK=1 ")) return;
++        File src = new File(container.getRootDir(), ".wine/drive_c/sek/dxvk");
++        File[] dlls = src.listFiles((d, n) -> n.endsWith(".dll"));
++        if (dlls == null || dlls.length == 0) { Log.w(SekLog.TAG, "SEK_DXVK=1 but no DLLs in " + src); return; }
++        File sys32 = new File(windowsDir, "system32");
++        int n = 0;
++        for (File f : dlls) {
++            File dst = new File(sys32, f.getName());
++            if (dst.isFile() && dst.length() == f.length() && dst.lastModified() >= f.lastModified()) continue;
++            if (FileUtils.copy(f, dst)) n++;
++            else Log.e(SekLog.TAG, "SEK_DXVK: could not copy " + f.getName());
++        }
++        Log.i(SekLog.TAG, "SEK_DXVK=1: our DXVK in system32 (" + dlls.length + " DLLs, " + n + " copied)");
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+new file mode 100644
+index 0000000..165a76a
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -0,0 +1,348 @@
++package com.sekirorecomp.app;
++
++import android.Manifest;
++import android.app.Activity;
++import android.content.Intent;
++import android.content.pm.PackageManager;
++import android.graphics.Color;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Bundle;
++import android.os.Environment;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.Settings;
++import android.text.InputType;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.View;
++import android.view.WindowManager;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++import android.widget.ProgressBar;
++import android.widget.ScrollView;
++import android.widget.TextView;
++
++import androidx.appcompat.app.AlertDialog;
++import androidx.appcompat.app.AppCompatActivity;
++import androidx.core.app.ActivityCompat;
++import androidx.core.content.ContextCompat;
++import androidx.preference.PreferenceManager;
++
++import com.winlator.cmod.MainActivity;
++import com.winlator.cmod.OnboardingActivity;
++import com.winlator.cmod.XServerDisplayActivity;
++import com.winlator.cmod.box64.Box64Preset;
++import com.winlator.cmod.container.Container;
++import com.winlator.cmod.container.ContainerManager;
++import com.winlator.cmod.contents.ContentsManager;
++import com.winlator.cmod.core.DefaultVersion;
++import com.winlator.cmod.core.OpenGLDriverDefaults;
++import com.winlator.cmod.core.WineInfo;
++import com.winlator.cmod.core.WineRuntimeGuard;
++import com.winlator.cmod.fexcore.FEXCorePreset;
++import com.winlator.cmod.xenvironment.ImageFs;
++import com.winlator.cmod.xenvironment.ImageFsInstaller;
++
++import org.json.JSONObject;
++
++import java.io.File;
++import java.util.List;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * Sekiro port: the app's entry. Asks for file access once, asks for sekiro.exe once (SAF picker or a typed path), runs
++ * the setup (SekSetup, kept alive by SekSetupService) and starts the game. Design: our notes.
++ */
++public class SekLauncherActivity extends AppCompatActivity {
++    static final int REQ_PICK = 41, REQ_ALL_FILES = 42, REQ_STORAGE = 43;
++    final Handler ui = new Handler(Looper.getMainLooper());
++    final ExecutorService worker = Executors.newSingleThreadExecutor();
++    TextView title, status, detail;
++    ProgressBar bar;
++    LinearLayout buttons;
++    boolean busy;
++
++    @Override
++    protected void onCreate(Bundle b) {
++        super.onCreate(b);
++        SekLog.start(this);
++        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        buildUi();
++        // Test hook (debug builds only): am start ... --es exe <path> sets the exe as if it had been picked.
++        String testExe = getIntent().getStringExtra("exe");
++        if (testExe != null && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
++            SekLog.i("exe from the test intent: " + testExe);
++            SekSettings.put(this, SekSettings.EXE_PATH, testExe);
++        }
++        next();
++    }
++
++    @Override
++    protected void onDestroy() {
++        worker.shutdown();
++        super.onDestroy();
++    }
++
++    // ---- UI (drawn in code: one title, a status line, a progress bar, a detail text, buttons) ----
++    void buildUi() {
++        LinearLayout root = new LinearLayout(this);
++        root.setOrientation(LinearLayout.VERTICAL);
++        root.setGravity(Gravity.CENTER_HORIZONTAL);
++        int pad = dp(24);
++        root.setPadding(pad, pad, pad, pad);
++        root.setBackgroundColor(Color.rgb(16, 14, 12));
++        title = text(22, Color.rgb(235, 225, 205));
++        title.setText("Sekiro Recomp");
++        status = text(16, Color.rgb(220, 220, 220));
++        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
++        bar.setIndeterminate(true);
++        bar.setVisibility(View.GONE);
++        detail = text(13, Color.rgb(160, 160, 160));
++        buttons = new LinearLayout(this);
++        buttons.setOrientation(LinearLayout.VERTICAL);
++        root.addView(title); root.addView(status); root.addView(bar, new LinearLayout.LayoutParams(-1, -2)); root.addView(buttons); root.addView(detail);
++        ScrollView sv = new ScrollView(this);
++        sv.addView(root);
++        setContentView(sv);
++    }
++
++    TextView text(int sp, int color) {
++        TextView t = new TextView(this);
++        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
++        t.setTextColor(color);
++        t.setPadding(0, dp(8), 0, dp(8));
++        return t;
++    }
++
++    int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
++
++    void show(String s, String more, boolean progress) {
++        ui.post(() -> {
++            status.setText(s);
++            detail.setText(more == null ? "" : more);
++            bar.setVisibility(progress ? View.VISIBLE : View.GONE);
++            buttons.removeAllViews();
++        });
++    }
++
++    void button(String label, View.OnClickListener l) {
++        ui.post(() -> {
++            Button bt = new Button(this);
++            bt.setText(label);
++            bt.setAllCaps(false);
++            bt.setOnClickListener(l);
++            buttons.addView(bt, new LinearLayout.LayoutParams(-1, -2));
++            if (buttons.getChildCount() == 1) bt.requestFocus();   // pad: the first button has the focus
++        });
++    }
++
++    // ---- the flow ----
++    void next() {
++        if (busy) return;
++        if (!hasFileAccess()) { askFileAccess(); return; }
++        String exe = SekSettings.get(this, SekSettings.EXE_PATH, "");
++        if (exe.isEmpty()) { askExe(null); return; }
++        runSetup(new File(exe));
++    }
++
++    boolean hasFileAccess() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return Environment.isExternalStorageManager();
++        return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
++    }
++
++    void askFileAccess() {
++        show("The game runs from your own files, in place.",
++                "Sekiro Recomp needs access to all files to read your game folder (nothing in it is changed).", false);
++        button("Allow access", v -> {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                try {
++                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                            Uri.parse("package:" + getPackageName())), REQ_ALL_FILES);
++                } catch (Exception e) {
++                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), REQ_ALL_FILES);
++                }
++            } else {
++                ActivityCompat.requestPermissions(this, new String[]{ Manifest.permission.READ_EXTERNAL_STORAGE,
++                        Manifest.permission.WRITE_EXTERNAL_STORAGE }, REQ_STORAGE);
++            }
++        });
++        button("Quit", v -> finish());
++    }
++
++    void askExe(String problem) {
++        show("Where is your sekiro.exe?",
++                (problem != null ? problem + "\n\n" : "")
++                        + "Pick the sekiro.exe of your PC game folder (copied to this phone or its SD card). The folder it is in is the "
++                        + "game folder; nothing else is needed.\n\n"
++                        + "Log: " + SekLog.file(this).getPath(), false);
++        button("Pick sekiro.exe", v -> {
++            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++            i.addCategory(Intent.CATEGORY_OPENABLE);
++            i.setType("*/*");
++            try { startActivityForResult(i, REQ_PICK); }
++            catch (Exception e) { askExe("No file picker on this phone: type the path instead."); }
++        });
++        button("Type the path", v -> typePath());
++        button("Advanced: Winlator screens", v -> openWinlator());
++        button("Quit", v -> finish());
++    }
++
++    void typePath() {
++        EditText in = new EditText(this);
++        in.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
++        in.setText(SekSettings.get(this, SekSettings.EXE_PATH, Environment.getExternalStorageDirectory().getPath() + "/Games/Sekiro/sekiro.exe"));
++        new AlertDialog.Builder(this).setTitle("Path of sekiro.exe").setView(in)
++                .setPositiveButton("OK", (d, w) -> picked(in.getText().toString().trim()))
++                .setNegativeButton("Cancel", null).show();
++    }
++
++    void picked(String path) {
++        File f = new File(path);
++        if (f.isDirectory()) {   // a folder typed: the exe inside it
++            File[] c = f.listFiles((dir, n) -> n.equalsIgnoreCase("sekiro.exe"));
++            if (c != null && c.length > 0) f = c[0];
++        }
++        if (!f.isFile()) { askExe("There is no file at " + path + "."); return; }
++        SekLog.i("exe picked: " + f.getPath());
++        SekSettings.put(this, SekSettings.EXE_PATH, f.getPath());
++        next();
++    }
++
++    @Override
++    protected void onActivityResult(int req, int res, Intent data) {
++        super.onActivityResult(req, res, data);
++        if (req == REQ_PICK) {
++            if (res != Activity.RESULT_OK || data == null) { askExe(null); return; }
++            String[] why = new String[1];
++            String p = SekPaths.fromUri(this, data.getData(), why);
++            if (p == null) askExe("That file cannot be used: " + why[0] + ".");
++            else picked(p);
++        } else if (req == REQ_ALL_FILES) next();
++    }
++
++    @Override
++    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
++        super.onRequestPermissionsResult(req, perms, res);
++        if (req == REQ_STORAGE) next();
++    }
++
++    void openWinlator() {
++        PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean(OnboardingActivity.PREF_ONBOARDING_COMPLETE, true).apply();
++        startActivity(new Intent(this, MainActivity.class));
++    }
++
++    // ---- setup, then the game ----
++    void runSetup(File exe) {
++        busy = true;
++        show("Getting Sekiro ready", "First start: about a minute. Later starts: a few seconds.", true);
++        SekSetupService.start(this, "Getting Sekiro ready");
++        ensureRuntime(() -> ensureContainer(c -> worker.execute(() -> setupAndLaunch(c, exe))));
++    }
++
++    /** Upstream's imagefs + bundled Proton install (its own version stamp in the imagefs). */
++    void ensureRuntime(Runnable then) {
++        ImageFs fs = ImageFs.find(this);
++        if (fs.isValid() && fs.getVersion() >= ImageFsInstaller.LATEST_VERSION && WineRuntimeGuard.isBundledMainInstalled(this)) { then.run(); return; }
++        SekLog.i("runtime: installing the Wine system files (imagefs " + ImageFsInstaller.LATEST_VERSION + ", Proton 11.0-7 ARM64EC)");
++        show("Installing the Windows runtime", "Once, about 15 s.", true);
++        ImageFsInstaller.installFromAssetsSilently(this, new ImageFsInstaller.InstallationProgressListener() {
++            @Override public void onProgress(int p) { ui.post(() -> { bar.setIndeterminate(false); bar.setProgress(p); SekSetupService.update(SekLauncherActivity.this, "Installing the Windows runtime", p); }); }
++            @Override public void onFinished(boolean ok) {
++                bar.setIndeterminate(true);
++                if (ok && WineRuntimeGuard.isBundledMainInstalled(SekLauncherActivity.this)) { SekLog.i("runtime: installed"); then.run(); }
++                else fail("The Windows runtime could not be installed (free space?).");
++            }
++        });
++    }
++
++    interface ContainerCb { void call(Container c); }
++
++    /** Container-1 with upstream onboarding's values; created once. */
++    void ensureContainer(ContainerCb then) {
++        ContentsManager cm = new ContentsManager(this);
++        cm.syncContents();
++        ContainerManager m = new ContainerManager(this);
++        List<Container> all = m.getContainers();
++        if (!all.isEmpty()) { then.call(all.get(0)); return; }
++        try {
++            String runtime = WineInfo.MAIN_WINE_VERSION.identifier();
++            WineInfo wi = WineInfo.fromIdentifier(this, cm, runtime);
++            JSONObject d = new JSONObject();
++            d.put("name", "Container-" + m.getNextContainerId());
++            d.put("screenSize", Container.DEFAULT_SCREEN_SIZE);
++            d.put("envVars", Container.DEFAULT_ENV_VARS);
++            d.put("graphicsDriver", Container.DEFAULT_GRAPHICS_DRIVER);
++            d.put("graphicsDriverConfig", Container.DEFAULT_GRAPHICSDRIVERCONFIG);
++            d.put("rendererNative", false);
++            d.put("rendererPresentMode", "fifo");
++            d.put("dxwrapper", Container.DEFAULT_DXWRAPPER);
++            d.put("dxwrapperConfig", Container.DEFAULT_DXWRAPPERCONFIG);
++            d.put("audioDriver", Container.DEFAULT_AUDIO_DRIVER);
++            d.put("emulator", wi.isArm64EC() ? "FEXCore" : "Box64");
++            d.put("wincomponents", Container.DEFAULT_WINCOMPONENTS.replace("vcrun2010=1", "vcrun2010=0"));   // Wine's own C library: Microsoft's is not in the app
++            d.put("drives", Container.DEFAULT_DRIVES);
++            d.put("box64Version", wi.isArm64EC() ? DefaultVersion.WOWBOX64 : DefaultVersion.BOX64);
++            d.put("box64Preset", Box64Preset.COMPATIBILITY);
++            d.put("fexcoreVersion", DefaultVersion.FEXCORE);
++            d.put("fexcorePreset", FEXCorePreset.INTERMEDIATE);
++            d.put("wineVersion", runtime);
++            OpenGLDriverDefaults.initialize(this, d);
++            show("Creating the Windows environment", "Once, about 15 s.", true);
++            m.createContainerAsync(d, cm, c -> {
++                if (c == null) { fail("The Windows environment could not be created."); return; }
++                SekLog.i("container " + c.id + " created");
++                PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean(OnboardingActivity.PREF_ONBOARDING_COMPLETE, true).apply();
++                then.call(c);
++            });
++        } catch (Exception e) {
++            SekLog.e("container", e);
++            fail("The Windows environment could not be created: " + e.getMessage());
++        }
++    }
++
++    void setupAndLaunch(Container c, File exe) {
++        try {
++            SekSetup s = new SekSetup(this, (what, pct) -> { show(what, null, true); SekSetupService.update(this, what, pct); });
++            long t0 = System.currentTimeMillis();
++            s.installPieces(c);
++            JSONObject rep = s.analyse(exe, new File(SekSetup.launchDir(c), exe.getName()));
++            List<String> mods = s.buildLaunchDir(c, exe, rep);
++            String aot = s.importAot(c, exe.getParentFile());
++            s.applyEnv(c, aot, mods);
++            s.firstGraphicsConfig(c, 1280, 720);
++            File desktop = s.writeShortcut(c, exe);
++            SekStatus.write(this, rep, mods, aot);
++            SekLog.i("setup done in " + (System.currentTimeMillis() - t0) + " ms; starting the game");
++            ui.post(() -> launch(c, desktop));
++        } catch (SekSetup.Failure f) {
++            SekLog.w("setup stopped: " + f.getMessage());
++            fail(f.getMessage());
++        } catch (Throwable t) {
++            SekLog.e("setup failed", t);
++            fail("Setup failed: " + t);
++        }
++    }
++
++    void launch(Container c, File desktop) {
++        SekSetupService.stop(this);
++        Intent i = new Intent(this, XServerDisplayActivity.class);
++        i.putExtra("container_id", c.id);
++        i.putExtra("shortcut_path", desktop.getPath());
++        startActivity(i);
++        busy = false;
++        finish();
++    }
++
++    void fail(String msg) {
++        SekSetupService.stop(this);
++        busy = false;
++        show("Sekiro cannot start", msg + "\n\nLog: " + SekLog.file(this).getPath(), false);
++        button("Try again", v -> next());
++        button("Pick sekiro.exe again", v -> askExe(null));
++        button("Advanced: Winlator screens", v -> openWinlator());
++        button("Quit", v -> finish());
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLog.java b/app/src/main/java/com/sekirorecomp/app/SekLog.java
+new file mode 100644
+index 0000000..c5cf9a3
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekLog.java
+@@ -0,0 +1,53 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.util.Log;
++
++import java.io.File;
++import java.io.FileWriter;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.Locale;
++
++/**
++ * Sekiro port: the app's own log (files/sek/app.log, previous run kept as app.prev.log) mirrored to logcat with tag
++ * "SekiroRecomp". The first line of every run names this build ("SekApp build ..."), so a test can tell our build
++ * from another session's build of the same package.
++ */
++public final class SekLog {
++    public static final String TAG = "SekiroRecomp";
++    public static final String BUILD_MARK = "SekApp build 2026-12-28a";
++    private static File file;
++
++    private SekLog() {}
++
++    public static synchronized void start(Context ctx) {
++        if (file != null) return;
++        File dir = new File(ctx.getFilesDir(), "sek");
++        dir.mkdirs();
++        file = new File(dir, "app.log");
++        if (file.isFile()) {
++            File prev = new File(dir, "app.prev.log");
++            prev.delete();
++            file.renameTo(prev);
++        }
++        i(BUILD_MARK + " (" + ctx.getPackageName() + ")");
++    }
++
++    public static void i(String s) { Log.i(TAG, s); write("I", s); }
++    public static void w(String s) { Log.w(TAG, s); write("W", s); }
++    public static void e(String s, Throwable t) {
++        Log.e(TAG, s, t);
++        write("E", s + (t != null ? ": " + t : ""));
++    }
++
++    private static synchronized void write(String lvl, String s) {
++        if (file == null) return;
++        try (FileWriter w = new FileWriter(file, true)) {
++            w.write(new SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(new Date()) + " " + lvl + " " + s + "\n");
++        } catch (Exception ignored) {
++        }
++    }
++
++    public static File file(Context ctx) { return new File(new File(ctx.getFilesDir(), "sek"), "app.log"); }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekPaths.java b/app/src/main/java/com/sekirorecomp/app/SekPaths.java
+new file mode 100644
+index 0000000..251f06a
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekPaths.java
+@@ -0,0 +1,48 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.net.Uri;
++import android.os.Environment;
++import android.provider.DocumentsContract;
++
++import java.io.File;
++
++/**
++ * Sekiro port: turns what the player picked (an SAF document, or a typed path) into a real file path. The game runs in
++ * place (14 GB are never copied), so only documents that live on a mounted volume can be used.
++ */
++public final class SekPaths {
++    private SekPaths() {}
++
++    /** A content URI from ACTION_OPEN_DOCUMENT as a file path, or null with the reason in why[0]. */
++    public static String fromUri(Context ctx, Uri uri, String[] why) {
++        if (uri == null) { why[0] = "nothing picked"; return null; }
++        if ("file".equals(uri.getScheme())) return uri.getPath();
++        String auth = uri.getAuthority();
++        String id;
++        try { id = DocumentsContract.getDocumentId(uri); } catch (Exception e) { id = null; }
++        if (id == null) { why[0] = "not a document: " + uri; return null; }
++        if ("com.android.externalstorage.documents".equals(auth)) {
++            int c = id.indexOf(':');
++            String vol = c >= 0 ? id.substring(0, c) : id, rel = c >= 0 ? id.substring(c + 1) : "";
++            String root = "primary".equalsIgnoreCase(vol) ? Environment.getExternalStorageDirectory().getPath() : "/storage/" + vol;
++            return rel.isEmpty() ? root : root + "/" + rel;
++        }
++        if (id.startsWith("raw:")) return id.substring(4);   // the Downloads provider for files it knows by path
++        why[0] = "this place (" + auth + ") has no file path: pick the exe through the phone's storage or SD card, or type its path";
++        return null;
++    }
++
++    /** The volume root holding path (/storage/emulated/0, /storage/XXXX-XXXX), for drive E:. */
++    public static String volumeRoot(String path) {
++        String primary = Environment.getExternalStorageDirectory().getPath();
++        if (path.startsWith(primary + "/")) return primary;
++        if (path.startsWith("/storage/")) {
++            int s = path.indexOf('/', 9);
++            return s > 0 ? path.substring(0, s) : path;
++        }
++        return "/";
++    }
++
++    public static File dataDir(Context ctx) { return new File(ctx.getFilesDir(), "sek"); }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSettings.java b/app/src/main/java/com/sekirorecomp/app/SekSettings.java
+new file mode 100644
+index 0000000..34fabcb
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekSettings.java
+@@ -0,0 +1,56 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++
++import org.json.JSONObject;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++
++/**
++ * Sekiro port: the app's settings store, one JSON object in files/sek/settings.json (written through a .tmp file).
++ * we keep the game's location here ("exePath"); the Menu keeps its rows in the same store under its own
++ * keys ("menu.*"). Values the launch reads are applied by SekSetup.applyLaunchSettings before every start.
++ */
++public final class SekSettings {
++    public static final String EXE_PATH = "exePath";
++
++    private SekSettings() {}
++
++    private static File file(Context ctx) { return new File(new File(ctx.getFilesDir(), "sek"), "settings.json"); }
++
++    public static synchronized JSONObject load(Context ctx) {
++        try {
++            File f = file(ctx);
++            if (f.isFile()) return new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
++        } catch (Exception e) {
++            SekLog.e("settings unreadable, using defaults", e);
++        }
++        return new JSONObject();
++    }
++
++    public static synchronized void save(Context ctx, JSONObject o) {
++        try {
++            File f = file(ctx);
++            f.getParentFile().mkdirs();
++            File tmp = new File(f.getPath() + ".tmp");
++            try (FileOutputStream out = new FileOutputStream(tmp)) {
++                out.write(o.toString(1).getBytes(StandardCharsets.UTF_8));
++                out.getFD().sync();
++            }
++            if (!tmp.renameTo(f)) throw new java.io.IOException("rename failed");
++        } catch (Exception e) {
++            SekLog.e("settings not saved", e);
++        }
++    }
++
++    public static String get(Context ctx, String key, String def) { return load(ctx).optString(key, def); }
++
++    public static void put(Context ctx, String key, Object value) {
++        JSONObject o = load(ctx);
++        try { o.put(key, value); } catch (Exception ignored) {}
++        save(ctx, o);
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+new file mode 100644
+index 0000000..ab5f862
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -0,0 +1,502 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.content.res.AssetManager;
++import android.system.Os;
++
++import com.winlator.cmod.container.Container;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.security.MessageDigest;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * Sekiro port: the one-time and per-start work between "the player picked sekiro.exe" and "start the game"
++ * (our notes). Runs on a worker thread; every step writes its stamp last, so an interrupted step
++ * redoes itself. Nothing is ever written into the player's game folder.
++ */
++public final class SekSetup {
++    public interface Progress { void step(String what, int percent); }
++
++    /** Thrown with a message meant for the player's screen. */
++    public static final class Failure extends Exception {
++        public Failure(String msg) { super(msg); }
++    }
++
++    /** Assets under assets/sek/ (our own builds), listed with SHA-256 in assets/sek/manifest.txt by tools/android. */
++    static final String ASSETS = "sek";
++    /** DLL names Wine has builtins for: a copy of one in the game folder is a mod that needs "name=n,b". */
++    static final String[] BUILTIN_DLL_MODS = { "dinput8", "dinput", "d3d11", "dxgi", "d3d9", "xinput1_3", "xinput1_4",
++            "xinput9_1_0", "version", "winmm", "winhttp", "dsound", "d3dcompiler_47" };
++
++    final Context ctx;
++    final Progress progress;
++    final File sekDir, stamps;
++
++    public SekSetup(Context ctx, Progress progress) {
++        this.ctx = ctx.getApplicationContext();
++        this.progress = progress;
++        sekDir = SekPaths.dataDir(ctx);
++        stamps = new File(sekDir, "stamps");
++        stamps.mkdirs();
++    }
++
++    // ---- stamps ----
++    String stamp(String name) {
++        try { return new String(Files.readAllBytes(new File(stamps, name).toPath()), StandardCharsets.UTF_8); }
++        catch (IOException e) { return ""; }
++    }
++
++    void setStamp(String name, String value) throws IOException { writeText(new File(stamps, name), value); }
++
++    static void writeText(File f, String s) throws IOException {
++        f.getParentFile().mkdirs();
++        File tmp = new File(f.getPath() + ".tmp");
++        try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(s.getBytes(StandardCharsets.UTF_8)); o.getFD().sync(); }
++        if (!tmp.renameTo(f)) throw new IOException("rename " + tmp);
++    }
++
++    // ---- paths inside the container ----
++    public static File driveC(Container c) { return new File(c.getRootDir(), ".wine/drive_c"); }
++    public static File launchDir(Container c) { return new File(driveC(c), "sek/game"); }
++
++    // ---- step: our pieces (FEX DLL, DXVK, stub) from the APK into C:\sek ----
++    public void installPieces(Container c) throws Exception {
++        String manifest = readAsset("manifest.txt");
++        String want = sha256(manifest.getBytes(StandardCharsets.UTF_8));
++        if (want.equals(stamp("pieces." + c.id))) return;
++        progress.step("Copying the port's DLLs", -1);
++        File dst = new File(driveC(c), "sek");
++        for (String line : manifest.split("\n")) {
++            line = line.trim();
++            if (line.isEmpty() || line.startsWith("#")) continue;
++            String[] t = line.split("\\s+", 2);   // sha256 path
++            File out = new File(dst, t[1]);
++            copyAsset(ASSETS + "/" + t[1], out);
++            String got = sha256(out);
++            if (!got.equals(t[0])) throw new Failure("The app's own file " + t[1] + " is damaged (reinstall the app).");
++            SekLog.i("piece " + t[1] + " " + t[0].substring(0, 8));
++        }
++        setStamp("pieces." + c.id, want);
++    }
++
++    String readAsset(String name) throws IOException {
++        try (InputStream in = ctx.getAssets().open(ASSETS + "/" + name)) { return new String(readFully(in), StandardCharsets.UTF_8); }
++    }
++
++    void copyAsset(String asset, File out) throws IOException {
++        out.getParentFile().mkdirs();
++        File tmp = new File(out.getPath() + ".tmp");
++        try (InputStream in = ctx.getAssets().open(asset, AssetManager.ACCESS_STREAMING); OutputStream o = new FileOutputStream(tmp)) {
++            copy(in, o);
++        }
++        if (!tmp.renameTo(out)) { out.delete(); if (!tmp.renameTo(out)) throw new IOException("rename " + tmp); }
++    }
++
++    // ---- step: the exe analysis, cached by SHA-256 ----
++    /** The report as JSON; the unwrapped image (if wrapped) is at img. Throws Failure when the exe cannot be used. */
++    public JSONObject analyse(File exe, File img) throws Exception {
++        if (!exe.isFile()) throw new Failure("sekiro.exe is not at " + exe.getPath()
++                + " any more (SD card removed or folder moved). Insert the card or pick sekiro.exe again.");
++        if (!exe.canRead()) throw new Failure("The app cannot read " + exe.getPath() + ": allow access to all files in the phone's settings.");
++        File dir = new File(sekDir, "analysis");
++        dir.mkdirs();
++        String key = exe.getPath() + "|" + exe.length() + "|" + exe.lastModified();
++        String sha = stamp("exe.index").startsWith(key + "=") ? stamp("exe.index").substring(key.length() + 1) : "";
++        File cached = sha.isEmpty() ? null : new File(dir, sha + ".json");
++        JSONObject r = null;
++        if (cached != null && cached.isFile()) {
++            r = new JSONObject(new String(Files.readAllBytes(cached.toPath()), StandardCharsets.UTF_8));
++            boolean needImage = r.optBoolean("wrapped") && !(img.isFile() && !Files.isSymbolicLink(img.toPath())   // a link is a player's file
++                    && (sha + "|v" + SekExe.UNWRAP_VERSION).equals(stamp("image")));
++            if (needImage) r = null;
++        }
++        if (r == null) {
++            progress.step("Reading sekiro.exe", -1);
++            List<SekExe.Pattern> pats = SekExe.parsePatterns(readAsset("patterns.txt"));
++            img.getParentFile().mkdirs();
++            long t0 = System.currentTimeMillis();
++            SekExe.Report rep = SekExe.analyse(exe, img, pats);
++            r = new JSONObject(rep.toJson());
++            SekLog.i("exe analysed in " + (System.currentTimeMillis() - t0) + " ms: " + rep.toJson());
++            if (rep.sha256 != null) {
++                writeText(new File(dir, rep.sha256 + ".json"), r.toString(1));
++                setStamp("exe.index", key + "=" + rep.sha256);
++                if (rep.unwrapOk) setStamp("image", rep.sha256 + "|v" + SekExe.UNWRAP_VERSION);
++            }
++        }
++        String err = r.isNull("error") ? null : r.optString("error", null);
++        if (err != null) {
++            if (!r.optBoolean("pe64")) throw new Failure("This file is not the Windows sekiro.exe (" + err + ").");
++            if (r.optBoolean("wrapped") && !r.optBoolean("unwrapOk"))
++                throw new Failure("This version of sekiro.exe is not supported (" + err + "). Let Steam check the game's files and copy it again.");
++            throw new Failure("sekiro.exe cannot be used: " + err);
++        }
++        SekLog.i("Game build: " + r.optString("productName") + " " + r.optString("fileVersion") + ", sha256 "
++                + r.optString("sha256").substring(0, 16) + (r.optBoolean("wrapped") ? ", SteamStub " + r.optString("stubVariant") + " unwrapped" : ", not wrapped"));
++        JSONArray p = r.optJSONArray("patterns");
++        for (int i = 0; p != null && i < p.length(); i++) {
++            JSONObject h = p.getJSONObject(i);
++            int m = h.optInt("matches");
++            SekLog.i("pattern " + h.optString("name") + ": " + m + (m == 1 ? " match at rva 0x" + Long.toHexString(h.optLong("rva"))
++                    : (m == 0 ? " matches: " : " matches (need 1): ") + "feature '" + h.optString("feature") + "' off"));
++        }
++        return r;
++    }
++
++    // ---- step: the launch folder (links to the game folder + our exe, stub and ini) ----
++    static final String[] OURS = { "steam_api64.dll", "steam_stub.ini", "steam_stub.log" };
++
++    /** Returns the mods found (for the log and the Menu's status list). */
++    /** The name the game runs as in the launch folder, whatever the player's exe is called: the runtime keys the AOT
++     *  library on "sekiro.exe", and the stub's patterns do not care. */
++    public static final String RUN_EXE = "sekiro.exe";
++
++    public List<String> buildLaunchDir(Container c, File exe, JSONObject report) throws Exception {
++        File game = exe.getParentFile(), dst = launchDir(c);
++        String[] names = game.list();
++        if (names == null) throw new Failure("The game folder " + game.getPath() + " cannot be read: allow access to all files in the phone's settings.");
++        Arrays.sort(names);
++        boolean hasData = false;
++        StringBuilder sig = new StringBuilder(exe.getPath()).append('|').append(report.optString("sha256")).append('|');
++        for (String n : names) {
++            File f = new File(game, n);
++            sig.append(n).append(',').append(f.length()).append(',').append(f.lastModified()).append(';');
++            if (n.toLowerCase(Locale.ROOT).matches("data\\d\\.bdt")) hasData = true;
++        }
++        if (!hasData) throw new Failure("The folder " + game.getPath() + " has no Data*.bdt files: pick the sekiro.exe inside the game folder.");
++        List<String> mods = findMods(game, names);
++        String want = sha256(sig.toString().getBytes(StandardCharsets.UTF_8));
++        if (want.equals(stamp("launch." + c.id)) && new File(dst, RUN_EXE).exists()) return mods;
++        progress.step("Linking the game folder", -1);
++        dst.mkdirs();
++        String exeName = RUN_EXE, picked = exe.getName().toLowerCase(Locale.ROOT);
++        // Remove stale links (never follows them: only the link itself goes).
++        String[] old = dst.list();
++        for (int i = 0; old != null && i < old.length; i++) {
++            File f = new File(dst, old[i]);
++            if (Files.isSymbolicLink(f.toPath()) && !Arrays.asList(names).contains(old[i])) f.delete();
++        }
++        for (String n : names) {
++            String low = n.toLowerCase(Locale.ROOT);
++            if (low.equals(exeName) || low.equals(picked) || Arrays.asList(OURS).contains(low)) continue;   // the run exe is ours
++            File link = new File(dst, n);
++            if (Files.isSymbolicLink(link.toPath())) link.delete();
++            else if (link.exists()) { SekLog.w("launch folder: " + n + " is a real file there, left as it is"); continue; }
++            Os.symlink(new File(game, n).getPath(), link.getPath());
++        }
++        // The exe: the unwrapped image is already in place (SekExe wrote it there); an unwrapped exe is linked.
++        File runExe = new File(dst, exeName);
++        if (!report.optBoolean("wrapped")) {
++            if (runExe.exists() || Files.isSymbolicLink(runExe.toPath())) runExe.delete();
++            Os.symlink(exe.getPath(), runExe.getPath());
++        }
++        // Our stub replaces the game's steam_api64.dll (the player's file stays untouched in their folder).
++        Files.copy(new File(driveC(c), "sek/stub/steam_api64.dll").toPath(), new File(dst, "steam_api64.dll").toPath(),
++                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
++        writeStubIni(new File(dst, "steam_stub.ini"));
++        SekLog.i("launch folder " + dst.getPath() + ": " + names.length + " links to " + game.getPath());
++        setStamp("launch." + c.id, want);
++        return mods;
++    }
++
++    /** steam_stub.ini: our keys only where missing, every other key (the Menu's, our scene options) kept. */
++    void writeStubIni(File f) throws IOException {
++        Map<String, String> kv = new LinkedHashMap<>();
++        if (f.isFile()) {
++            for (String line : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).split("\r?\n")) {
++                int e = line.indexOf('=');
++                if (e > 0 && !line.startsWith("[")) kv.put(line.substring(0, e).trim(), line.substring(e + 1).trim());
++            }
++        }
++        kv.putIfAbsent("language", stubLanguage());
++        if (isRelease(ctx)) kv.put("log", "0");   // a release (assets/sek/release.txt): the stub's log off (applyEnv: at every start)
++        else kv.putIfAbsent("log", "1");
++        StringBuilder b = new StringBuilder("[stub]\r\n");
++        for (Map.Entry<String, String> e : kv.entrySet()) b.append(e.getKey()).append('=').append(e.getValue()).append("\r\n");
++        writeText(f, b.toString());
++    }
++
++    /** A release build (sek_app_build.sh SEK_VERSION: assets/sek/release.txt): no diagnostics on by default. */
++    static boolean isRelease(Context ctx) {
++        try (InputStream in = ctx.getAssets().open("sek/release.txt")) { return true; } catch (IOException e) { return false; }
++    }
++
++    /** The phone's language as Steam names it (the game offers these). */
++    static String stubLanguage() {
++        String l = Locale.getDefault().getLanguage(), c = Locale.getDefault().getCountry();
++        switch (l) {
++            case "fr": return "french"; case "de": return "german"; case "it": return "italian"; case "es": return "spanish";
++            case "pt": return "brazilian"; case "ru": return "russian"; case "pl": return "polish"; case "ja": return "japanese";
++            case "ko": return "koreana"; case "th": return "thai";
++            case "zh": return ("TW".equals(c) || "HK".equals(c)) ? "tchinese" : "schinese";
++            default: return "english";
++        }
++    }
++
++    static List<String> findMods(File game, String[] names) {
++        List<String> mods = new ArrayList<>();
++        for (String n : names) {
++            String low = n.toLowerCase(Locale.ROOT);
++            for (String b : BUILTIN_DLL_MODS) if (low.equals(b + ".dll")) mods.add("dll:" + b);
++            if (low.equals("modengine.ini") || low.equals("config_sekiro.toml")) mods.add("modengine:" + n);
++            if (low.equals("mods") && new File(game, n).isDirectory()) mods.add("folder:" + n);
++            if (new File(game, n).isDirectory() && Arrays.asList("chr", "parts", "param", "event", "map", "msg", "mtd", "obj",
++                    "script", "sfx", "shader", "action", "menu", "font", "other", "facegen", "cutscene").contains(low))
++                mods.add("loose:" + n);
++        }
++        return mods;
++    }
++
++    // ---- step: the AOT unit library the player provides (never in the APK: it is derived from the game's code) ----
++    /** Returns the library's Windows path for SEK_AOT_LIB, or null (JIT only). */
++    public String importAot(Container c, File game) throws Exception {
++        File src = null;
++        for (String cand : new String[]{ "libsekaot.so", "sekiro_aot/libsekaot.so" }) {
++            File f = new File(game, cand);
++            if (f.isFile()) { src = f; break; }
++        }
++        File dst = new File(driveC(c), "sek/libsekaot.so");
++        if (src == null) {
++            if (!dst.isFile()) { SekLog.i("AOT: no libsekaot.so in the game folder: the JIT runs everything"); return null; }
++            SekLog.i("AOT: using the library imported earlier (" + dst.length() + " bytes)");
++            return "C:\\sek\\libsekaot.so";
++        }
++        String want = src.getPath() + "|" + src.length() + "|" + src.lastModified();
++        if (!(want.equals(stamp("aot." + c.id)) && dst.isFile())) {
++            progress.step("Importing the AOT library (" + (src.length() >> 20) + " MB)", -1);
++            File tmp = new File(dst.getPath() + ".tmp");
++            try (InputStream in = new FileInputStream(src); OutputStream o = new FileOutputStream(tmp)) { copy(in, o); }
++            if (!tmp.renameTo(dst)) throw new IOException("rename " + tmp);
++            SekLog.i("AOT: imported " + src.getPath() + " (" + src.length() + " bytes, sha256 " + sha256(dst).substring(0, 16) + ")");
++            setStamp("aot." + c.id, want);
++        }
++        return "C:\\sek\\libsekaot.so";
++    }
++
++    // ---- step: the container's environment for a play run ----
++    /** The switches this flow owns; every other variable in the container's environment stays (bench switches such as
++     *  SEK_AOT_LOG, SEK_FRAMELOG or SEK_PAD that device scripts set are left as they are). */
++    static final String[] OWN_PREFIXES = { "SEK_FEX=", "SEK_DXVK=", "SEK_AOT_LIB=", "SEK_AOT_STATUS=", "WINEDLLOVERRIDES=",
++            "MESA_SHADER_CACHE_DIR=", "MESA_SHADER_CACHE_MAX_SIZE=", "MESA_SHADER_CACHE_DISABLE=" };
++
++    public void applyEnv(Container c, String aotLib, List<String> mods) {
++        List<String> env = new ArrayList<>();
++        // SEK_DXVK=0 set by a test script keeps the container's own DXVK (a stock-vs-ours check); anything else means ours.
++        boolean stockDxvk = (" " + c.getEnvVars() + " ").contains(" SEK_DXVK=0 ");
++        for (String e : c.getEnvVars().split(" ")) {
++            if (e.isEmpty()) continue;
++            boolean ours = false;
++            for (String p : OWN_PREFIXES) if (e.startsWith(p)) ours = true;
++            if (!ours) env.add(e);
++        }
++        env.add("SEK_FEX=1");
++        // Mesa's on-disk shader cache (Turnip; the system driver keeps its own): in the app's files, not the image filesystem's
++        // home (an app update may reinstall that), 1 GB; it matters most on 6xx, where DXVK's pipeline library is off.
++        File mc = new File(SekPaths.dataDir(ctx), "mesa_cache");
++        if (!mc.isDirectory()) {
++            File old = new File(c.getRootDir(), ".cache");   // the cache Winlator's default HOME gave it so far: moved once
++            mc.mkdirs();
++            for (String n : new String[]{ "mesa_shader_cache", "mesa_shader_cache_db" }) {
++                File o = new File(old, n);
++                if (o.isDirectory() && o.renameTo(new File(mc, n))) SekLog.i("shader cache: moved " + o + " into " + mc);
++            }
++        }
++        env.add("MESA_SHADER_CACHE_DISABLE=false");
++        env.add("MESA_SHADER_CACHE_DIR=" + mc.getPath());
++        env.add("MESA_SHADER_CACHE_MAX_SIZE=1G");
++        env.add(stockDxvk ? "SEK_DXVK=0" : "SEK_DXVK=1");
++        if (aotLib != null) env.add("SEK_AOT_LIB=" + aotLib);
++        // the runtime's load summary (library used or refused, per-function check counts) at full speed: files/.../drive_c/sek/aot_status.txt
++        if (aotLib != null) env.add("SEK_AOT_STATUS=C:\\sek\\aot_status.txt");
++        StringBuilder ov = new StringBuilder();
++        for (String m : mods) if (m.startsWith("dll:")) ov.append(ov.length() > 0 ? ";" : "").append(m.substring(4)).append("=n,b");
++        if (ov.length() > 0) env.add("WINEDLLOVERRIDES=" + ov);
++        if (isRelease(ctx)) {   // a release: the stub's log off at every start (the launch folder, and so writeStubIni, is stamp-gated)
++            File ini = new File(launchDir(c), "steam_stub.ini");
++            try { if (ini.isFile()) writeStubIni(ini); } catch (IOException e) { SekLog.w("steam_stub.ini: " + e); }
++        }
++        int gpu = adrenoClass();
++        applyGpuDriver(c, gpu);
++        if (!env.contains("SEK_DXVK_AUTO=0")) {   // SEK_DXVK_AUTO=0: tests set DXVK_CONFIG and TU_DEBUG themselves
++            boolean adreno6 = gpu == 6;
++            mergeDxvkConfig(env, gpuDxvkOptions(adreno6));
++            mergeTuDebug(env, adreno6 ? Arrays.asList("noubwc", "syncdraw") : new ArrayList<>());
++        }
++        c.setEnvVars(String.join(" ", env));
++        c.saveData();
++        SekLog.i("container " + c.id + " env: " + c.getEnvVars());
++        if (!mods.isEmpty()) SekLog.i("mods: " + mods);
++        for (String m : mods) if (m.equals("dll:d3d11") || m.equals("dll:dxgi"))
++            SekLog.w("mods: " + m.substring(4) + ".dll in the game folder replaces the port's DXVK");
++    }
++
++    /** The DXVK options this flow manages: set or removed at every launch by gpuDxvkOptions; other DXVK_CONFIG keys stay. */
++    static final String[] DXVK_KEYS = { "dxvk.enableGraphicsPipelineLibrary" };
++
++    /** The Adreno generation by the GPU's name: 6, 7, 8, or 0 (not an Adreno). Logged with the rules it brings. */
++    int adrenoClass() {
++        String r = null;
++        try { r = com.winlator.cmod.core.GPUInformation.getRenderer(null, ctx); } catch (Throwable t) { SekLog.w("GPU name: " + t); }
++        if (r == null) r = "";
++        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Adreno \\(TM\\) ([678])\\d\\d").matcher(r);
++        int g = m.find() ? m.group(1).charAt(0) - '0' : 0;
++        SekLog.i("GPU \"" + r + "\": " + (g == 6 ? "Adreno 6xx rule (GPL off, TU_DEBUG noubwc,syncdraw)"
++                : g == 7 ? "Adreno 7xx: no GPU rule" : g == 8 ? "Adreno 8xx: GEN8 Turnip" : "not an Adreno: the phone's own Vulkan driver"));
++        return g;
++    }
++
++    /** The GPU driver by family (2026-12-14: a working one on any phone, chosen by itself):
++     *  Adreno 6xx/7xx: Turnip 27.0.0 (Winlator's bundled adrenotools driver); Adreno 8xx: Turnip Gen8 V39-Patched (assets/sek/drivers/,
++     *  sek_app_assets.sh: another port's 8xx driver, the one that held on a test phone; Turnip 27.0.0 has no A8xx support);
++     *  anything else (Mali, PowerVR, Xclipse): "System", the phone's own Vulkan driver through Winlator's wrapper (untested: no
++     *  such device). Settings key gpu.driver (a Menu row may set it): "auto" (default) or a driver id, which then wins. */
++    static final String GEN8_DRIVER = "turnip-gen8-v39p", ADRENO_DRIVER = "turnip27.0.0", SYSTEM_DRIVER = "System";
++
++    void applyGpuDriver(Container c, int adreno) {
++        String want = adreno == 8 ? GEN8_DRIVER : adreno == 6 || adreno == 7 ? ADRENO_DRIVER : SYSTEM_DRIVER;
++        String pick = SekSettings.get(ctx, "gpu.driver", "auto");
++        if (!"auto".equals(pick) && !pick.isEmpty()) { SekLog.i("GPU driver: " + pick + " (chosen in the settings; auto would be " + want + ")"); want = pick; }
++        if (GEN8_DRIVER.equals(want)) {
++            try {
++                File dir = new File(new com.winlator.cmod.contents.AdrenotoolsManager(ctx).getDriverPath(GEN8_DRIVER));
++                dir.mkdirs();
++                for (String f : new String[]{ "meta.json", "libvulkan_freedreno.so", "NOTICE.txt" }) {
++                    File dst = new File(dir, f);
++                    try (InputStream in = ctx.getAssets().open("sek/drivers/" + GEN8_DRIVER + "/" + f)) {
++                        byte[] b = readFully(in);
++                        if (dst.length() != b.length) { writeBytes(dst, b); SekLog.i("GPU driver: installed " + GEN8_DRIVER + "/" + f + " (" + b.length + " bytes)"); }
++                    }
++                }
++            } catch (Exception e) { SekLog.e("GPU driver " + GEN8_DRIVER + " not installed: the phone's own driver instead", e); want = SYSTEM_DRIVER; }
++        }
++        java.util.HashMap<String, String> cfg = com.winlator.cmod.contentdialog.GraphicsDriverConfigDialog.parseGraphicsDriverConfig(c.getGraphicsDriverConfig());
++        String was = cfg.get("version");
++        SekLog.i("GPU driver: " + want + (want.equals(was) ? "" : " (was " + was + ")"));
++        if (want.equals(was)) return;
++        cfg.put("version", want);
++        c.setGraphicsDriverConfig(com.winlator.cmod.contentdialog.GraphicsDriverConfigDialog.toGraphicsDriverConfig(cfg));
++    }
++
++    static void writeBytes(File f, byte[] b) throws IOException {
++        File tmp = new File(f.getPath() + ".tmp");
++        try (OutputStream o = new FileOutputStream(tmp)) { o.write(b); }
++        if (!tmp.renameTo(f)) { f.delete(); if (!tmp.renameTo(f)) throw new IOException("rename " + f); }
++    }
++
++    /** DXVK options by GPU capability, not by phone. Adreno 6xx: DXVK's graphics pipeline library off; with it on, the S10
++     *  (Adreno 640) loses the Vulkan device right after the title (2026-12-14). */
++    static Map<String, String> gpuDxvkOptions(boolean adreno6) {
++        Map<String, String> o = new LinkedHashMap<>();
++        if (adreno6) o.put("dxvk.enableGraphicsPipelineLibrary", "False");
++        return o;
++    }
++
++    /** The Turnip debug flags this flow manages: set or removed at every launch; the container's other flags stay. Adreno 6xx:
++     *  noubwc (no compressed UBWC images). 2026-12-14: without it 0 of 9 S10 runs survive the Continue load, with it
++     *  6 of 6 reach the world. syncdraw (each draw waits for the GPU): without it the S10 lost the device ~20 s into moving
++     *  play every time, with it every moving run survived, at ~2 % fps (2026-12-14). */
++    static final String[] TU_FLAGS = { "noubwc", "syncdraw" };
++
++    /** Puts our flags into TU_DEBUG (comma-separated): each managed flag is added or removed; other flags keep their order. */
++    static void mergeTuDebug(List<String> env, List<String> ours) {
++        List<String> flags = new ArrayList<>();
++        for (int i = env.size() - 1; i >= 0; i--) {
++            if (!env.get(i).startsWith("TU_DEBUG=")) continue;
++            List<String> f = new ArrayList<>(Arrays.asList(env.remove(i).substring("TU_DEBUG=".length()).split(",")));
++            f.addAll(flags); flags = f;
++        }
++        flags.removeIf(f -> f.trim().isEmpty() || Arrays.asList(TU_FLAGS).contains(f.trim()));
++        for (String o : ours) if (!flags.contains(o)) flags.add(o);
++        if (!flags.isEmpty()) env.add("TU_DEBUG=" + String.join(",", flags));
++    }
++
++    /** Puts our keys into DXVK_CONFIG ("key=value;key=value"): each managed key is set as given or removed; other keys stay. */
++    static void mergeDxvkConfig(List<String> env, Map<String, String> ours) {
++        Map<String, String> cfg = new LinkedHashMap<>();
++        for (int i = env.size() - 1; i >= 0; i--) {
++            if (!env.get(i).startsWith("DXVK_CONFIG=")) continue;
++            for (String kv : env.remove(i).substring("DXVK_CONFIG=".length()).split(";")) {
++                int eq = kv.indexOf('=');
++                if (eq > 0) cfg.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
++            }
++        }
++        for (String k : DXVK_KEYS) cfg.remove(k);
++        cfg.putAll(ours);
++        if (cfg.isEmpty()) return;
++        StringBuilder sb = new StringBuilder("DXVK_CONFIG=");
++        for (Map.Entry<String, String> e : cfg.entrySet()) sb.append(sb.length() > 12 ? ";" : "").append(e.getKey()).append('=').append(e.getValue());
++        env.add(sb.toString());
++    }
++
++    /** The game's first GraphicsConfig.xml when it has none (the player's own settings are never overwritten). */
++    public void firstGraphicsConfig(Container c, int w, int h) throws IOException {
++        File f = new File(driveC(c), "users/xuser/AppData/Roaming/Sekiro/GraphicsConfig.xml");
++        if (f.isFile()) return;
++        String[] keys = { "TextureQuality", "Antialiasing", "SSAO", "DepthOfField", "MotionBlur", "ShadowQuality", "LightingQuality",
++                "EffectsQuality", "ReflectionQuality", "WaterSurfaceQuality", "ShadeQuality", "LodQuality", "VolumetricEffectQuality" };
++        StringBuilder x = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-16\" ?>\r\n<config><ScreenMode>FULLSCREEN</ScreenMode>\r\n");
++        x.append("<Resolution-WindowScreenWidth>").append(w).append("</Resolution-WindowScreenWidth>\r\n");
++        x.append("<Resolution-WindowScreenHeight>").append(h).append("</Resolution-WindowScreenHeight>\r\n");
++        x.append("<Resolution-FullScreenWidth>").append(w).append("</Resolution-FullScreenWidth>\r\n");
++        x.append("<Resolution-FullScreenHeight>").append(h).append("</Resolution-FullScreenHeight>\r\n");
++        x.append("<Auto-detectBestRenderingSettings>OFF</Auto-detectBestRenderingSettings>\r\n<QualitySetting>LOW</QualitySetting>\r\n");
++        for (String k : keys) x.append('<').append(k).append('>').append(k.equals("Antialiasing") ? "OFF" : "LOW").append("</").append(k).append(">\r\n");
++        x.append("</config>\r\n");
++        f.getParentFile().mkdirs();
++        byte[] body = x.toString().getBytes(StandardCharsets.UTF_16LE);
++        try (FileOutputStream o = new FileOutputStream(f)) { o.write(new byte[]{ (byte) 0xff, (byte) 0xfe }); o.write(body); }
++        SekLog.i("GraphicsConfig.xml written: " + w + "x" + h + " LOW (none was there)");
++    }
++
++    /** The .desktop entry the display activity starts (the same form as the app's own "Run"); hideCursor=1: a pad game shows no cursor. */
++    public File writeShortcut(Container c, File exe) throws IOException {
++        File runExe = new File(launchDir(c), RUN_EXE);
++        File f = new File(sekDir, "sek_run.desktop");
++        writeText(f, "[Desktop Entry]\nName=Sekiro\nExec=env WINEPREFIX=\"" + new File(c.getRootDir(), ".wine").getPath()
++                + "\" wine \"" + runExe.getPath() + "\"\nType=Application\n\n[Extra Data]\ncontainer_id=" + c.id + "\nhideCursor=1\n");
++        return f;
++    }
++
++    // ---- helpers ----
++    static byte[] readFully(InputStream in) throws IOException {
++        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
++        copy(in, b);
++        return b.toByteArray();
++    }
++
++    static void copy(InputStream in, OutputStream o) throws IOException {
++        byte[] buf = new byte[1 << 20];
++        int n;
++        while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
++    }
++
++    static String sha256(byte[] a) throws Exception { return SekExe.sha256(a); }
++
++    static String sha256(File f) throws Exception {
++        MessageDigest md = MessageDigest.getInstance("SHA-256");
++        try (InputStream in = new FileInputStream(f)) {
++            byte[] buf = new byte[1 << 20];
++            int n;
++            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
++        }
++        StringBuilder b = new StringBuilder();
++        for (byte x : md.digest()) b.append(String.format("%02x", x));
++        return b.toString();
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetupService.java b/app/src/main/java/com/sekirorecomp/app/SekSetupService.java
+new file mode 100644
+index 0000000..4229b8d
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetupService.java
+@@ -0,0 +1,69 @@
++package com.sekirorecomp.app;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Build;
++import android.os.IBinder;
++import android.os.PowerManager;
++
++/**
++ * Sekiro port: keeps the process in the foreground (notification with the current step, partial wake lock) while
++ * SekSetup's one-time work runs, so leaving the app mid-setup does not kill it. The work itself runs in SekLauncherActivity's
++ * worker; this service only holds the process up and shows the progress.
++ */
++public class SekSetupService extends Service {
++    static final String CH = "sek_setup";
++    static final int ID = 4107;
++    PowerManager.WakeLock wl;
++
++    public static void start(Context ctx, String what) {
++        Intent i = new Intent(ctx, SekSetupService.class).putExtra("what", what).putExtra("pct", -1);
++        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
++    }
++
++    public static void update(Context ctx, String what, int pct) {
++        NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
++        if (nm != null) nm.notify(ID, build(ctx, what, pct));
++    }
++
++    public static void stop(Context ctx) { ctx.stopService(new Intent(ctx, SekSetupService.class)); }
++
++    static Notification build(Context ctx, String what, int pct) {
++        Notification.Builder b;
++        if (Build.VERSION.SDK_INT >= 26) {
++            NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
++            if (nm != null && nm.getNotificationChannel(CH) == null)
++                nm.createNotificationChannel(new NotificationChannel(CH, "Setup", NotificationManager.IMPORTANCE_LOW));
++            b = new Notification.Builder(ctx, CH);
++        } else b = new Notification.Builder(ctx);
++        b.setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("Sekiro Recomp").setContentText(what).setOngoing(true);
++        b.setProgress(100, Math.max(pct, 0), pct < 0);
++        return b.build();
++    }
++
++    @Override
++    public int onStartCommand(Intent i, int flags, int startId) {
++        String what = i != null ? i.getStringExtra("what") : "Getting Sekiro ready";
++        startForeground(ID, build(this, what != null ? what : "", -1));
++        if (wl == null) {
++            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
++            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sekiro:setup");
++            wl.acquire(30 * 60 * 1000L);   // released in onDestroy; the timeout only guards a lost stop
++        }
++        return START_NOT_STICKY;
++    }
++
++    @Override
++    public void onDestroy() {
++        if (wl != null && wl.isHeld()) wl.release();
++        stopForeground(true);
++        super.onDestroy();
++    }
++
++    @Override
++    public IBinder onBind(Intent intent) { return null; }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekStatus.java b/app/src/main/java/com/sekirorecomp/app/SekStatus.java
+new file mode 100644
+index 0000000..c2b5661
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekStatus.java
+@@ -0,0 +1,77 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.io.File;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Sekiro port: what the Menu shows about this exe, written at every start:
++ * - files/sek/exe_analysis.ini (our format, key=value): build=, sha256=, wrapped=0|1, feature.<name>=found|missing,
++ *   aot_lib=, mods= (comma list). A feature is "found" only when every pattern it needs matched exactly once; a missing one
++ *   switches off only that feature (the Menu greys its row: "Not found in this game build").
++ * - files/sek/status.json: build, sha256, wrapped, features[] {name, ok, note}, patterns[] (per pattern), mods[], aot.
++ * Feature names are the steam_stub.ini keys they gate (patterns.txt, second column).
++ */
++public final class SekStatus {
++    private SekStatus() {}
++
++    public static File file(Context ctx) { return new File(SekPaths.dataDir(ctx), "status.json"); }
++    public static File ini(Context ctx) { return new File(SekPaths.dataDir(ctx), "exe_analysis.ini"); }
++
++    static void write(Context ctx, JSONObject rep, List<String> mods, String aot) {
++        try {
++            JSONObject s = new JSONObject();
++            String build = rep.optString("productName") + " " + rep.optString("fileVersion");
++            s.put("build", build);
++            s.put("sha256", rep.optString("sha256"));
++            s.put("wrapped", rep.optBoolean("wrapped"));
++            Map<String, Boolean> features = new LinkedHashMap<>();
++            JSONArray f = new JSONArray();
++            JSONArray p = rep.optJSONArray("patterns");
++            for (int i = 0; p != null && i < p.length(); i++) {
++                JSONObject h = p.getJSONObject(i), o = new JSONObject();
++                int m = h.optInt("matches");
++                String feat = h.optString("feature");
++                o.put("feature", feat);
++                o.put("pattern", h.optString("name"));
++                o.put("ok", m == 1);
++                o.put("note", m == 1 ? "found" : m == 0 ? "pattern not found in this exe: off" : m + " matches (needs exactly 1): off");
++                f.put(o);
++                features.put(feat, (features.containsKey(feat) ? features.get(feat) : true) && m == 1);
++            }
++            s.put("patterns", f);
++            JSONArray fa = new JSONArray();   // per feature (we read features[].name / ok / note)
++            for (Map.Entry<String, Boolean> e : features.entrySet()) {
++                JSONObject o = new JSONObject();
++                o.put("name", e.getKey());
++                o.put("ok", e.getValue());
++                o.put("note", e.getValue() ? "found" : "not found in this game build: off");
++                fa.put(o);
++            }
++            s.put("features", fa);
++            s.put("mods", new JSONArray(mods));
++            s.put("aot", aot == null ? JSONObject.NULL : aot);
++            SekSetup.writeText(file(ctx), s.toString(1));
++
++            StringBuilder b = new StringBuilder();
++            b.append("build=").append(build).append('\n');
++            b.append("sha256=").append(rep.optString("sha256")).append('\n');
++            b.append("wrapped=").append(rep.optBoolean("wrapped") ? 1 : 0).append('\n');
++            for (Map.Entry<String, Boolean> e : features.entrySet())
++                b.append("feature.").append(e.getKey()).append('=').append(e.getValue() ? "found" : "missing").append('\n');
++            b.append("aot_lib=").append(aot == null ? "" : aot).append('\n');
++            b.append("mods=").append(String.join(",", mods)).append('\n');
++            SekSetup.writeText(ini(ctx), b.toString());
++            for (Map.Entry<String, Boolean> e : features.entrySet())
++                if (!e.getValue()) SekLog.w("feature " + e.getKey() + ": not found in this game build, off");
++        } catch (Exception e) {
++            SekLog.e("status not written", e);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 3858b53..6760452 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1179,6 +1179,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
+             container.putExtra("dxwrapper", dxwrapper);
+             containerDataChanged = true;
+         }
++        // Sekiro port: our ARM64EC DXVK over the container's when its environment has SEK_DXVK=1.
++        com.sekirorecomp.app.SekLaunch.applyDxvk(container, new File(container.getRootDir(), ".wine/drive_c/windows"));
+ 
+         String wincomponents = shortcut != null ? shortcut.getExtra("wincomponents", container.getWinComponents())
+                 : container.getWinComponents();

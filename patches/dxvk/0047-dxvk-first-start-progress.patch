@@ -1,0 +1,139 @@
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index 1882e7f..95102c6 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -25,6 +25,7 @@ namespace dxvk {
+ 
+     m_tasksTotal += 1;
+ 
++    m_libsTotal += 1;
+     m_buckets[uint32_t(priority)].queue.emplace(library);
+     notifyWorkers(priority);
+   }
+@@ -182,6 +183,7 @@ namespace dxvk {
+ 
+       if (entry.pipelineLibrary) {
+         entry.pipelineLibrary->compilePipeline();
++        m_libsDone.fetch_add(1u, std::memory_order_release);
+       } else if (entry.prebuild) {
+         try {
+           entry.graphicsPipeline->prebuildPipeline(entry.graphicsState);
+diff --git a/src/dxvk/dxvk_pipemanager.h b/src/dxvk/dxvk_pipemanager.h
+index 0214920..8839bed 100644
+--- a/src/dxvk/dxvk_pipemanager.h
++++ b/src/dxvk/dxvk_pipemanager.h
+@@ -117,6 +117,12 @@ namespace dxvk {
+     /// Sekiro port (0040): the log and recorder, for the workers' thread names
+     void setPipeList(DxvkSekPipeList* list) { m_list = list; }
+ 
++    /// Sekiro port (0047): shader libraries done and queued since the start
++    std::pair<uint32_t, uint32_t> libraryProgress() const {
++      uint32_t done = m_libsDone.load(std::memory_order_acquire);
++      return { done, m_libsTotal.load(std::memory_order_relaxed) };
++    }
++
+   private:
+ 
+     struct PipelineEntry {
+@@ -143,6 +149,8 @@ namespace dxvk {
+ 
+     DxvkDevice*                       m_device;
+     DxvkSekPipeList*                  m_list = nullptr;
++    std::atomic<uint32_t>             m_libsTotal = { 0u };
++    std::atomic<uint32_t>             m_libsDone  = { 0u };
+ 
+     std::atomic<uint64_t>             m_tasksTotal     = { 0ull };
+     std::atomic<uint64_t>             m_tasksCompleted = { 0ull };
+@@ -296,6 +304,9 @@ namespace dxvk {
+     /// Sekiro port (0040): pipeline log, record and prebuild
+     DxvkSekPipeList& pipeList() { return m_pipeList; }
+ 
++    /// Sekiro port (0047)
++    std::pair<uint32_t, uint32_t> libraryProgress() const { return m_workers.libraryProgress(); }
++
+     void prebuildGraphicsPipeline(
+       const DxvkGraphicsPipelineShaders&    shaders,
+       const DxvkGraphicsPipelineStateInfo&  state) {
+diff --git a/src/dxvk/dxvk_sek_pipelist.cpp b/src/dxvk/dxvk_sek_pipelist.cpp
+index d11252a..d9fca90 100755
+--- a/src/dxvk/dxvk_sek_pipelist.cpp
++++ b/src/dxvk/dxvk_sek_pipelist.cpp
+@@ -20,7 +20,7 @@ namespace dxvk {
+     m_statusPath    = env::getEnvVar("DXVK_SEK_PIPE_STATUS");
+     m_lazyLib       = env::getEnvVar("DXVK_SEK_PIPE_LAZYLIB") == "1";
+     m_logging       = !m_logPath.empty();
+-    m_active        = !m_recordPath.empty() || !m_prebuildPaths.empty();
++    m_active        = !m_recordPath.empty() || !m_prebuildPaths.empty() || !m_statusPath.empty();
+ 
+     m_guardPath     = env::getEnvVar("DXVK_SEK_PIPE_GUARD");
+ 
+@@ -202,8 +202,15 @@ namespace dxvk {
+     if (m_logging)
+       log('S', time(), str::format(uint32_t(shader->info().stage), " ", shader->getShaderKey().sha1().toString().substr(0, 8)));
+ 
+-    if (m_prebuildPaths.empty())
++    if (m_prebuildPaths.empty()) {
++      // Status alone: the thread that writes it still has to run
++      if (!m_statusPath.empty()) {
++        std::lock_guard lock(m_lock);
++        this->startLocked();
++      }
++
+       return;
++    }
+ 
+     Entry e;
+     setShader(e, shader);
+@@ -506,7 +513,7 @@ namespace dxvk {
+     env::setThreadName("sek-pipelist");
+ 
+     auto lastWrite = dxvk::high_resolution_clock::now();
+-    uint32_t lastDone = ~0u;
++    std::array<uint32_t, 5> lastStatus = { };
+     bool paused = false;
+     bool playing = false;
+     bool allowed = true;
+@@ -585,15 +592,16 @@ namespace dxvk {
+         if (!recorded.empty())
+           this->writeRecorded(recorded);
+ 
+-        uint32_t done = m_done.load();
++        auto libs = m_manager->libraryProgress();
++        std::array<uint32_t, 5> status = {{ m_done.load(), m_queued, uint32_t(m_list.size()), libs.first, libs.second }};
+ 
+-        if (!m_statusPath.empty() && !m_list.empty() && done != lastDone) {
++        if (!m_statusPath.empty() && status != lastStatus) {
+           if (FILE* f = std::fopen(m_statusPath.c_str(), "wb")) {
+-            std::fprintf(f, "%u %u %u\n", done, m_queued, uint32_t(m_list.size()));
++            std::fprintf(f, "%u %u %u %u %u\n", status[0], status[1], status[2], status[3], status[4]);
+             std::fclose(f);
+           }
+ 
+-          lastDone = done;
++          lastStatus = status;
+         }
+       }
+ 
+diff --git a/src/dxvk/dxvk_sek_pipelist.h b/src/dxvk/dxvk_sek_pipelist.h
+index 9e6d3ed..63295ab 100755
+--- a/src/dxvk/dxvk_sek_pipelist.h
++++ b/src/dxvk/dxvk_sek_pipelist.h
+@@ -37,7 +37,8 @@ namespace dxvk {
+    *   DXVK_SEK_PIPE_LOG=<file>        one line per frame, shader, compile and draw-time miss (diagnostic)
+    *   DXVK_SEK_PIPE_RECORD=<file>     append pipelines that no loaded list holds
+    *   DXVK_SEK_PIPE_PREBUILD=<a;b>    lists to compile (the record file may be one of them)
+-   *   DXVK_SEK_PIPE_STATUS=<file>     "<done> <queued> <listed>", rewritten once a second while it changes
++   *   DXVK_SEK_PIPE_STATUS=<file>     "<done> <queued> <listed> <libs done> <libs queued>", rewritten once a second while it
++   *                                   changes; the last two count shader libraries (0047; 0 0 without the pipeline library)
+    *   DXVK_SEK_PIPE_MINFREE=<MB>      pause the prebuild below this much free memory (default 700)
+    *   DXVK_SEK_PIPE_THREADS=<n>       pipelines compiled at the same time (default: half the CPUs, at most 4)
+    *   DXVK_SEK_PIPE_PLAYDRAWS=<n>     frames with at least this many draws are play: no compiling (default 150, 0 = never pause)
+@@ -122,7 +123,7 @@ namespace dxvk {
+     uint32_t                  m_threads  = 1u;
+     uint32_t                  m_playDraws = 0u;
+     bool                      m_logging  = false;
+-    bool                      m_active   = false;   ///< record or prebuild
++    bool                      m_active   = false;   ///< record, prebuild or status
+     bool                      m_lazyLib  = false;
+ 
+     dxvk::mutex               m_lock;

@@ -1,0 +1,208 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 227745b..779594b 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -138,6 +138,7 @@
+ 
+         <activity
+             android:name="com.winlator.cmod.XServerDisplayActivity"
++            android:hardwareAccelerated="false"
+             android:theme="@style/AppThemeFullscreen"
+             android:launchMode="singleTask"
+             android:supportsPictureInPicture="true"
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLaunch.java b/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
+index 15cc6ee..34b293a 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLaunch.java
+@@ -31,4 +31,31 @@ public final class SekLaunch {
+         }
+         Log.i(SekLog.TAG, "SEK_DXVK=1: our DXVK in system32 (" + dlls.length + " DLLs, " + n + " copied)");
+     }
++
++    /** The folder the game runs from: the shortcut's exe folder (a unix path, or a DOS path under the prefix's drive_c);
++     *  else C:\sek\game when the app has set it up; else /storage/emulated/0/Games/Sekiro (the device scripts' place). */
++    public static File launchDir(String shortcutPath, File driveC) {
++        if (shortcutPath != null) {
++            String p = shortcutPath.replace("\"", "");
++            File d = null;
++            if (p.startsWith("/")) d = new File(p).getParentFile();
++            else if (driveC != null && p.length() > 3 && (p.startsWith("C:\\") || p.startsWith("c:\\")))
++                d = new File(driveC, p.substring(3).replace('\\', '/')).getParentFile();
++            if (d != null && d.isDirectory()) return d;
++        }
++        File l = driveC != null ? new File(driveC, "sek/game") : null;
++        if (l != null && l.isDirectory()) return l;
++        File g = new File("/storage/emulated/0/Games/Sekiro");
++        return g.isDirectory() ? g : null;
++    }
++
++    /** The player's game folder (read-only): the picked exe's folder when the app's launch folder runs, else the launch folder. */
++    public static File gameDir(android.content.Context ctx, File launchDir) {
++        String exe = SekSettings.get(ctx, SekSettings.EXE_PATH, "");
++        if (launchDir != null && launchDir.getPath().endsWith("/drive_c/sek/game") && !exe.isEmpty()) {
++            File d = new File(exe).getParentFile();
++            if (d != null && d.isDirectory()) return d;
++        }
++        return launchDir;
++    }
+ }
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 6760452..5c32345 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -172,6 +172,45 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     private FrameRating classicHud = null;
+     private WinlatorHUD modernHud = null;
+     private boolean graphicsControlsReady;
++    // Sekiro port: the in-game Menu (com.sekirorecomp.menu; hooks patch 0006).
++    private com.sekirorecomp.menu.SekMenu sekMenu;
++    private boolean sekPaused, sekRestart;
++    private Boolean sekFps;   // the Menu's FPS counter: null = Winlator's own HUD setting
++
++    /** Applies the Menu's FPS counter through Winlator's classic HUD, not saved into the shortcut; a call made before the
++     *  renderer exists waits for the HUD setup. */
++    private void sekApplyFps() {
++        if (sekFps == null || xServerView == null) return;
++        if (sekFps) enableHudLazily(1);
++        else { if (classicHud != null) classicHud.disableByUser(false); if (modernHud != null) modernHud.disableByUser(false); }
++    }
++
++    private com.sekirorecomp.menu.SekMenu.Host sekMenuHost() {
++        return new com.sekirorecomp.menu.SekMenu.Host() {
++            @Override public void setPaused(boolean paused) {
++                if (paused == sekPaused) return;
++                sekPaused = paused;
++                if (paused) ProcessHelper.pauseAllWineProcesses(); else ProcessHelper.resumeAllWineProcesses();
++            }
++            @Override public boolean isPaused() { return sekPaused; }
++            @Override public void releaseInput() { if (winHandler != null) winHandler.sekReleaseAll(); }
++            @Override public void restartGame() { if (sekPaused) setPaused(false); sekRestart = true; exit(); }
++            @Override public void quitApp() { if (sekPaused) setPaused(false); exit(); }
++            @Override public void openDrawer() { if (drawerLayout != null) drawerLayout.openDrawer(GravityCompat.START); }
++            @Override public File gameDir() { return com.sekirorecomp.app.SekLaunch.gameDir(XServerDisplayActivity.this, sekLaunchDir()); }
++            @Override public File prefixDriveC() { return imageFs != null ? new File(imageFs.getRootDir(), "home/xuser/.wine/drive_c") : null; }
++            @Override public boolean gameRunning() { return environment != null && !exiting.get(); }
++            @Override public File launchDir() { return sekLaunchDir(); }
++            @Override public void setFpsCounter(boolean on) { sekFps = on; runOnUiThread(XServerDisplayActivity.this::sekApplyFps); }
++        };
++    }
++
++    /** The folder the game runs from (steam_stub.ini lives there): the running shortcut's exe folder (the app's C:\sek\game,
++     *  or the game folder when a device script starts the exe in place). */
++    private File sekLaunchDir() {
++        return com.sekirorecomp.app.SekLaunch.launchDir(shortcut != null ? shortcut.path : null,
++                imageFs != null ? new File(imageFs.getRootDir(), "home/xuser/.wine/drive_c") : null);
++    }
+     private Runnable editInputControlsCallback;
+     private Shortcut shortcut;
+     private String graphicsDriver = Container.DEFAULT_GRAPHICS_DRIVER;
+@@ -323,8 +362,13 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         super.onCreate(savedInstanceState);
+         AppUtils.hideSystemUI(this);
+         AppUtils.keepScreenOn(this);
++        // Sekiro port: CPU-drawn menus; the manifest keeps the window unaccelerated.
++        if (!com.sekirorecomp.menu.SekMenu.cpuDrawn(this))
++            getWindow().setFlags(android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
++                    android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+ 
+         setContentView(R.layout.xserver_display_activity);
++        sekMenu = com.sekirorecomp.menu.SekMenu.attach(this, sekMenuHost());   // Sekiro port: the Menu
+         sidebarLocales = getResources().getConfiguration().getLocales();
+ 
+         preloaderDialog = new PreloaderDialog(this);
+@@ -613,6 +657,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         displayxConfig.put("presentMode", shortcut != null
+                 ? shortcut.getDisplayXPresentMode() : container.getDisplayXPresentMode());
+         displayxConfig.put("precisePresentation", precisePresentation ? "1" : "0");
++        screenSize = com.sekirorecomp.menu.SekMenuLaunch.screenSize(this, screenSize);   // Sekiro port: the Menu
+         xServer = isNativeX11Enabled()
+                 ? new com.winlator.cmod.widget.NativeX11InputProxy(new ScreenInfo(screenSize), displayxConfig)
+                 : new XServer(new ScreenInfo(screenSize), useDisplayX ? "displayx" : "egl", displayxConfig);
+@@ -876,7 +921,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+         if (!isInPictureInPictureMode()) {
+             if (shouldSuspendGuestOnPause(shortcut)) {
+-                ProcessHelper.resumeAllWineProcesses();
++                if (!sekPaused && !isPaused) ProcessHelper.resumeAllWineProcesses();   // the Menu's (or the drawer's) pause survives an activity resume
+                 if (environment != null) environment.onResume();
+             }
+             if (xServerView != null) xServerView.onResume();
+@@ -966,6 +1011,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     public void exitSteamLaunchFailure() { exit(); }
+ 
++    @Override
++    protected void onNewIntent(Intent intent) {   // Sekiro port: the Menu: test scripts open the Menu
++        super.onNewIntent(intent);
++        if (sekMenu != null && "open-menu".equals(intent.getStringExtra("ui_action"))) sekMenu.open();
++    }
++
+     private void exit() {
+         if (!exiting.compareAndSet(false, true)) return;
+         saveSidebarGraphicsState();
+@@ -1041,6 +1092,13 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     }
+ 
+     private void finishGameActivity() {
++        if (sekRestart) {   // Sekiro port: the Menu: the Menu's "Apply and restart"
++            Intent again = new Intent(getIntent());
++            again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
++            finish();
++            getApplicationContext().startActivity(again);
++            return;
++        }
+         Uri referrer = getReferrer();
+         boolean externalLaunch = referrer != null
+                 && "android-app".equals(referrer.getScheme())
+@@ -1093,6 +1151,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     public void onBackPressed() {
++        if (sekMenu != null) { sekMenu.open(); return; }   // Sekiro port: the Menu: the Menu replaces the drawer
+         if (environment != null) {
+             if (!drawerLayout.isDrawerOpen(GravityCompat.START)) {
+                 drawerLayout.openDrawer(GravityCompat.START);
+@@ -1346,6 +1405,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         com.winlator.cmod.core.SekFrameLog.configure(envVars.get("SEK_FRAMELOG"), imageFs.getRootDir());   // Sekiro port
+         if ("1".equals(envVars.get("SEK_PAD")) && sekPadReceiver == null)   // Sekiro port: bench pad
+             sekPadReceiver = com.winlator.cmod.core.SekPad.register(this, winHandler);
++        com.sekirorecomp.menu.SekMenuLaunch.apply(this, envVars, sekLaunchDir());   // Sekiro port: the Menu
+         guestProgramLauncherComponent.setEnvVars(envVars);
+         guestProgramLauncherComponent.setTerminationCallback((status) -> runOnUiThread(this::exit));
+ 
+@@ -1583,6 +1643,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+                 modernHud.enableByUser();
+                 renderer.setFrameRating(modernHud);
+             }
++            sekApplyFps();   // Sekiro port: the Menu's FPS counter, if it was set before the renderer existed
+         }
+ 
+         String shortcutFullscreenStretched = shortcut != null ? shortcut.getExtra("fullscreenStretched") : null;
+@@ -3400,6 +3461,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     public boolean dispatchKeyEvent(KeyEvent event) {
++        if (sekMenu != null && sekMenu.onKey(event)) return true;   // Sekiro port: the Menu: Select+Start
+         if (isSidebarKey(event)) {
+             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+                 onBackPressed();
+diff --git a/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java b/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
+index 62eb6e6..9de2f95 100644
+--- a/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
++++ b/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
+@@ -594,6 +594,15 @@ public void setVibrationEnabledForSlot(int slot, boolean enabled) {
+ 
+     }
+ 
++    /** Sekiro port (Menu): every held pad input released to the game (the Menu opens). */
++    public void sekReleaseAll() {
++        for (ExternalController c : controllers.values()) {
++            c.state.buttons = 0; c.state.thumbLX = c.state.thumbLY = c.state.thumbRX = c.state.thumbRY = 0;
++            c.state.triggerL = c.state.triggerR = 0; java.util.Arrays.fill(c.state.dpad, false);
++            sendGamepadState(c);
++        }
++    }
++
+     public void sendGamepadState(ExternalController controller) {
+         if (controller == null)
+             return;

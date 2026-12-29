@@ -1,0 +1,11 @@
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1168,6 +1168,8 @@
+ 
+     @Override
+     public void onBackPressed() {
++        // Sekiro port: Back closes Winlator's drawer and goes back to the Menu it was opened from
++        if (sekMenu != null && drawerLayout != null && drawerLayout.isDrawerOpen(GravityCompat.START)) { drawerLayout.closeDrawers(); sekMenu.open(); return; }
+         if (sekMenu != null) { sekMenu.open(); return; }   // Sekiro port: the Menu: the Menu replaces the drawer
+         if (environment != null) {
+             if (!drawerLayout.isDrawerOpen(GravityCompat.START)) {

@@ -1,0 +1,58 @@
+Sekiro port (0078, 2026-12-25): a test build turns the stub's log on at its first start after an install or update.
+A release writes log=0 into C:\sek\game\steam_stub.ini, and writeStubIni keeps keys that are there (putIfAbsent), so test4 installed over
+0.2.1 wrote no stub log at all. Once per versionCode+install time (stamps/stublog), a non-release build replaces log with 1; a log=0 set by
+hand afterwards stays until the next install. Releases are unchanged (0074).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -227,6 +227,10 @@
+     /** steam_stub.ini: our [stub] keys only where missing, every other key kept in its own section ([input], [engine], [fix],
+      *  [second], ...: we found, 2026-12-24, that the first version wrote every key under [stub], so a release never passed
+      *  an [engine] or [fix] key on to the stub). Keys before any section header count as [stub] (the stub's own reading). */
++    /** Patch 0078: set by applyEnv for one writeStubIni call: log=1 replaces a log=0 that an earlier
++     *  release left (putIfAbsent kept it, so test4 over 0.2.1 wrote no stub log at all). */
++    private boolean logOnInstall;
++
+     void writeStubIni(File f) throws IOException {
+         Map<String, Map<String, String>> secs = new LinkedHashMap<>();
+         Map<String, String> kv = new LinkedHashMap<>();
+@@ -255,6 +259,7 @@
+         // release check's first start of the debug twin (same stub DLL) turns it on for that start with files/sek/stub_log_on, which only run-as
+         // on a debuggable build can create, so that it can prove the DLL logs no "TEST:" line. A player's release never has it.
+         if (isRelease(ctx) && !new File(ctx.getFilesDir(), "sek/stub_log_on").exists()) kv.put("log", "0");
++        else if (logOnInstall) kv.put("log", "1");   // patch 0078: a test build's first start after an install or update (applyEnv)
+         else kv.putIfAbsent("log", "1");
+         StringBuilder b = new StringBuilder();
+         for (Map.Entry<String, Map<String, String>> s : secs.entrySet()) {
+@@ -303,6 +308,14 @@
+ 
+     private static String rel(String p, String root) { return p.length() > root.length() ? p.substring(root.length() + 1) : "."; }
+ 
++    /** Patch 0078: versionCode and install time of this APK (an update or a reinstall of the same version gives a new value). */
++    String installedVersion() {
++        try {
++            android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
++            return pi.versionCode + "|" + pi.lastUpdateTime;
++        } catch (Exception e) { return "?"; }
++    }
++
+     /** A release build (sek_app_build.sh SEK_VERSION: assets/sek/release.txt): no diagnostics on by default. */
+     static boolean isRelease(Context ctx) {
+         try (InputStream in = ctx.getAssets().open("sek/release.txt")) { return true; } catch (IOException e) { return false; }
+@@ -401,6 +414,15 @@
+         if (isRelease(ctx)) {   // a release: the stub's log off at every start (the launch folder, and so writeStubIni, is stamp-gated)
+             File ini = new File(launchDir(c), "steam_stub.ini");
+             try { if (ini.isFile()) writeStubIni(ini); } catch (IOException e) { SekLog.w("steam_stub.ini: " + e); }
++        } else {   // patch 0078: a test build: the stub's log on once per install or update (a log=0 set later by hand stays until the next one)
++            String vc = installedVersion();
++            if (!vc.equals(stamp("stublog"))) {
++                File ini = new File(launchDir(c), "steam_stub.ini");
++                try {
++                    if (ini.isFile()) { logOnInstall = true; writeStubIni(ini); SekLog.i("steam_stub.ini: log=1 (test build, first start of version " + vc + ")"); }
++                    setStamp("stublog", vc);
++                } catch (IOException e) { SekLog.w("steam_stub.ini: " + e); } finally { logOnInstall = false; }
++            }
+         }
+         int gpu = adrenoClass();
+         applyGpuDriver(c, gpu);

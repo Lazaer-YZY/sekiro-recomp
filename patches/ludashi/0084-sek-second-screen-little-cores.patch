@@ -1,0 +1,57 @@
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -11,6 +11,6 @@
+ add_library(gpuusage SHARED gpuusage/kgsl_busy.c)
+ 
+-# Sekiro port: the second screen's one native call (turned buffer, com.sekirorecomp.secondscreen.SecondTurn)
+-add_library(seksecond SHARED seksecond/sek_second_turn.c)
++# Sekiro port: the second screen's native calls (turned buffer, the drawing thread's cores; com.sekirorecomp.secondscreen.SecondTurn)
++add_library(seksecond SHARED seksecond/sek_second_turn.c seksecond/sek_second_cores.c)
+ target_link_libraries(seksecond android nativewindow)
+ 
+diff --git a/app/src/main/cpp/seksecond/sek_second_cores.c b/app/src/main/cpp/seksecond/sek_second_cores.c
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/cpp/seksecond/sek_second_cores.c
+@@ -0,0 +1,40 @@
++// Sekiro port: the lower screen's thread on the phone's slowest cores, away from the ones the game's main thread waits for.
++#define _GNU_SOURCE
++#include <jni.h>
++#include <sched.h>
++#include <stdio.h>
++
++// The mask set for the calling thread, or 0: fewer than two kinds of cores, speeds not readable, or refused. Cheap when it is already so.
++// little: the slowest cores; else those between the slowest and the fastest, or all but the slowest where there are only two kinds.
++JNIEXPORT jint JNICALL Java_com_sekirorecomp_secondscreen_SecondTurn_nativeCores(JNIEnv* env, jclass c, jboolean little) {
++    (void)env; (void)c;
++    static int slow = -1, mid;  // only the one thread asks
++    if (slow < 0) {
++        long f[16] = {0}, lo = 0, hi = 0;
++        int s = 0, m = 0, rest = 0;
++        for (int i = 0; i < 16; i++) {
++            char p[80];
++            snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
++            FILE* h = fopen(p, "r");
++            if (!h) continue;
++            if (fscanf(h, "%ld", &f[i]) != 1 || f[i] < 0) f[i] = 0;
++            fclose(h);
++            if (f[i] && (!lo || f[i] < lo)) lo = f[i];
++            if (f[i] > hi) hi = f[i];
++        }
++        for (int i = 0; i < 16; i++) {
++            if (!f[i]) continue;
++            if (f[i] == lo) s |= 1 << i;
++            else { rest |= 1 << i; if (f[i] < hi) m |= 1 << i; }
++        }
++        slow = hi > lo ? s : 0;
++        mid = m ? m : rest;
++    }
++    const int want = !slow ? 0 : little ? slow : mid;
++    if (!want) return 0;
++    cpu_set_t now, set;
++    CPU_ZERO(&set);
++    for (int i = 0; i < 16; i++) if (want >> i & 1) CPU_SET(i, &set);
++    if (!sched_getaffinity(0, sizeof now, &now) && CPU_EQUAL(&now, &set)) return want;
++    return sched_setaffinity(0, sizeof set, &set) ? 0 : want;
++}

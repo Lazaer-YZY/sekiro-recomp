@@ -1,0 +1,167 @@
+Sekiro port (0075, 2026-12-25): the app finds out once, in a program of its own, whether the game's archives may be read past the phone's file cache and whether that keeps the cache from growing
+(our notes); the stub goes by the file C:\sek\direct_read_ok. Does nothing unless the APK carries sek_rd_ec.dll. ON by default since 2026-12-26 (Thor, both steps together: bad starts 8 of 30 against 17); files/sek/direct_read_off turns it off.
+Where the reads are on, the stub also lets go of our own cached files once at the title (title_drop): it goes by C:\sek\title_drop_ok; needs sek_drop_ec.dll in the APK; files/sek/title_drop_off turns it off.
+
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -13,6 +13,11 @@
+ # Sekiro port: the second screen's one native call (turned buffer, com.sekirorecomp.secondscreen.SecondTurn)
+ add_library(seksecond SHARED seksecond/sek_second_turn.c)
+ target_link_libraries(seksecond android nativewindow)
++
++# Sekiro port (0075): a program, named like a library so that it is packed and can be started (com.sekirorecomp.app.SekArchiveReads)
++add_executable(sekreadcheck sekread/sek_read_check.c)
++set_target_properties(sekreadcheck PROPERTIES OUTPUT_NAME "libsekreadcheck.so" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
++target_compile_options(sekreadcheck PRIVATE -O2)
+ 
+ # Shaders for Winlator Labs' offscreen rotating 3D cube benchmark.
+ # Generated only at build time; no impact on normal VulkanRendererContext.
+diff --git a/app/src/main/cpp/sekread/sek_read_check.c b/app/src/main/cpp/sekread/sek_read_check.c
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/cpp/sekread/sek_read_check.c
+@@ -0,0 +1,48 @@
++// Sekiro port (patch 0075): may the game's archives be read past the file cache on this phone, and does it do any good? (our notes)
++// A program of its own (packed as libsekreadcheck.so, started by SekArchiveReads.java): Android ends a process that makes a system call it does not allow, so this is tried here, never first in the game.
++// sek_read_check <archive> [card]: three stretches of 64 MB are read asynchronously with O_DIRECT and one as usual, all at places picked anew each time. One line:
++//   "ok ..." only if every byte count was right, the file cache grew by less than 16 MB at each of the three (phones whose /sdcard goes through Android's file service grow by all of it), and it was not
++//   much slower than the usual way ("card", an SD card: stretches of 16 MB, and it must be at least as fast); else "no ..." with the reason. Reads only; about half a second.
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/aio_abi.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++enum { MB = 1 << 20, DEEP = 4 };
++static int LEN = 64;
++static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
++static long cached(void) { char l[160]; long v = -1; FILE *f = fopen("/proc/meminfo", "re"); if (!f) return -1; while (fgets(l, sizeof l, f)) if (sscanf(l, "Cached: %ld", &v) == 1) break; fclose(f); return v < 0 ? -1 : v / 1024; }
++static int past(int fd, long long off, void **b) {   // 0 or an errno; -1 = too few bytes
++    aio_context_t ctx = 0; struct iocb cb[DEEP]; int next = 0, fly = 0, bad = 0; long long got = 0;
++    if (syscall(__NR_io_setup, DEEP, &ctx)) return errno;
++    while (!bad && (next < LEN || fly)) {
++        while (!bad && next < LEN && fly < DEEP) { struct iocb *q = &cb[next % DEEP]; memset(q, 0, sizeof *q); q->aio_lio_opcode = IOCB_CMD_PREAD; q->aio_fildes = (__u32)fd; q->aio_buf = (__u64)(uintptr_t)b[next % DEEP]; q->aio_nbytes = MB; q->aio_offset = off + (long long)next * MB;
++            if (syscall(__NR_io_submit, ctx, 1, &q) != 1) bad = errno; else { next++; fly++; } }
++        while (fly && (bad || fly == DEEP || next == LEN)) { struct io_event e; long r = syscall(__NR_io_getevents, ctx, 1, 1, &e, 0); if (r < 0 && errno == EINTR) continue; if (r != 1) { bad = bad ? bad : EIO; fly = 0; break; } fly--; if ((long long)e.res < 0) bad = (int)-(long long)e.res; else got += e.res; }
++    }
++    syscall(__NR_io_destroy, ctx); return bad ? bad : got == (long long)LEN * MB ? 0 : -1;
++}
++int main(int c, char **v) {
++    struct stat st; void *b[DEEP]; long grow = 0; double t0, tp = 0, tu = 1e9; int fd, i, e; unsigned s = (unsigned)time(0) ^ (unsigned)getpid() << 8; long slots; char used[256] = {0};
++    if (c < 2) { puts("no: no archive named"); return 2; }
++    int card = c > 2 && !strcmp(v[2], "card"); if (card) LEN = 16;
++    alarm(20);
++    if ((fd = open(v[1], O_RDONLY | O_CLOEXEC | O_DIRECT)) < 0 || fstat(fd, &st)) { printf("no: open: %s\n", strerror(errno)); return 0; }
++    slots = (long)(st.st_size / ((long long)LEN * MB)); if (slots > 256) slots = 256; if (slots < 8) { puts("no: archive too small"); return 0; }
++    for (i = 0; i < DEEP; i++) if (posix_memalign(&b[i], 1 << 16, MB)) { puts("no: no memory"); return 0; }
++    for (i = 0; i < (card ? 5 : 4); i++) {   // a card: the usual way twice, the faster one counts, so that one slow read there decides nothing
++        long k, c0, g; do k = rand_r(&s) % slots; while (used[k]); used[k] = 1; long long off = (long long)k * LEN * MB; c0 = cached(); t0 = now();
++        if (i < 3) { e = past(fd, off, b); tp += now() - t0; if (e) { printf("no: asynchronous read: %s\n", e < 0 ? "too few bytes" : strerror(e)); return 0; } g = cached() - c0; if (c0 < 0) { puts("no: the file cache cannot be read"); return 0; } if (g > grow) grow = g; }
++        else { int fu = open(v[1], O_RDONLY | O_CLOEXEC); for (int j = 0; j < LEN; j++) if (pread(fu, b[0], MB, off + (long long)j * MB) != MB) { puts("no: usual read"); return 0; } close(fu); if (now() - t0 < tu) tu = now() - t0; }
++    }
++    tp /= 3;
++    printf("%s: %d MB past the cache in %.0f ms, as usual %.0f ms; the cache grew by %ld MB at most%s\n", grow >= LEN / 4 ? "no" : card ? tp <= tu ? "ok" : "no" : tp > tu * 2 + 50 && tp > 200 ? "no" : "ok", LEN, tp, tu, grow, card ? " (SD card)" : "");
++    return 0;
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekArchiveReads.java b/app/src/main/java/com/sekirorecomp/app/SekArchiveReads.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekArchiveReads.java
+@@ -0,0 +1,79 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.os.Build;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.InputStreamReader;
++import java.util.concurrent.TimeUnit;
++
++/**
++ * Sekiro port (patch 0075): whether the stub may read the game's archives past the phone's file cache (its key direct_read). On phones that hand /sdcard on to
++ * the storage (the AYN Thor) this keeps gigabytes of file cache out of the memory graphics needs; elsewhere it does nothing good. Android ends a process that makes a call it does not allow, so a program of its
++ * own tries it first (libsekreadcheck.so): once for each app version, Android build and place of the game. The stub goes by the file C:\\sek\\direct_read_ok alone: there = on, not there = as always.
++ * On by default since 12-26: together with title_drop 8 bad starts of 30 against 17 on the Thor; files/sek/direct_read_off turns it off.
++ * title_drop (our notes): the stub lets go of our own cached files once at the title. Only shown to help together with the reads, so it is on where they are on
++ * (C:\\sek\\title_drop_ok), and files/sek/title_drop_off turns it off alone.
++ */
++public final class SekArchiveReads {
++    static final String TOOL = "libsekreadcheck.so", KEY = "archiveReads.checked", OK = "sek/direct_read_ok", DROP_OK = "sek/title_drop_ok";
++
++    static final boolean DEFAULT_ON = true;
++
++    private SekArchiveReads() {}
++
++    /** Before Wine starts: the reads first, then title_drop, which goes with them. */
++    public static void check(Context ctx, File driveC, File launchDir) {
++        checkReads(ctx, driveC, launchDir);
++        if (driveC == null) return;
++        File ok = new File(driveC, DROP_OK);
++        try {
++            String off = new File(ctx.getFilesDir(), "sek/title_drop_off").exists() ? "files/sek/title_drop_off"
++                    : !new File(driveC, OK).exists() ? "the archives are read as always"
++                    : !new File(driveC, "sek/sek_drop_ec.dll").isFile() ? "no sek_drop_ec.dll" : null;
++            if (off != null) ok.delete(); else if (!ok.exists()) ok.createNewFile();
++            SekLog.i("title drop: " + (off == null ? "on" : "off (" + off + ")"));
++        } catch (Exception e) { ok.delete(); SekLog.w("title drop: off: " + e); }
++    }
++
++    /** On the launch's own thread, before Wine starts. About half a second the first time, nothing afterwards; never throws. launchDir: C:\\sek\\game with its links to the player's files. */
++    private static void checkReads(Context ctx, File driveC, File launchDir) {
++        if (driveC == null || launchDir == null) return;
++        File ok = new File(driveC, OK);
++        try {
++            if (new File(ctx.getFilesDir(), "sek/direct_read_off").exists()) { ok.delete(); SekLog.i("archive reads: as always (files/sek/direct_read_off)"); return; }
++            if (!DEFAULT_ON && !new File(ctx.getFilesDir(), "sek/direct_read_on").exists()) { ok.delete(); SekLog.i("archive reads: as always (default)"); return; }
++            File archive = new File(launchDir, "Data5.bdt"), tool = new File(ctx.getApplicationInfo().nativeLibraryDir, TOOL);
++            if (!archive.exists() || !tool.isFile() || !new File(driveC, "sek/sek_rd_ec.dll").isFile()) { ok.delete(); return; }   // a stub without the library, a test build
++            String now = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionCode + "|" + Build.FINGERPRINT + "|" + archive.getCanonicalPath() + "|" + archive.length();
++            String before = SekSettings.get(ctx, KEY, "");
++            File fault = new File(driveC, "sek/direct_read_fault");
++            if (fault.exists()) {   // the stub went back to the usual way in the last start: leave it there until the next version
++                if (before.startsWith("ok|")) SekSettings.put(ctx, KEY, before = "no|" + now);
++                fault.delete(); SekLog.w("archive reads: a fault in the last start");
++            }
++            if (before.equals("ok|" + now) || before.equals("no|" + now)) {
++                boolean on = before.startsWith("ok|");
++                if (on && !ok.exists()) ok.createNewFile(); else if (!on) ok.delete();
++                SekLog.i("archive reads: " + (on ? "past the file cache" : "as always") + " (checked before)");
++                return;
++            }
++            ok.delete();
++            // a card (/storage/XXXX-XXXX/..., patch 0076) is slow: shorter stretches, and only if this way is at least as fast there
++            String real = archive.getCanonicalPath(); boolean card = real.startsWith("/storage/") && !real.startsWith("/storage/emulated/");
++            Process p = (card ? new ProcessBuilder(tool.getPath(), real, "card") : new ProcessBuilder(tool.getPath(), real)).redirectErrorStream(true).start();
++            String line = null; int exit = -1;
++            try {
++                if (p.waitFor(25, TimeUnit.SECONDS)) {
++                    exit = p.exitValue();
++                    try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) { line = r.readLine(); }
++                }
++            } finally { p.destroyForcibly(); }
++            boolean good = exit == 0 && line != null && line.startsWith("ok:");
++            if (good) ok.createNewFile();
++            SekSettings.put(ctx, KEY, (good ? "ok|" : "no|") + now);
++            SekLog.i("archive reads: " + (good ? "past the file cache" : "as always") + " (" + (line != null ? line : exit == 159 ? "Android does not allow the calls" : "no answer, exit " + exit) + ")");
++        } catch (Exception e) { ok.delete(); SekLog.w("archive reads: as always: " + e); }
++    }
++}
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1454,5 +1454,7 @@
+             sekPadReceiver = com.winlator.cmod.core.SekPad.register(this, winHandler);
+         com.sekirorecomp.app.SekGameService.endLeftoverWine(this);   // Sekiro port (0065): a left-over game of an earlier run ends first
++        com.sekirorecomp.app.SekArchiveReads.check(this, sekSecondDriveC(), sekLaunchDir());   // Sekiro port (0075)
++        if (exiting.get()) return;   // Back or Quit meanwhile: no Wine any more
+         com.sekirorecomp.menu.SekMenuLaunch.apply(this, envVars, sekLaunchDir());   // Sekiro port: the Menu
+         com.sekirorecomp.secondscreen.SecondScreen.launchEnv(this, envVars, sekSecondDriveC());   // Sekiro port: the second screen
+         guestProgramLauncherComponent.setEnvVars(envVars);

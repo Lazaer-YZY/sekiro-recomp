@@ -1,0 +1,146 @@
+Sekiro port (0079, 2026-12-27; written before its first use): the library update's three
+decisions as pure functions (our notes): the build's power and heat gate, the time left, and mt_fast only with a listed
+trio of library, FEX DLL and stub. New file only; not wired in (SekAotBuildService and SekSetup.writeStubIni call it in a later patch). PC cases:
+tools/menu_test/libupdate/run.sh (with the limits, the library identity, the first-start proof and the md5 table and the profile from the build log, 12-27; openBuild: an open build of the old
+package does not go on after an update; mt_fast only with a complete library and no md5 check
+for stage 1, 12-27; the level counts while charging too: pause below 20 %,
+on a charger start or resume from 30 %, 12-27).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+@@ -0,0 +1,133 @@
++package com.sekirorecomp.app;
++
++import java.util.Locale;
++
++/**
++ * Sekiro port (2026-12-27; our notes; for the release after 0.2.3, pending patch 0079): the three
++ * decisions of a library update as pure functions, so the PC can test them (tools/menu_test/libupdate/run.sh). Not wired in yet:
++ * SekAotBuildService (gate, time left) and SekSetup.writeStubIni (mt_fast) call them once a test build carries them.
++ */
++public final class SekLibUpdate {
++    private SekLibUpdate() {}
++
++    /** The limits: start only on a charger or from 50 %, pause below 20 %;
++     *  start below 40.0 C, pause at 45.0 C (battery temperature, tenths of a degree as Android reports it). Stopping and going on is safe:
++     *  the result was byte-identical on the S10 (12-24).
++     *  12-27: a weak charger or a PC's USB counts as charging while the level falls (the S10 lost 10 % in a 96-minute build
++     *  on USB), so the level counts while charging too: below 20 % it pauses even on a charger, and on a charger it starts or goes on
++     *  only from 30 % (10 points above the pause, so it does not flip back and forth). */
++    static final int START_LEVEL = 50, PAUSE_LEVEL = 20, CHARGING_START_LEVEL = 30, START_TEMP_DECI = 400, PAUSE_TEMP_DECI = 450;
++
++    /**
++     * May the build run now? null = yes, else the reason for the Menu row (it waits and goes on by itself when the reason is gone).
++     * running: the tool is running now (the pause limits apply), else it is about to start or resume (the start limits apply).
++     * level: 0-100 or -1 unknown; tempDeci: tenths of a degree or Integer.MIN_VALUE unknown. Unknown values never block.
++     */
++    public static String gate(boolean gameRunning, boolean running, boolean charging, int level, int tempDeci) {
++        if (gameRunning) return "paused while you play";
++        boolean t = tempDeci != Integer.MIN_VALUE, l = level >= 0;
++        if (t && tempDeci >= (running ? PAUSE_TEMP_DECI : START_TEMP_DECI)) return "waiting, the phone is warm";
++        if (!l) return null;
++        if (running && level < PAUSE_LEVEL) return charging ? "waiting, the battery is low" : "waiting for the charger";
++        if (!running && !charging && level < START_LEVEL) return "waiting for the charger";
++        if (!running && charging && level < CHARGING_START_LEVEL) return "waiting, the battery is low";
++        return null;
++    }
++
++    /** The installed library's identity: tool sha and data hash of the package that built it (assets/aot/data/VERSION, read there and
++     *  stored at install), e.g. "7745ea0f/1b06df10"; "" when either is missing. */
++    public static String libId(String versionText) {
++        String tool = "", data = "";
++        if (versionText != null) for (String l : versionText.split("\n")) {
++            String[] w = l.trim().split("\\s+");
++            if (w.length >= 4 && w[0].equals("tool") && w[2].equals("sha256")) tool = w[3].substring(0, Math.min(8, w[3].length()));
++            if (w.length >= 2 && w[0].equals("data")) data = w[1].substring(0, Math.min(8, w[1].length()));
++        }
++        return tool.isEmpty() || data.isEmpty() ? "" : tool + "/" + data;
++    }
++
++    /** The first start's proof: aot_status.txt has "functions N: matched N, changed 0" with N > 0. */
++    public static boolean firstStartGood(String status) {
++        if (status == null) return false;
++        java.util.regex.Matcher m = java.util.regex.Pattern.compile("functions (\\d+): matched (\\d+), changed 0\\b").matcher(status);
++        while (m.find()) if (m.group(1).equals(m.group(2)) && !m.group(1).equals("0")) return true;
++        return false;
++    }
++
++    /** The CPU profile the tool chose (--host auto): the word after "host: " on the build log's first line, e.g.
++     *  "armv8.2" (S10), "armv8.4+rcpc-immo+noldapur" (Thor, new tool); "" when the line is not there. */
++    public static String profileOf(String firstLogLine) {
++        if (firstLogLine == null) return "";
++        String t = firstLogLine.trim();
++        if (!t.startsWith("host: ")) return "";
++        String r = t.substring(6).trim(); int sp = r.indexOf(' ');
++        return sp < 0 ? r : r.substring(0, sp);
++    }
++
++    /** The package's expected library md5 for this CPU profile (reproducible builds; lines "<profile> <md5>"), or null. */
++    public static String expectedMd5(String table, String profile, boolean stage1) {
++        // 12-27: the table holds the complete library's md5 only; a stage-1 library has another (S10 c7d173f7, the PC's stage 1
++        // not yet compared with the phone's), so stage 1 is not checked against it (today's checks: BBR-DONE 0, ELF)
++        return stage1 ? null : expectedMd5(table, profile);
++    }
++
++    public static String expectedMd5(String table, String profile) {
++        if (table == null || profile == null) return null;
++        for (String l : table.split("\n")) { String[] w = l.trim().split("\\s+"); if (w.length >= 2 && !w[0].startsWith("#") && w[0].equals(profile)) return w[1].toLowerCase(Locale.ROOT); }
++        return null;
++    }
++
++    /**
++     * Minutes left, from the build's percent and the seconds it has really run (pauses not counted); -1 until 10 % and 5 minutes are done or when the
++     * figures make no sense. Rounded up to 5 minutes above 10, so the line does not flicker.
++     */
++    public static int minutesLeft(int percent, long activeSeconds) {
++        if (percent < 10 || percent >= 100 || activeSeconds < 300) return percent >= 100 ? 0 : -1;   // S10 12-27: 5 % came after 42 s ("15 min left" for 95)
++        double left = activeSeconds * (100.0 - percent) / percent / 60.0;
++        int m = (int) Math.ceil(left);
++        return m > 10 ? ((m + 4) / 5) * 5 : Math.max(1, m);
++    }
++
++    /** The Menu line: "Faster version: 42 %, about 50 min left" / "Faster version: waiting for the charger" / "... 42 %". */
++    public static String line(int percent, long activeSeconds, String gateReason) {
++        if (gateReason != null) return "Faster version: " + gateReason + (percent > 0 ? " (" + percent + " %)" : "");
++        int m = minutesLeft(percent, activeSeconds);
++        return String.format(Locale.ROOT, "Faster version: %d %%%s", percent, m > 0 ? ", about " + m + " min left" : "");
++    }
++
++    /**
++     * mt_fast follows the library: true only when the installed library is complete and (library identity, DLL sha, stub sha) is a line
++     * of trios (assets/sek/trios.txt: "<library id> <dll sha prefix> <stub sha prefix>", '#' comments). Any part unknown or empty: false.
++     * complete: not a stage-1 library (build_stage != 1). 12-27: stage 1 and the complete library come from the same package, so
++     * they have the same identity; mt_fast has never run on a stage-1 library (the S10's e0ae6520 is one), whatever its trio.
++     */
++    public static boolean mtFastAllowed(String trios, String libId, boolean complete, String dllSha, String stubSha) {
++        if (!complete) return false;
++        if (trios == null || libId == null || libId.isEmpty() || dllSha == null || dllSha.isEmpty() || stubSha == null || stubSha.isEmpty()) return false;
++        for (String l : trios.split("\n")) {
++            String t = l.trim();
++            if (t.isEmpty() || t.startsWith("#")) continue;
++            String[] w = t.split("\\s+");
++            if (w.length < 3 || w[1].length() < 8 || w[2].length() < 8) continue;   // a line that pins nothing never allows
++            if (w[0].equals(libId) && dllSha.toLowerCase(Locale.ROOT).startsWith(w[1].toLowerCase(Locale.ROOT))
++                    && stubSha.toLowerCase(Locale.ROOT).startsWith(w[2].toLowerCase(Locale.ROOT))) return true;
++        }
++        return false;
++    }
++
++    /**
++     * An open build of the old package at the first start after an update (12-27: the S10 had stage 1 of the released library
++     * installed, build_stage=1, its stage 2 paused at 4 %). The old package's stage 2 (or rebuild, rebuild_left=1) goes on only while this
++     * APK still carries the package that began it (tool == tool_apk); otherwise it must not go on with the new package's tool:
++     *   "resume": same package, today's automatic resume at a launch stays;
++     *   "drop":   another package (or the builder unknown): the work folder goes, no automatic resume; the library in use (stage 1 or the
++     *             complete old one) stays in use and is the fallback of the new build, which starts only when the player says so;
++     *   null:     nothing open.
++     */
++    public static String openBuild(String buildStage, String rebuildLeft, String tool, String toolApk) {
++        boolean open = "1".equals(buildStage) || "1".equals(rebuildLeft);
++        if (!open) return null;
++        if (tool == null || tool.isEmpty() || toolApk == null || toolApk.isEmpty()) return "drop";
++        return tool.equals(toolApk) ? "resume" : "drop";
++    }
++}

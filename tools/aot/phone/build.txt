@@ -1,0 +1,18 @@
+# The AOT library the APK builds on the phone (bb-recomp --data). No game bytes in here or in lists/.
+# Variant: pgo_inl = gpt2_pgo + lever 10 inline pairs + RTC lever A (BBR_STOS_CONST) (lowering hand-off: register dispatch, dispatch guards v2, pass-dispatch, TEB inline, P2 counts of prof_n with cold
+# splitting, temporal function order), the best measured library (our test: -1.02 ms main, +4.7 % fps over the JIT at the standard view). Lines: arg <options>, env NAME=VALUE, guards|order|profile|hot|inline <keyed list>,
+# mem <base GB> <GB per job> (peak model for --mem-cap). @imports = the exe's import list in the work folder, @data/ = this folder.
+# The CPU profile comes from the command line (--host auto on the phone; the PC twin names the phone's profile).
+arg -O2 --tso=full --win64-callee-saved --inline-teb @imports --reg-dispatch --entry-diet 0x140000000 --shards 512
+env BBR_PASS_DISPATCH=1
+env BBR_FUNC_SECTIONS=1
+env BBR_SPLIT_COLD=1
+env BBR_STOS_CONST=1
+guards @data/lists/sek_guards_v2.keyed.tsv
+order @data/lists/order_regdisp3_temporal.keyed.txt
+profile @data/lists/prof_n.keyed.bin
+# provisional hot list (2026-12-14): prof_n units with >= 100 entries; one view only, to be replaced by the P3 multi-area profile
+hot @data/lists/hot_n100.keyed.txt
+# lever 10: small leaf bodies inlined at these caller/callee pairs (our test: pgo_inl -0.18 ms main over gpt2_pgo)
+inline @data/lists/inline_pairs_v1.keyed.tsv
+mem 2.2 0.4

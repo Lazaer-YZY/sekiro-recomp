@@ -1,0 +1,44 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a043440..fefcbe4 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -216,7 +216,7 @@ android {
+     }
+ 
+     defaultConfig {
+-        applicationId "com.winlator.cmod"
++        applicationId "com.sekirorecomp.android"   // Sekiro port: own package, installs beside Winlator
+         minSdkVersion 28
+         // We’re preserving Winlator’s request to keep targetSdkVersion at 28
+         targetSdkVersion 28
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 8c9f1f3..c83ebaf 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -31,7 +31,7 @@
+     <application
+         android:name="com.winlator.cmod.WinlatorApplication"
+         android:localeConfig="@xml/locales_config"
+-        android:label="Winlator Ludashi"
++        android:label="Sekiro Recomp"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:theme="@style/AppTheme"
+@@ -171,7 +171,7 @@
+ 
+         <provider
+             android:name="androidx.core.content.FileProvider"
+-            android:authorities="com.winlator.cmod.tileprovider"
++            android:authorities="${applicationId}.tileprovider"
+             android:exported="false"
+             android:grantUriPermissions="true">
+             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+@@ -179,7 +179,7 @@
+ 
+         <provider
+             android:name=".core.WinlatorFilesProvider"
+-            android:authorities="com.winlator.cmod.core.WinlatorFilesProvider"
++            android:authorities="${applicationId}.core.WinlatorFilesProvider"
+             android:exported="true"
+             android:grantUriPermissions="true"
+             android:permission="android.permission.MANAGE_DOCUMENTS">

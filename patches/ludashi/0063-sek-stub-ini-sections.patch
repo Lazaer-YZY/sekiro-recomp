@@ -1,0 +1,51 @@
+Sekiro port (0063, 2026-12-24): SekSetup.writeStubIni keeps every section of steam_stub.ini ([input], [engine],
+[fix], [second], ...) instead of writing all keys under [stub] (we found a release never passed [engine]/[fix] keys on to the
+stub). Checked by tools/menu_test/stubini/run.sh (14 checks; the old method fails 6).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+index c2e566f..dc346ae 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -219,13 +219,24 @@ public final class SekSetup {
+         return mods;
+     }
+ 
+-    /** steam_stub.ini: our keys only where missing, every other key (the Menu's, our scene options) kept. */
++    /** steam_stub.ini: our [stub] keys only where missing, every other key kept in its own section ([input], [engine], [fix],
++     *  [second], ...: we found, 2026-12-24, that the first version wrote every key under [stub], so a release never passed
++     *  an [engine] or [fix] key on to the stub). Keys before any section header count as [stub] (the stub's own reading). */
+     void writeStubIni(File f) throws IOException {
++        Map<String, Map<String, String>> secs = new LinkedHashMap<>();
+         Map<String, String> kv = new LinkedHashMap<>();
++        secs.put("stub", kv);
+         if (f.isFile()) {
++            Map<String, String> cur = kv;
+             for (String line : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).split("\r?\n")) {
+-                int e = line.indexOf('=');
+-                if (e > 0 && !line.startsWith("[")) kv.put(line.substring(0, e).trim(), line.substring(e + 1).trim());
++                String t = line.trim();
++                if (t.startsWith("[") && t.endsWith("]") && t.length() > 2) {
++                    String name = t.substring(1, t.length() - 1).trim().toLowerCase(java.util.Locale.ROOT);
++                    cur = secs.computeIfAbsent(name, k -> new LinkedHashMap<>());
++                    continue;
++                }
++                int e = t.indexOf('=');
++                if (e > 0 && !t.startsWith(";") && !t.startsWith("#")) cur.put(t.substring(0, e).trim(), t.substring(e + 1).trim());
+             }
+         }
+         kv.putIfAbsent("language", stubLanguage());
+@@ -235,8 +246,12 @@ public final class SekSetup {
+         if (saveDir != null) kv.putIfAbsent("save_dir", saveDir);
+         if (isRelease(ctx)) kv.put("log", "0");   // a release (assets/sek/release.txt): the stub's log off (applyEnv: at every start)
+         else kv.putIfAbsent("log", "1");
+-        StringBuilder b = new StringBuilder("[stub]\r\n");
+-        for (Map.Entry<String, String> e : kv.entrySet()) b.append(e.getKey()).append('=').append(e.getValue()).append("\r\n");
++        StringBuilder b = new StringBuilder();
++        for (Map.Entry<String, Map<String, String>> s : secs.entrySet()) {
++            if (b.length() > 0) b.append("\r\n");
++            b.append('[').append(s.getKey()).append("]\r\n");
++            for (Map.Entry<String, String> e : s.getValue().entrySet()) b.append(e.getKey()).append('=').append(e.getValue()).append("\r\n");
++        }
+         writeText(f, b.toString());
+     }
+ 

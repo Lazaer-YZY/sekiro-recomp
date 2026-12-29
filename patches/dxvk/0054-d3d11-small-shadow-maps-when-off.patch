@@ -1,0 +1,23 @@
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index b9dbc3a..ae38d0f 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -33,6 +33,18 @@ namespace dxvk {
+     imageInfo.extent.width    = m_desc.Width;
+     imageInfo.extent.height   = m_desc.Height;
+     imageInfo.extent.depth    = m_desc.Depth;
++
++    // Sekiro port: DXVK_SEK_SMALL_SHADOW=1, only for a start with shadows off: the game still makes its shadow
++    // maps (about 126 MB of D16) and reads none of them. The image gets a sixteenth of each side; the game's own
++    // description stays, so its views and viewports are made as before. With shadows on this would be visible.
++    static const bool s_sekSmallShadow = env::getEnvVar("DXVK_SEK_SMALL_SHADOW") == "1";
++
++    if (s_sekSmallShadow && (m_desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) && !vkImage
++     && (m_desc.Format == DXGI_FORMAT_R16_TYPELESS || m_desc.Format == DXGI_FORMAT_D16_UNORM)
++     && m_desc.Width >= 1024 && m_desc.Height >= 1024 && m_desc.MipLevels == 1) {
++      imageInfo.extent.width  /= 16;
++      imageInfo.extent.height /= 16;
++    }
+     imageInfo.numLayers       = m_desc.ArraySize;
+     imageInfo.mipLevels       = m_desc.MipLevels;
+     imageInfo.usage           = VK_IMAGE_USAGE_TRANSFER_SRC_BIT

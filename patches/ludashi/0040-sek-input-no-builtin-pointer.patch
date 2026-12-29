@@ -1,0 +1,12 @@
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1207,7 +1207,8 @@
+         if (!hasFocus && sekControls != null) sekControls.release();   // Sekiro port: the controls
+ 
+         if (hasFocus && cursorLock) {
+-            touchpadView.requestPointerCapture();
++            // Sekiro port: only with a mouse the player can use (a built-in pointer must not reach the game)
++            if (com.sekirorecomp.controls.SekControls.allowPointerCapture()) touchpadView.requestPointerCapture();
+             touchpadView.requestFocus();
+         }
+         else if (!hasFocus)

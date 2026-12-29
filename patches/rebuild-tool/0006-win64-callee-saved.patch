@@ -1,0 +1,80 @@
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -31,6 +31,9 @@
+   bool aarch64 = true;         // target: picks the few target-specific bits (yield hint)
+   bool storeFlagsAtCalls = false; // also store NZCV before calls and returns (x86 flags are dead there; tail jumps always store)
+   bool calleeSaved = true;       // after a call, rbx rbp r12-r15 are still what they were (the SysV ABI), so they are not reloaded
++  // With calleeSaved, a Windows x64 image (Sekiro port patch 0006): rsi, rdi and xmm6-xmm15 are callee-saved as well, so they are not
++  // reloaded after a call either (every unit reloaded them after every call before).
++  bool win64CalleeSaved = false;
+   // With calleeSaved: a direct call's target vaddr -> the callee keeps rbx rbp r12-r15 (an unwind-table function start). A target it rejects
+   // (code found only as a call target: hand-written assembly such as OpenSSL perlasm squaring internals, which returns values in rbp and
+   // r12-r15) gets every register reloaded after the call. Unset: every callee keeps them. (Sekiro port patch 0003.)
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -431,12 +431,16 @@
+     if (!gprUsed[i]) continue;
+     // rbx 3, rbp 5, r12-r15: callee-saved, still what the spill stored
+     if (m.O.calleeSaved && !savedToo && (i == 3 || i == 5 || (i >= 12 && i <= 15))) continue;
++    if (m.O.calleeSaved && m.O.win64CalleeSaved && !savedToo && (i == 6 || i == 7)) continue; // rsi, rdi (Win64)
+     if (i >= 16 && !m.O.storeFlagsAtCalls) continue; // PF/AF are dead after a call
+     if (i < 16) B.CreateStore(B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, gregs) + 8 * i), Align(8)), gpr[i]);
+     else B.CreateStore(B.CreateZExt(B.CreateAlignedLoad(I32, gep(i == 16 ? offsetof(Core::CPUState, pf_raw) : offsetof(Core::CPUState, af_raw)), Align(4)), I64), gpr[i]);
+   }
+-  for (unsigned i = 0; i < NumStaticFPR; ++i)
+-    if (xmmUsed[i]) B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
++  for (unsigned i = 0; i < NumStaticFPR; ++i) {
++    if (!xmmUsed[i]) continue;
++    if (m.O.calleeSaved && m.O.win64CalleeSaved && !savedToo && i >= 6 && i <= 15) continue; // xmm6-xmm15 (Win64)
++    B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
++  }
+ }
+ 
+ // Every used register from the context (after a hook callback, which may have changed any of them, callee-saved ones included).
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -32,6 +32,7 @@
+   bool verify = false;           // run the LLVM verifier on every module
+   bool storeFlagsAtCalls = false; // see LowerOptions
+   bool calleeSaved = true;        // see LowerOptions
++  bool win64CalleeSaved = false;  // see LowerOptions (--win64-callee-saved)
+   bool dirtyCheck = true;         // every unit tests bbr_dirty[its index] first (--no-dirty-check)
+   bool resumeEntries = false;     // see LowerOptions
+   bool tsoAlignCheck = true;      // see LowerOptions (--tso-unaligned=check|trap)
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -708,6 +708,7 @@
+   lo.aarch64 = opt.target.aarch64;
+   lo.storeFlagsAtCalls = opt.storeFlagsAtCalls;
+   lo.calleeSaved = opt.calleeSaved;
++  lo.win64CalleeSaved = opt.win64CalleeSaved;
+   lo.resumeEntries = opt.resumeEntries;
+   lo.isKnownUnit = [&starts](uint64_t v) { return std::binary_search(starts.begin(), starts.end(), v); };
+   // Callees that keep rbx rbp r12-r15: starts of unwind-table functions, module entries and PLT stubs (kind 0-2); not the code found only as a
+@@ -760,7 +761,7 @@
+     KeyHash& h = globalKey;
+     h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
+     h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
+-    h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3 | (uint64_t)opt.calleeSaved << 4 /* 0003: abiCallee */); h.u64((uint64_t)opt.granular);
++    h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3 | (uint64_t)opt.calleeSaved << 4 /* 0003: abiCallee */ | (uint64_t)opt.win64CalleeSaved << 5 /* 0006 */); h.u64((uint64_t)opt.granular);
+     // Memory ordering: the levels are per function and go into the shard keys below, so a changed range file only rebuilds the shards it touches. A build
+     // that is Off everywhere keeps the key it had before the levels existed.
+     if (!liftOpt.tsoAllOff() || opt.lockDmb || opt.target.rcpcImmo) { h.str("tso"); h.u64(opt.tsoAlignCheck | opt.lockDmb << 1 | opt.target.rcpcImmo << 2 | !liftOpt.tsoAllOff() << 3); }
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -104,6 +104,7 @@
+         "  --manifest <file>    build manifest of an earlier build of this image (needs --resume): kept shards must match its object hashes, the library is checked against it\n"
+         "  --manifest-out <file>  write the manifest of this build (needs --resume): shard keys, object and library SHA-256\n"
+         "  --no-callee-saved    reload rbx, rbp, r12-r15 after calls too (default: the SysV callee-saved set is trusted)\n"
++        "  --win64-callee-saved also trust rsi, rdi and xmm6-xmm15 after calls (a Windows x64 image: its callee-saved set)\n"
+         "  --ndk <dir>          Android NDK for --so\n"
+         "  --bundle-dir <dir>   self-contained build: the bundle directory (default: <exe>/../share/bb-recomp, if present)\n"
+         "  --helpers-dir <dir>  the x87 helper sources (default: helpers of the build)\n"
+@@ -272,6 +273,7 @@
+     else if (is("--resume-entries")) cc.resumeEntries = true;
+     else if (is("--no-dirty-check")) cc.dirtyCheck = false;
+     else if (is("--no-callee-saved")) cc.calleeSaved = false;
++    else if (is("--win64-callee-saved")) cc.win64CalleeSaved = true;
+     else if (is("--variants")) cc.variantPaths.push_back(arg());
+     else if (is("--variant-report")) cc.variantReport = true;
+     else if (is("--manifest")) cc.manifestIn = arg();

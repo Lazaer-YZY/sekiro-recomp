@@ -1,0 +1,469 @@
+--- a/src/asmtest.cpp
++++ b/src/asmtest.cpp
+@@ -275,6 +275,10 @@
+   if (!jit.compile(CodeBase, CodeBase + sizeof code)) return "FAIL compile: " + jit.err + jit.liftFailure;
+   Jit::Fn entry = jit.find(CodeBase);
+   if (!entry) return "FAIL no entry";
++  // --entry-diet (patch 0012): a probe (flag set) goes to <unit>_r, the ordinary entry has no flag test; <unit>_d sets rip to the unit and returns.
++  Jit::Fn resumeEntry = g_jitEntryDiet ? jit.findSym(CodeBase, kResumeSuffix) : entry;
++  Jit::Fn dirtyStub = g_jitEntryDiet ? jit.findSym(CodeBase, kDirtyStubSuffix) : nullptr;
++  if (!resumeEntry || (g_jitEntryDiet && !dirtyStub)) return "FAIL no <unit>_r / <unit>_d: " + jit.err;
+   struct sigaction sa {}; sa.sa_handler = jitOnSignal; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_NODEFER | SA_ONSTACK;
+   static char altstack[1 << 16];
+   stack_t ss {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack; sigaltstack(&ss, nullptr);
+@@ -283,9 +287,14 @@
+   auto run = [&](uint64_t rip, uint64_t flag, uint64_t rbx) -> int { // 0 reached hlt, 1 returned without hlt, 2 failed
+     reset(); st.rip = rip; st.gregs[3] = rbx; st._pad1 = flag;
+     g_haltKind = 0;
+-    if (sigsetjmp(g_halt, 1) == 0) { entry(&st); return 1; }
++    if (sigsetjmp(g_halt, 1) == 0) { (flag ? resumeEntry : entry)(&st); return 1; }
+     return g_haltKind == 1 ? 0 : 2;
+   };
++  if (dirtyStub) {
++    reset(); st.rip = 0; st.gregs[0] = 77; g_haltKind = 0;
++    if (sigsetjmp(g_halt, 1) == 0) dirtyStub(&st); else return "FAIL the dirty stub ran guest code";
++    if (st.rip != CodeBase || st.gregs[0] != 77) return "FAIL the dirty stub must only set rip to the unit: rip " + std::to_string(st.rip);
++  }
+   if (run(CodeBase, 0, 0) != 0 || st.gregs[0] != 8) return "FAIL ordinary run: rax " + std::to_string(st.gregs[0]);
+   if (run(R, 1, 5) != 0 || st.gregs[0] != 8 || st._pad1 != 0) return "FAIL resume at the call-return address: rax " + std::to_string(st.gregs[0]) + " flag " + std::to_string(st._pad1);
+   if (run(R, 1, 40) != 0 || st.gregs[0] != 43) return "FAIL resume keeps the registers: rax " + std::to_string(st.gregs[0]);
+@@ -331,6 +340,10 @@
+   Jit::Fn entry = jit.find(CodeBase);
+   Jit::Fn trapUnit = jit.find(CodeBase + 0x100);
+   if (!entry || !trapUnit) return "FAIL no entry";
++  // --entry-diet (patch 0012): the probes (flag set) go to <unit>_r; the unit without cases has a <unit>_r that only declines.
++  Jit::Fn resumeEntry = g_jitEntryDiet ? jit.findSym(CodeBase, kResumeSuffix) : entry;
++  if (g_jitEntryDiet) trapUnit = jit.findSym(CodeBase + 0x100, kResumeSuffix);
++  if (!resumeEntry || !trapUnit) return "FAIL no <unit>_r: " + jit.err;
+   struct sigaction sa {}; sa.sa_handler = jitOnSignal; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_NODEFER | SA_ONSTACK;
+   static char altstack[1 << 16];
+   stack_t ss {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack; sigaltstack(&ss, nullptr);
+@@ -341,7 +354,7 @@
+     reset(); st.rip = rip; st.gregs[0] = rax; st.gregs[3] = rbx; st._pad1 = flag;
+     memcpy(&st.flags[24], &nzcv, 4);
+     g_haltKind = 0;
+-    if (sigsetjmp(g_halt, 1) == 0) { entry(&st); return 1; }
++    if (sigsetjmp(g_halt, 1) == 0) { (flag ? resumeEntry : entry)(&st); return 1; }
+     return g_haltKind == 1 ? 0 : 2;
+   };
+   auto expect = [&](const char* what, uint64_t got, uint64_t want) -> std::string {
+@@ -833,6 +846,7 @@
+     else if (is("--tso-unaligned=check")) g_tsoAlignCheck = true;
+     else if (is("--lock-dmb")) g_lockDmb = true;
+     else if (is("--resume-selftest")) resumeTest = true;
++    else if (is("--entry-diet")) g_jitEntryDiet = true; // patch 0012: every test lowers with entryPatch + resumeSymbol (the self-tests use <unit>_r / <unit>_d)
+     else if (is("--hook-selftest")) hookTest = true;
+     else if (is("--granular-selftest")) granularTest = true;
+     else if (is("--variant-selftest")) variantTest = true;
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -267,10 +267,11 @@
+         p.tg[p.n] = it->second.target[i]; p.cn[p.n] = it->second.count[i]; ++p.n;
+       }
+       if (!p.n) continue;
+-      if (!baseVar) { ++st.noBase; continue; }
++      if (g.fixedBase) p.base = ConstantInt::get(I64, g.fixedBase);
++      else if (!baseVar) { ++st.noBase; continue; }
+       // g.localBase: reuse only a load in the call's own block (a short live range); else any dominating load (fewer loads, but the
+       // image base may then stay in a callee-saved register across the function's other calls).
+-      if (!baseLoads.empty()) {
++      if (!p.base && !baseLoads.empty()) {
+         if (g.localBase) {
+           for (LoadInst* li : baseLoads) if (li->getParent() == c->getParent() && li->comesBefore(c)) { p.base = li; break; }
+         } else {
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -34,6 +34,7 @@
+   uint64_t hash = 0;    // FNV-1a of the data lines (not the comments)
+   size_t targets = 0;
+   bool localBase = false; // BBR_DISPATCH_GUARD_BASE=local: the image base from a load in the call's block or a new one, never a far one
++  uint64_t fixedBase = 0; // --fixed-image-base (patch 0012): the image base is this constant (the units have no bbr_image_base load)
+ };
+ struct DispatchGuardStats {
+   uint64_t tagged = 0, guardedCalls = 0, guards = 0, notUnit = 0, noBase = 0;
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -158,6 +158,26 @@
+   auto* aty = ArrayType::get(ent, es.size());
+   new GlobalVariable(m, aty, true, GlobalValue::ExternalLinkage, ConstantArray::get(aty, es), "bbr_units");
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, units.size()), "bbr_unit_count");
++  // Entry diet (patch 0012): bbr_unit_dstub[i] / bbr_unit_resume[i] = address of <unit>_d / <unit>_r minus the address of the slot itself (i32,
++  // PC-relative: a static relocation, nothing for the loader). The runtime patches a dirty unit's first instruction to `b <unit>_d` at load, and
++  // enters a resume probe through <unit>_r (docs/RECOMP_ABI.md "Resume entries": flag set before, still set after when declined).
++  auto relTable = [&](const char* suffix, const char* name) {
++    auto* t = ArrayType::get(i32, units.size());
++    auto* gv = new GlobalVariable(m, t, true, GlobalValue::ExternalLinkage, nullptr, name);
++    std::vector<Constant*> xs; xs.reserve(units.size());
++    for (size_t i = 0; i < units.size(); ++i) {
++      auto* f = Function::Create(fty, GlobalValue::ExternalLinkage, unitName(units[i]) + suffix, &m);
++      f->setVisibility(GlobalValue::HiddenVisibility);
++      Constant* idx[] = {ConstantInt::get(i64, 0), ConstantInt::get(i64, i)};
++      Constant* slot = ConstantExpr::getInBoundsGetElementPtr(t, gv, idx);
++      xs.push_back(ConstantExpr::getTrunc(ConstantExpr::getSub(ConstantExpr::getPtrToInt(f, i64), ConstantExpr::getPtrToInt(slot, i64)), i32));
++    }
++    gv->setInitializer(ConstantArray::get(t, xs));
++  };
++  if (opt.entryPatch) relTable(kDirtyStubSuffix, "bbr_unit_dstub");
++  if (opt.resumeSymbols) relTable(kResumeSuffix, "bbr_unit_resume");
++  // bbr_fixed_image_base: 0, or the image base the units were built for (--fixed-image-base): the runtime must not use them for an image elsewhere.
++  new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, opt.fixedImageBase), "bbr_fixed_image_base");
+   auto arr64 = [&](const std::vector<uint64_t>& v, const char* name) {
+     std::vector<Constant*> xs; xs.reserve(v.size());
+     for (uint64_t h : v) xs.push_back(ConstantInt::get(i64, h));
+@@ -274,10 +294,16 @@
+       al->setVisibility(GlobalValue::HiddenVisibility);
+     }
+   }
+-  new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, (opt.resumeEntries ? 1 : 0) | (opt.dirtyCheck ? 2 : 0) | (haveVariants ? 4 : 0) | (haveHooks ? 8 : 0) |
+-                                                                                                                (std::find(granularFlags.begin(), granularFlags.end(), 1) != granularFlags.end() ? 16 : 0)), "bbr_abi_flags");
++  // bit 1 (dirty test in the units) is off with --entry-patch (bit 5: the runtime patches dirty units' entries instead); bit 6: bbr_unit_resume;
++  // bit 7: bbr_fixed_image_base is set.
++  new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, (opt.resumeEntries ? 1 : 0) | (opt.dirtyCheck && !opt.entryPatch ? 2 : 0) | (haveVariants ? 4 : 0) | (haveHooks ? 8 : 0) |
++                                                                                                                (std::find(granularFlags.begin(), granularFlags.end(), 1) != granularFlags.end() ? 16 : 0) |
++                                                                                                                (opt.entryPatch ? 32 : 0) | (opt.resumeSymbols ? 64 : 0) | (opt.fixedImageBase ? 128 : 0)), "bbr_abi_flags");
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, imageHash), "bbr_image_hash");
+-  new GlobalVariable(m, i32, true, GlobalValue::ExternalLinkage, ConstantInt::get(i32, kBbrAbiVersion), "bbr_abi_version");
++  // ABI 3 (patch 0012) only with an entry-diet option: a runtime that knows only 2 must refuse such a library (it would run dirty units, enter
++  // resume probes at the ordinary entry, or run the units for an image at another base).
++  const bool diet = opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase;
++  new GlobalVariable(m, i32, true, GlobalValue::ExternalLinkage, ConstantInt::get(i32, diet ? kBbrAbiVersionDiet : kBbrAbiVersion), "bbr_abi_version");
+   new GlobalVariable(m, i64, false, GlobalValue::ExternalLinkage, ConstantInt::get(i64, 0), "bbr_image_base");
+   std::string obj;
+   if (!emitObject(m, tm, obj)) return false;
+@@ -717,7 +743,14 @@
+   for (const Func& f : funcs) if (f.kind <= 2) abiStarts.push_back(f.start);
+   std::sort(abiStarts.begin(), abiStarts.end());
+   lo.abiCallee = [&abiStarts](uint64_t v) { return std::binary_search(abiStarts.begin(), abiStarts.end(), v); };
+-  lo.dirtyCheck = opt.dirtyCheck;
++  lo.dirtyCheck = opt.dirtyCheck && !opt.entryPatch; // --entry-patch: the runtime patches dirty units' entries instead (patch 0012)
++  lo.entryPatch = opt.entryPatch;
++  lo.resumeSymbol = opt.resumeSymbols;
++  if (opt.fixedImageBase) { lo.fixedImageBase = true; lo.imageBase = opt.fixedImageBase; }
++  if ((opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) && !opt.variantPaths.empty()) {
++    bbrError("--entry-patch, --resume-symbols and --fixed-image-base do not support --variants yet (the variant units would keep the old entry)");
++    return 1;
++  }
+   lo.tsoAlignCheck = opt.tsoAlignCheck;
+   lo.lockDmb = opt.lockDmb;
+   if (const char* pf = getenv("BBR_PREFETCH"); pf && strcmp(pf, "1") == 0) lo.prefetch = true; // rebuild-tool 0010 (variants inherit it through vj.lower)
+@@ -740,13 +773,15 @@
+   bool haveGuards = false;
+   DispatchGuardStats guardTot;
+   if (const char* gp = getenv("BBR_DISPATCH_GUARDS"); gp && *gp && wantCode) {
+-    if (!opt.dirtyCheck) { bbrError("BBR_DISPATCH_GUARDS needs the units' dirty test (--no-dirty-check was given)"); return 1; }
++    // (--entry-patch: a guarded direct call lands on the patched entry of a dirty callee, like any direct call)
++    if (!opt.dirtyCheck && !opt.entryPatch) { bbrError("BBR_DISPATCH_GUARDS needs the units' dirty test (--no-dirty-check was given)"); return 1; }
+     // An instrumented build with guards would count code the profile-use build does not have in the same shape.
+     if (const char* pg = getenv("BBR_PGO_GEN"); pg && *pg && *pg != '0') { bbrError("BBR_DISPATCH_GUARDS with BBR_PGO_GEN: instrument the unguarded library"); return 1; }
+     std::string e;
+     if (!loadDispatchGuards(gp, guards, e)) { bbrError("%s", e.c_str()); return 1; }
+     const char* gb = getenv("BBR_DISPATCH_GUARD_BASE");
+     guards.localBase = gb && strcmp(gb, "local") == 0;
++    guards.fixedBase = opt.fixedImageBase;
+     if (gb && *gb && !guards.localBase && strcmp(gb, "reuse") != 0) { bbrError("BBR_DISPATCH_GUARD_BASE=%s: reuse (default) or local", gb); return 1; }
+     haveGuards = true;
+     say("dispatch guards: %zu sites, %zu targets from %s (hash %016" PRIx64 ", image base %s)\n", guards.sites.size(), guards.targets, gp, guards.hash,
+@@ -775,6 +810,8 @@
+     // guardDispatchSites, build without --resume)
+     if (haveGuards) { h.str("dispatch-guards"); h.u64(guards.hash); h.u64(guards.localBase); }
+     if (lo.prefetch) h.str("prefetch"); // (a build without it keeps its key)
++    // entry diet, patch 0012 (a build without it keeps its key)
++    if (opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) { h.str("entry-diet"); h.u64((uint64_t)opt.entryPatch | (uint64_t)opt.resumeSymbols << 1); h.u64(opt.fixedImageBase); }
+   }
+   const std::string optionsKey = globalKey.hex();
+   // Per shard: the function range, the functions, and the hook sites (address, resume points) that lie in the code of the shard. That code is its functions plus
+@@ -1194,6 +1231,14 @@
+   }
+   if (tot.granularUnits) say("granular entries: %" PRIu64 " units (%" PRIu64 " functions), %" PRIu64 " entry points in their dispatch switches\n", tot.granularUnits, granularAll ? tot.funcs : (uint64_t)granular.size(), tot.granularCases);
+   if (opt.resumeEntries) say("resume entries: %" PRIu64 " call-return blocks reachable through the unit-entry resume switch\n", tot.resumeCases);
++  if (opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase) {
++    std::string what;
++    auto add = [&](const std::string& s) { what += (what.empty() ? " " : "; ") + s; };
++    if (opt.entryPatch) add("dirty units patched at load (<unit>_d stubs, no test)");
++    if (opt.resumeSymbols) add("resume switch in <unit>_r");
++    if (opt.fixedImageBase) { char fb[48]; snprintf(fb, sizeof fb, "image base fixed at %#" PRIx64, opt.fixedImageBase); add(fb); }
++    say("entry diet (ABI %u):%s\n", kBbrAbiVersionDiet, what.c_str());
++  }
+   if (!catalog.groups.empty() || !catalog.hooks.empty()) {
+     size_t hc = 0; for (uint8_t c : hookCompiled) hc += c;
+     say("variants: %zu groups in the catalogs (%" PRIu64 " touch code), %" PRIu64 " variants planned, %" PRIu64 " built (%" PRIu64 " units, %" PRIu64 " only in the variant), %" PRIu64 " skipped, %" PRIu64 " writes outside any function, %" PRIu64 " cave pieces, %.2f MB of code, %.1f s\n",
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -35,6 +35,12 @@
+   bool win64CalleeSaved = false;  // see LowerOptions (--win64-callee-saved)
+   bool dirtyCheck = true;         // every unit tests bbr_dirty[its index] first (--no-dirty-check)
+   bool resumeEntries = false;     // see LowerOptions
++  // Entry diet (patch 0012, ABI 3; docs: the Sekiro port's our notes): --entry-patch (no dirty test: the runtime patches
++  // a dirty unit's entry to <unit>_d, table bbr_unit_dstub), --resume-symbols (the resume switch in <unit>_r, table bbr_unit_resume),
++  // --fixed-image-base <hex> (addresses are constants; the runtime must refuse an image elsewhere: bbr_fixed_image_base). --entry-diet <hex>: all three.
++  bool entryPatch = false;
++  bool resumeSymbols = false;
++  uint64_t fixedImageBase = 0;
+   bool tsoAlignCheck = true;      // see LowerOptions (--tso-unaligned=check|trap)
+   bool lockDmb = false;           // see LowerOptions (--lock-dmb)
+   std::string tsoRangesSha;       // SHA-256 of the --tso-ranges file (the summary and libbbaot.json name it)
+--- a/src/jit_host.cpp
++++ b/src/jit_host.cpp
+@@ -82,7 +82,7 @@
+     sm[jit->mangleAndIntern(n)] = {orc::ExecutorAddr::fromPtr(p), JITSymbolFlags::Exported | JITSymbolFlags::Callable};
+   };
+   sym("bbr_trap", (void*)&bbr_trap); sym("bbr_dispatch", (void*)&Jit::dispatch); sym("bbr_dispatch_tail", (void*)&Jit::dispatchTail);
+-  sym("bbr_unwound", (void*)&Jit::unwound);
++  sym("bbr_unwound", (void*)&Jit::unwound); sym("bbr_dirty_entry", (void*)&Jit::dirtyEntry);
+   sym("bbr_cpuid", (void*)&bbr_cpuid); sym("bbr_rdtsc", (void*)&bbr_rdtsc); sym("bbr_processor_id", (void*)&bbr_processor_id);
+   sym("bbr_set_rounding", (void*)&bbr_set_rounding); sym("bbr_xgetbv", (void*)&bbr_xgetbv); sym("bbr_syscall", (void*)&bbr_syscall);
+   sym("bbr_hook_slot", (void*)g_hookSlot);
+@@ -115,6 +115,7 @@
+       LowerOptions lo;
+       lo.liftBase = j.liftBase; lo.imageSize = j.imageSize; lo.fixedImageBase = true; lo.imageBase = j.liftBase;
+       lo.aarch64 = false; lo.hiddenUnits = false; lo.calleeSaved = j.calleeSaved; lo.resumeEntries = j.resumeEntries; lo.storeFlagsAtCalls = true;
++      lo.entryPatch = j.entryPatch; lo.resumeSymbol = j.resumeSymbol;
+       lo.isKnownUnit = [](uint64_t) { return false; };
+       lo.hookSites = j.hookSites;
+       lo.tsoAlignCheck = j.tsoAlignCheck; lo.lockDmb = j.lockDmb;
+@@ -152,6 +153,15 @@
+   return f;
+ }
+ 
++bool g_jitEntryDiet = false;
++Jit::Fn Jit::findSym(uint64_t addr, const char* suffix) {
++  if (!known.count(addr)) return nullptr;
++  auto r = jit->lookup(unitName(addr - liftBase) + suffix);
++  if (!r) { err = toString(r.takeError()); return nullptr; }
++  return r->toPtr<Fn>();
++}
++void Jit::dirtyEntry(CPUState* s, uint64_t vaddr) { s->rip = g_jit->liftBase + vaddr; }
++
+ void Jit::dispatch(CPUState* s, uint64_t target) {
+   Jit& j = *g_jit;
+   // A run timer (difftest) escapes with siglongjmp: it must not fire while we allocate or compile. SIGALRM stays
+--- a/src/jit_host.h
++++ b/src/jit_host.h
+@@ -26,6 +26,8 @@
+ extern volatile uint64_t g_trapArg;
+ void jitOnSignal(int sig);        // signal handler: records the signal and leaves through g_halt
+ 
++extern bool g_jitEntryDiet;        // bb-recomp-asmtest --entry-diet: every Jit lowers with entryPatch and resumeSymbol (patch 0012)
++
+ class Jit {
+  public:
+   Jit(const ElfImage& img, const LiftOptions& lo, const TargetSpec& ts);
+@@ -38,12 +40,15 @@
+   static void dispatch(CPUState* s, uint64_t target);
+   static void dispatchTail(CPUState* s);
+   static void unwound(CPUState* s);
++  static void dirtyEntry(CPUState* s, uint64_t vaddr); // bbr_dirty_entry: rip = the unit (the <unit>_d stubs of entryPatch)
++  Fn findSym(uint64_t addr, const char* suffix);      // <unit><suffix> of the unit entered at addr (entry diet: "_d", "_r"), or nullptr
+ 
+   // Where a dispatch to `target` may be compiled from: the end of the code range that holds it (0: not compilable).
+   std::function<uint64_t(uint64_t)> rangeEnd;
+   uint64_t liftBase = 0, imageSize = 0; // lifter base of the guest addresses; image span (constants inside are addresses)
+   uint32_t callExits = 0;               // call exits (ExitFunction/Call) in the units of the last compile
+   bool resumeEntries = false;           // lower with resume entries (call-return blocks re-enterable with the resume flag)
++  bool entryPatch = g_jitEntryDiet, resumeSymbol = g_jitEntryDiet; // LowerOptions (patch 0012): <unit>_d stubs, resume switch in <unit>_r
+   const HookSites* hookSites = nullptr; // native hook sites of the units compiled from now on (the lifter must have been given forceGuestOpcode for them)
+   bool calleeSaved = false;             // false: reload everything after calls (exact); true: the game's setting
+   bool tsoAlignCheck = true, lockDmb = false; // LowerOptions (the level comes from the LiftOptions)
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -106,6 +106,13 @@
+ 
+   Lower(ModuleCtx& mc, const IR::IRListView& ir, LowerResult* r, uint64_t entry, const UnitMeta* meta = nullptr);
+   void run();
++  // Entry diet (LowerOptions::entryPatch, resumeSymbol; patch 0012): after run(), define <name>_d and <name>_r. flagBr: the prologue's branch on the
++  // resume flag (successor 0: flag set), flagCases: its flag side is the resume switch (else the decline block).
++  // asResume: this Lower makes <name>_r (a second lowering of the same IR, kept to the flag side); needResumeCopy: the unit has resume cases, so
++  // UnitLowerer::lower runs such a second Lower. (A second lowering, not CloneFunction: ValueMap needs RTTI, which this LLVM build lacks.)
++  void entrySymbols();
++  llvm::CondBrInst* flagBr = nullptr;
++  bool flagCases = false, loweredHere = false, asResume = false, needResumeCopy = false;
+ 
+   // ---- helpers
+   static unsigned sz(const IR::IROp_Header* op) { return static_cast<unsigned>(op->Size); }
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Verifier.h>
++#include <llvm/Transforms/Utils/Local.h>
+ 
+ #include <algorithm>
+ #include <functional>
+@@ -702,8 +703,10 @@
+   const bool granular = meta && meta->granular;
+   const std::string name = unitName(entryVaddr);
+   F = cast<Function>(m.defFn(entryVaddr).getCallee());
++  if (asResume) F = cast<Function>(unitFnNamed(m, F->getName().str() + kResumeSuffix).getCallee());
+   F->setDoesNotThrow();
+   if (!F->empty()) { fprintf(stderr, "bb-recomp: unit %s lowered twice\n", name.c_str()); return; }
++  loweredHere = true;
+   S = F->getArg(0);
+   S->setName("s");
+   allocaBB = BasicBlock::Create(C, "entry", F);
+@@ -938,7 +941,8 @@
+     auto* rsw = newBB("resume");
+     auto* fi = newBB("flags");
+     auto* flag = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, _pad1)), Align(8));
+-    B.CreateCondBr(B.CreateICmpNE(flag, c64(0)), rsw, fi);
++    flagBr = B.CreateCondBr(B.CreateICmpNE(flag, c64(0)), rsw, fi);
++    flagCases = true;
+     B.SetInsertPoint(fi);
+     flagsInit();
+     B.CreateBr(bbOf[order[0]]);
+@@ -964,7 +968,7 @@
+     auto* fi = newBB("flags");
+     auto* decline = newBB("decline");
+     auto* flag = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, _pad1)), Align(8));
+-    B.CreateCondBr(B.CreateICmpNE(flag, c64(0)), decline, fi);
++    flagBr = B.CreateCondBr(B.CreateICmpNE(flag, c64(0)), decline, fi);
+     B.SetInsertPoint(decline);
+     B.CreateRetVoid();
+     B.SetInsertPoint(fi);
+@@ -982,6 +986,63 @@
+   for (auto& s : unsup) res->unsupported.push_back(s);
+ }
+ 
++// ------------------------------------------------------------------- entry diet (patch 0012) -------
++// <base>_d: `bbr_dirty_entry(s, vaddr)`, cold. The runtime branches here from the first instruction of a dirty unit, which it overwrites at load.
++static void defineDirtyStub(ModuleCtx& m, const std::string& base, uint64_t vaddr) {
++  auto* d = Function::Create(FunctionType::get(m.Void, {m.Ptr}, false), GlobalValue::ExternalLinkage, base + kDirtyStubSuffix, &m.M);
++  if (m.O.hiddenUnits) d->setVisibility(GlobalValue::HiddenVisibility);
++  d->addFnAttr(Attribute::NoUnwind); d->addFnAttr(Attribute::OptimizeForSize); d->addFnAttr(Attribute::MinSize); d->addFnAttr(Attribute::Cold);
++  d->setSection(".text.bbr_cold");
++  d->setAlignment(Align(4));
++  IRBuilder<> b(BasicBlock::Create(m.C, "entry", d));
++  auto* c = b.CreateCall(m.helper("bbr_dirty_entry", m.Void, {m.Ptr, m.I64}), {d->getArg(0), ConstantInt::get(m.I64, vaddr)});
++  c->setTailCall(true);
++  b.CreateRetVoid();
++}
++// <base>_r for a unit without resume cases: an alias of the module's `ret` (a probe is declined, the flag stays set).
++static void defineDecline(ModuleCtx& m, const std::string& base) {
++  Function* r = m.M.getFunction("bbr_resume_decline");
++  if (!r) {
++    r = Function::Create(FunctionType::get(m.Void, {m.Ptr}, false), GlobalValue::InternalLinkage, "bbr_resume_decline", &m.M);
++    r->addFnAttr(Attribute::NoUnwind); r->addFnAttr(Attribute::OptimizeForSize); r->addFnAttr(Attribute::MinSize);
++    r->setSection(".text.bbr_resume");
++    r->setAlignment(Align(4));
++    IRBuilder<>(BasicBlock::Create(m.C, "entry", r)).CreateRetVoid();
++  }
++  auto* a = GlobalAlias::create(m.Ptr, 0, GlobalValue::ExternalLinkage, base + kResumeSuffix, r, &m.M);
++  if (m.O.hiddenUnits) a->setVisibility(GlobalValue::HiddenVisibility);
++}
++// Drops a branch on the resume flag for an unconditional one to `to`, and the flag test if nothing else reads it.
++static void takeBranch(CondBrInst* br, BasicBlock* to) {
++  Value* cond = br->getCondition();
++  UncondBrInst::Create(to, br->getIterator());
++  br->eraseFromParent();
++  if (auto* ci = dyn_cast<Instruction>(cond); ci && ci->use_empty()) {
++    Value* ld = ci->getNumOperands() ? ci->getOperand(0) : nullptr;
++    ci->eraseFromParent();
++    if (auto* li = dyn_cast_or_null<Instruction>(ld); li && li->use_empty()) li->eraseFromParent();
++  }
++}
++
++void Lower::entrySymbols() {
++  if (!loweredHere) return;
++  if (asResume) {
++    // <name>_r: the flag side only (prologue, then the resume switch)
++    if (flagBr && flagCases) { takeBranch(flagBr, flagBr->getSuccessor(0)); removeUnreachableBlocks(*F); }
++    F->setSection(".text.bbr_resume");
++    return;
++  }
++  const std::string base = F->getName().str();
++  if (m.O.resumeSymbol) {
++    // the unit itself: the ordinary side only
++    if (flagBr) { takeBranch(flagBr, flagBr->getSuccessor(1)); removeUnreachableBlocks(*F); }
++    if (flagBr && flagCases) needResumeCopy = true;
++    else defineDecline(m, base);
++    flagBr = nullptr;
++  }
++  if (m.O.entryPatch) defineDirtyStub(m, base, entryVaddr);
++}
++
+ } // namespace bbr
+ 
+ // ------------------------------------------------------------------------------------- public API ----
+@@ -1012,6 +1073,14 @@
+   const auto& ir = *static_cast<const IR::IRListView*>(irView);
+   Lower l(impl_->m, ir, res, entry, meta);
+   l.run();
++  l.entrySymbols();
++  if (l.needResumeCopy) {
++    LowerResult scratch; // (the unit's statistics are counted once)
++    Lower r(impl_->m, ir, &scratch, entry, meta);
++    r.asResume = true;
++    r.run();
++    r.entrySymbols();
++  }
+ }
+ 
+ void UnitLowerer::reconfigure(const std::string& defPrefix, std::function<std::string(uint64_t)> callName) {
+@@ -1028,4 +1097,6 @@
+   IRBuilder<> b(bb);
+   b.CreateCall(m.helper("bbr_trap", m.Void, {m.Ptr, m.I64}), {f->getArg(0), ConstantInt::get(m.I64, BBR_TRAP_UNLIFTABLE | entry)});
+   b.CreateRetVoid();
++  if (m.O.resumeSymbol) defineDecline(m, f->getName().str());
++  if (m.O.entryPatch) defineDirtyStub(m, f->getName().str(), entry);
+ }
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -41,7 +41,14 @@
+   bool dirtyCheck = false;       // each unit starts with `if (bbr_dirty[index]) bbr_dirty_entry(s, vaddr)` (docs/RECOMP_ABI.md, "Dirty units")
+   std::function<int64_t(uint64_t)> unitIndex; // image vaddr -> index in bbr_units[] (dirtyCheck); -1: not a unit
+   bool resumeEntries = false;    // every call-return block is a resume entry of its unit (docs/RECOMP_ABI.md, "Resume entries")
+-  bool hiddenUnits = true;       // hidden visibility for the unit functions (off for the in-process JIT)
++  // Entry diet (Sekiro port patch 0012, ABI 3). entryPatch: no dirty test in the unit; every unit also gets <name>_d, a cold stub
++  // `bbr_dirty_entry(s, vaddr)` (section .text.bbr_cold), and the runtime overwrites the first instruction of a dirty unit with a branch to it
++  // (dirtiness is fixed at load: the trap units and SEK_AOT_DIRTY). resumeSymbol: the resume / granular entry switch is not at the unit's
++  // entry (no flag load and branch there) but in <name>_r, a copy of the unit entered only by the runtime with the resume flag set (section
++  // .text.bbr_resume); a unit without cases gets <name>_r = a shared `ret` that declines (the flag stays set). Every unit defines both symbols.
++  bool entryPatch = false;
++  bool resumeSymbol = false;
++  bool hiddenUnits = true;      // hidden visibility for the unit functions (off for the in-process JIT)
+   std::function<bool(uint64_t)> isKnownUnit; // image vaddr -> a unit with that entry exists (direct call)
+   std::function<std::string(uint64_t)> callName; // direct-call symbol of a target (isKnownUnit must be true for it); default unitName(vaddr)
+   std::string defPrefix;                        // prefix of the functions defined here ("bbr_" when empty); variants use "bbrv<k>_"
+@@ -96,4 +103,5 @@
+ };
+ 
+ std::string unitName(uint64_t vaddr); // "bbr_<hex>"
++constexpr const char* kDirtyStubSuffix = "_d", *kResumeSuffix = "_r"; // entry diet (LowerOptions::entryPatch, resumeSymbol)
+ std::string unitNameWith(const std::string& prefix, uint64_t vaddr); // "<prefix><hex>"
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -105,6 +105,10 @@
+         "  --manifest-out <file>  write the manifest of this build (needs --resume): shard keys, object and library SHA-256\n"
+         "  --no-callee-saved    reload rbx, rbp, r12-r15 after calls too (default: the SysV callee-saved set is trusted)\n"
+         "  --win64-callee-saved also trust rsi, rdi and xmm6-xmm15 after calls (a Windows x64 image: its callee-saved set)\n"
++        "  --entry-patch        no dirty test in the units: the runtime patches a dirty unit's first instruction to <unit>_d (ABI 3)\n"
++        "  --resume-symbols     the resume / granular entry switch in <unit>_r instead of a flag test at every unit entry (ABI 3)\n"
++        "  --fixed-image-base <hex>  image addresses as constants for an image that always loads at <hex> (ABI 3: the runtime checks it)\n"
++        "  --entry-diet <hex>   all three: --entry-patch --resume-symbols --fixed-image-base <hex>\n"
+         "  --ndk <dir>          Android NDK for --so\n"
+         "  --bundle-dir <dir>   self-contained build: the bundle directory (default: <exe>/../share/bb-recomp, if present)\n"
+         "  --helpers-dir <dir>  the x87 helper sources (default: helpers of the build)\n"
+@@ -274,6 +278,15 @@
+     else if (is("--no-dirty-check")) cc.dirtyCheck = false;
+     else if (is("--no-callee-saved")) cc.calleeSaved = false;
+     else if (is("--win64-callee-saved")) cc.win64CalleeSaved = true;
++    else if (is("--entry-patch")) cc.entryPatch = true;
++    else if (is("--resume-symbols")) cc.resumeSymbols = true;
++    else if (is("--fixed-image-base") || is("--entry-diet")) {
++      const bool all = is("--entry-diet");
++      const char* a = arg(); char* end = nullptr;
++      cc.fixedImageBase = strtoull(a, &end, 16);
++      if (!end || *end || !cc.fixedImageBase) { bbrError("%s: a hex image base (e.g. 0x140000000), not '%s'", all ? "--entry-diet" : "--fixed-image-base", a); return 1; }
++      if (all) cc.entryPatch = cc.resumeSymbols = true;
++    }
+     else if (is("--variants")) cc.variantPaths.push_back(arg());
+     else if (is("--variant-report")) cc.variantReport = true;
+     else if (is("--manifest")) cc.manifestIn = arg();
+--- a/src/version.h
++++ b/src/version.h
+@@ -10,4 +10,5 @@
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+ #define BBR_COMPILER_VERSION "1"
++constexpr unsigned kBbrAbiVersionDiet = 3; // Sekiro port patch 0012: a library built with --entry-patch, --resume-symbols or --fixed-image-base (tables bbr_unit_dstub, bbr_unit_resume, bbr_fixed_image_base)
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

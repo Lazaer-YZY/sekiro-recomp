@@ -1,0 +1,96 @@
+Sekiro port (0080, 2026-12-27; written before its first use; needs 0079): the new library replaces
+the old only whole and checked (the package's md5 for the CPU profile when known), the old is kept as libsekaot_prev.so, and comes back by itself
+when the first start does not show "functions N: matched N, changed 0" and the title. New file only; not wired in.
+PC cases and the pretend-phone run of the whole update: tools/menu_test/libupdate/run.sh (Sim: 24).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibRollback.java b/app/src/main/java/com/sekirorecomp/app/SekLibRollback.java
+new file mode 100644
+index 0000000..1354226
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibRollback.java
+@@ -0,0 +1,85 @@
++package com.sekirorecomp.app;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.security.MessageDigest;
++
++/**
++ * Sekiro port (2026-12-27; our notes; pending patch 0080, release after 0.2.3): the new library replaces
++ * the old one only when it is whole and checked, and the old one comes back by itself if the new one fails its first start.
++ *   install(): the build's result (C:\sek\libsekaot.so.new) is checked (the package's md5 for this CPU profile when it has one);
++ *              the current library becomes libsekaot_prev.so, the new one libsekaot.so, both by rename; lib_update.txt says "pending <id>".
++ *   afterStart(): at the next start's end, with aot_status.txt and whether the title was reached: "matched N, changed 0" and the title
++ *              -> prev goes, "ok <id>"; anything else -> the new one goes, prev is renamed back, "rolled back <id>" with the reason.
++ * Only our own three file names in C:\sek are ever touched; a file of another name is never removed. Not wired in (SekAotBuildService.install
++ * and the launcher's end-of-game call it in a later patch).
++ */
++public final class SekLibRollback {
++    private SekLibRollback() {}
++
++    static final String LIB = "libsekaot.so", NEW = "libsekaot.so.new", PREV = "libsekaot_prev.so", STATE = "lib_update.txt";
++    /** Room for the kept old library next to the new one (0.33 GB) plus margin. */
++    static final long PREV_ROOM = 400L << 20;
++
++    /** null when installed (state pending), else why not (the old library stays as it is and in use). */
++    public static String install(File sek, String libId, String expectedMd5, long freeBytes) {
++        File nw = new File(sek, NEW), cur = new File(sek, LIB), prev = new File(sek, PREV);
++        if (!nw.isFile() || nw.length() == 0) return "no new library to install";
++        if (expectedMd5 != null) {
++            String md5 = md5(nw);
++            if (!expectedMd5.equalsIgnoreCase(md5)) { nw.delete(); return "the new library is not the expected one (md5 " + md5 + "): not used, the current one stays"; }
++        }
++        if (cur.isFile() && freeBytes < PREV_ROOM) return "not enough free storage to keep the current library as a fallback: free about 400 MB of storage; it is installed then";
++        try {
++            if (cur.isFile()) {
++                if (prev.isFile()) prev.delete();                        // an older fallback of ours (its new library had already proven itself)
++                Files.move(cur.toPath(), prev.toPath(), StandardCopyOption.ATOMIC_MOVE);
++            }
++            Files.move(nw.toPath(), cur.toPath(), StandardCopyOption.ATOMIC_MOVE);
++            write(new File(sek, STATE), "pending " + libId + "\n");
++            return null;
++        } catch (Exception e) {
++            // put back what moved: the current library must be there after any failure
++            if (!cur.isFile() && prev.isFile()) prev.renameTo(cur);
++            return "install failed (" + e.getMessage() + "): the current library stays";
++        }
++    }
++
++    /** At the end of a start. Returns null when nothing was pending, "ok" when the new library proved itself, else the roll-back's line. */
++    public static String afterStart(File sek, String status, boolean reachedTitle) {
++        File st = new File(sek, STATE);
++        String s = read(st);
++        if (!s.startsWith("pending ")) return null;
++        String id = s.substring(8).trim();
++        if (SekLibUpdate.firstStartGood(status) && reachedTitle) {
++            new File(sek, PREV).delete();
++            write(st, "ok " + id + "\n");
++            return "ok";
++        }
++        File cur = new File(sek, LIB), prev = new File(sek, PREV);
++        String why = status == null ? "no status from the runtime" : status.contains(": not used") ? "the runtime refused it"
++                : !SekLibUpdate.firstStartGood(status) ? "not every function matched" : "the game did not reach the title";
++        if (!prev.isFile()) { write(st, "kept " + id + " (" + why + "; no fallback was kept)\n"); return "the new library failed (" + why + ") and no fallback was kept"; }
++        cur.delete();
++        if (!prev.renameTo(cur)) { write(st, "broken " + id + "\n"); return "the fallback could not be put back: Rebuild in Game > Recompiled code"; }
++        write(st, "rolled back " + id + " (" + why + ")\n");
++        return "The faster version did not start on this phone (" + why + "); the previous one is used again.";
++    }
++
++    static String md5(File f) {
++        try (InputStream in = new FileInputStream(f)) {
++            MessageDigest d = MessageDigest.getInstance("MD5"); byte[] b = new byte[1 << 16]; int n;
++            while ((n = in.read(b)) > 0) d.update(b, 0, n);
++            StringBuilder sb = new StringBuilder(); for (byte x : d.digest()) sb.append(String.format("%02x", x)); return sb.toString();
++        } catch (Exception e) { return "?"; }
++    }
++    static String read(File f) { try { return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8); } catch (Exception e) { return ""; } }
++    static void write(File f, String s) {
++        try { File t = new File(f.getPath() + ".tmp"); Files.write(t.toPath(), s.getBytes(StandardCharsets.UTF_8)); Files.move(t.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
++        catch (Exception ignored) {}
++    }
++}

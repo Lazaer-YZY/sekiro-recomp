@@ -1,0 +1,118 @@
+Sekiro port, 2026-12-23: a rebuild over a complete library keeps it in use until the new one is installed whole
+(one stage, progress in the stage2_* keys, rebuild_left=1 for the launcher to resume it in the background; no build screen);
+a library from another recompiler no longer sets needs_rebuild (the Menu offers "Rebuild (faster version available)").
+
+--- a/app/src/main/java/com/sekirorecomp/app/SekAot.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+@@ -53,7 +53,24 @@
+     /** Stage 1's library is installed for this exe and stage 2 has not finished. */
+     static boolean stage2Left(Context ctx, String exeSha) {
+         Map<String, String> m = read(ctx);
+-        return "built".equals(m.get("state")) && "1".equals(m.get("build_stage")) && exeSha.equals(m.get("exe_sha256"));
++        return "built".equals(m.get("state")) && ("1".equals(m.get("build_stage")) || "1".equals(m.get("rebuild_left")))
++                && exeSha.equals(m.get("exe_sha256"));
++    }
++
++    /** A complete library for this exe is installed and was not refused by the runtime (patch 0052: a rebuild then keeps it in
++     *  use until the new one is installed whole). Stage 1's library (build_stage=1) is not complete. */
++    static boolean fullLibFor(Context ctx, String exeSha, File driveC) {
++        Map<String, String> m = read(ctx);
++        return new File(driveC, "sek/libsekaot.so").isFile() && "built".equals(m.get("state")) && exeSha.equals(m.get("exe_sha256"))
++                && !"1".equals(m.get("build_stage")) && !"1".equals(m.get("needs_rebuild"));
++    }
++
++    /** rebuild_left=1 while a rebuild over a complete library has not finished (the launcher resumes it in the background). */
++    static void markRebuild(Context ctx, boolean left) {
++        Map<String, String> m = read(ctx);
++        if (left) m.put("rebuild_left", "1"); else m.remove("rebuild_left");
++        m.remove("stage2_error");
++        write(ctx, m);
+     }
+ 
+     /** True when the library for this exe still has to be built on the phone (a PC-built library also counts as present). */
+@@ -174,13 +191,11 @@
+             String built = m.containsKey("lib_exe_sha256") ? m.get("lib_exe_sha256") : m.get("exe_sha256");
+             if (libExeSha == null && built != null && !built.isEmpty()) libExeSha = built;
+             if (libExeSha != null) m.put("lib_exe_sha256", libExeSha);
+-            // built by another recompiler (an older or newer APK): still loads (the runtime checks every function), but the Menu
+-            // shows "Rebuild needed"; a refusal by the runtime (noteRuntime) sets the same flag with its own reason
+-            String libCompiler = compilerOf(m.get("tool")), apkCompiler = compilerOf(apkTool(ctx));
+-            if (!libCompiler.isEmpty() && !apkCompiler.isEmpty() && !libCompiler.equals(apkCompiler) && !m.containsKey("needs_rebuild")) {
+-                m.put("needs_rebuild", "1");
+-                m.put("reason", "built by recompiler " + libCompiler + ", this app has " + apkCompiler);
+-            }
++            // built by another recompiler (an older or newer APK): it still loads (the runtime checks every function); the Menu
++            // offers "Rebuild (faster version available)" from tool vs tool_apk (patch 0052: no longer "Rebuild needed", which
++            // stays for a refusal by the runtime or a DLL that is not its pair); clear the old flag of that kind
++            String reason = m.get("reason");
++            if (reason != null && reason.startsWith("built by recompiler ")) { m.remove("needs_rebuild"); m.remove("reason"); }
+         } else { m.remove("tool"); m.remove("lib_exe_sha256"); }
+         boolean stale = libExeSha != null && exeSha != null && !libExeSha.equals(exeSha);
+         if (stale) SekLog.w("AOT: the library was built for exe " + libExeSha.substring(0, Math.min(16, libExeSha.length())) + ": stale for this exe");
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -53,7 +53,12 @@
+     public static boolean present(Context ctx) { return toolFile(ctx).isFile(); }
+     public static boolean isRunning() { return running; }
+ 
+-    public static boolean inStage2() { return running && stage == 2; }
++    /** A rebuild over a complete library for this exe (patch 0052): no stage 1, the old library stays in use until the new one is
++     *  installed whole; progress goes to the stage2_* keys like stage 2's, so the status stays "built". */
++    static volatile boolean keepLib;
++
++    /** A build in the background while a library is in use (stage 2, or a rebuild over a complete library): no build screen. */
++    public static boolean inStage2() { return running && (stage == 2 || keepLib); }
+ 
+     public static void start(Context ctx, File exe, String sha, File driveC) { start(ctx, exe, sha, driveC, false); }
+ 
+@@ -96,7 +101,7 @@
+         worker = new Thread(() -> {
+             try { build(exe, sha, driveC); }
+             catch (Throwable t) { SekLog.e("AOT build", t); fail("The build stopped: " + t.getMessage()); }
+-            finally { running = false; child = null; stopSelf(); }
++            finally { running = false; keepLib = false; child = null; stopSelf(); }
+         }, "SekAotBuild");
+         worker.start();
+         return START_NOT_STICKY;
+@@ -128,6 +133,12 @@
+             int jobsCap = SekAotBuild.MAX_JOBS, attempts = 0;
+             File stage1Done = new File(work, ".stage1_installed");
+             stage = !(SekAot.twoStage(this) && SekAotBuild.hasHot(new File(data, "build.txt"))) ? 0 : stage1Done.isFile() ? 2 : 1;
++            keepLib = stage != 2 && SekAot.fullLibFor(this, sha, driveC);
++            if (keepLib) {
++                stage = 0;
++                SekAot.markRebuild(this, true);
++                log.println("rebuild over a complete library: one stage, the current library stays in use until the new one is installed");
++            }
+             log.println(stage == 0 ? "one-stage build" : "two-stage build, stage " + stage);
+             while (true) {
+                 if (cancel) { state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return; }
+@@ -261,6 +272,7 @@
+         m.put("source", "phone"); m.remove("error"); m.put("lib_exe_sha256", sha);
+         m.put("tool", SekAot.apkTool(this)); m.put("tool_apk", SekAot.apkTool(this)); m.remove("needs_rebuild"); m.remove("reason");
+         if (stage == 2) m.put("build_stage", "2"); else m.remove("build_stage");
++        m.remove("rebuild_left");
+         m.remove("stage2_percent"); m.remove("stage2_stage"); m.remove("stage2_error");
+         SekAot.write(this, m);
+         notifyNow(100, "Done: the next start uses the recompiled code");
+@@ -317,7 +329,7 @@
+     // ---- state and notification ----
+     void state(String st, int pct, String stage, String error) {
+         Map<String, String> m = SekAot.read(this);
+-        if (SekAotBuildService.stage == 2) {   // stage 1's library stays "built": stage 2's progress has keys of its own
++        if (SekAotBuildService.stage == 2 || keepLib) {   // the library in use stays "built": this build's progress has keys of its own
+             if (pct >= 0) m.put("stage2_percent", String.valueOf(pct));
+             m.put("stage2_stage", stage == null ? "" : stage);
+             if (error != null) m.put("stage2_error", error); else m.remove("stage2_error");
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -474,7 +474,8 @@
+             SekSettings.put(this, SekAot.RUN_DRIVE_C, driveC.getPath());
+             SekLog.i("setup done in " + (System.currentTimeMillis() - t0) + " ms");
+             if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()) {
+-                SekLog.i("AOT build: stage 2 continues in the background (paused while the game runs)");
++                SekLog.i("AOT build: " + ("1".equals(SekAot.read(this).get("rebuild_left")) ? "the rebuild" : "stage 2")
++                        + " continues in the background (paused while the game runs)");
+                 SekAotBuildService.start(this, runExe, sha, driveC, true);
+             }
+             if (SekAot.canBuild(this) && ((SekAotBuildService.isRunning() && !SekAotBuildService.inStage2()) || SekAot.needsBuild(this, sha, driveC))) {

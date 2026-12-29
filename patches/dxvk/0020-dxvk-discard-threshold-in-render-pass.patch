@@ -1,0 +1,16 @@
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 7722f12..d13616b 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -9212,7 +9212,10 @@ namespace dxvk {
+ 
+     // Ignore large buffers to keep memory overhead in check. Use a higher
+     // threshold when a render pass is active to avoid interrupting it.
+-    VkDeviceSize threshold = !m_flags.test(DxvkContextFlag::GpRenderPassBound)
++    // (Sekiro port: upstream 2.7.1 tested the flag inverted, so a full-buffer
++    // update of 16-256 KiB inside a render pass ended the pass: the G-buffer pass was
++    // split six times a frame by a 50 KiB instance-data upload.)
++    VkDeviceSize threshold = m_flags.test(DxvkContextFlag::GpRenderPassBound)
+       ? MaxDiscardSizeInRp
+       : MaxDiscardSize;
+ 

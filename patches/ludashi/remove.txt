@@ -1,0 +1,32 @@
+# Upstream files that sek_app_build.sh takes out of the work copy after the patches (exact names; one per line).
+# Winlator's launcher pictures: never shown (the smallest Android here is 9, which takes the adaptive icon of patch 0086).
+app/src/main/res/mipmap-hdpi/Thumbs.db
+app/src/main/res/mipmap-hdpi/ic_launcher.png
+app/src/main/res/mipmap-hdpi/ic_launcher_background.png
+app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png
+app/src/main/res/mipmap-hdpi/ic_launcher_monochrome.png
+app/src/main/res/mipmap-hdpi/ic_launcher_round.png
+app/src/main/res/mipmap-mdpi/Thumbs.db
+app/src/main/res/mipmap-mdpi/ic_launcher.png
+app/src/main/res/mipmap-mdpi/ic_launcher_background.png
+app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png
+app/src/main/res/mipmap-mdpi/ic_launcher_monochrome.png
+app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+app/src/main/res/mipmap-xhdpi/Thumbs.db
+app/src/main/res/mipmap-xhdpi/ic_launcher.png
+app/src/main/res/mipmap-xhdpi/ic_launcher_background.png
+app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png
+app/src/main/res/mipmap-xhdpi/ic_launcher_monochrome.png
+app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
+app/src/main/res/mipmap-xxhdpi/Thumbs.db
+app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+app/src/main/res/mipmap-xxhdpi/ic_launcher_background.png
+app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png
+app/src/main/res/mipmap-xxhdpi/ic_launcher_monochrome.png
+app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
+app/src/main/res/mipmap-xxxhdpi/Thumbs.db
+app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+app/src/main/res/mipmap-xxxhdpi/ic_launcher_background.png
+app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+app/src/main/res/mipmap-xxxhdpi/ic_launcher_monochrome.png
+app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png

@@ -1,0 +1,209 @@
+diff --git a/app/src/main/cpp/ludashix11/src/native_screen.cpp b/app/src/main/cpp/ludashix11/src/native_screen.cpp
+index 948bf46..6e3f7b8 100644
+--- a/app/src/main/cpp/ludashix11/src/native_screen.cpp
++++ b/app/src/main/cpp/ludashix11/src/native_screen.cpp
+@@ -8,10 +8,37 @@
+ #include "core/wire_extensions.h"
+ #include "core/atom_catalog.h"
+ #include <string_view>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <string>
+ #include <X11/extensions/presentproto.h>
+ 
+ namespace ludashi::x11 {
+ namespace {
++// Sekiro port: frame-time log for benchmarks. SekFrameLog.java sets SEK_FRAMELOG_FILE in the app process when the container's
++// environment has SEK_FRAMELOG=1; every present is then written there as "<window id hex> <CLOCK_MONOTONIC us>".
++// Called on the X server thread only.
++void SekFrameLogPresent(u32 window) {
++    static FILE* file;
++    static std::string path;
++    const char* want = getenv("SEK_FRAMELOG_FILE");
++    if (!want || !*want) {
++        if (file) { fclose(file); file = nullptr; path.clear(); }
++        return;
++    }
++    if (!file || path != want) {
++        if (file) fclose(file);
++        path = want;
++        file = fopen(want, "a");
++        if (!file) return;
++    }
++    timespec ts{};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    fprintf(file, "%x %lld\n", window, (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000);
++    static unsigned n;
++    if (++n % 32 == 0) fflush(file);
++}
+ bool TrackFrameRequests([[maybe_unused]] bool diagnostics) {
+ #ifdef LUDASHI_HOST_TEST
+     // Host renderers use serials to synchronize injected acquire and fence waits.
+@@ -455,6 +482,7 @@ void NativeScreen::Present(sp<PresentTicket> ticket) {
+         ticket->diagnosticQueued = std::chrono::steady_clock::now();
+     }
+     HudFrame(ticket->window);
++    SekFrameLogPresent(ticket->window);   // Sekiro port: frame-time log (SEK_FRAMELOG=1)
+     // Limit producer buffer reuse, not the Vulkan compositor. A compositor-only
+     // sleep made the game report unbounded FPS while rendering fewer frames.
+     const int limit = producerLimit.load(std::memory_order_relaxed);
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index ae2eed9..3858b53 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -168,6 +168,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     private XServer xServer;
+     private InputControlsManager inputControlsManager;
+     private ImageFs imageFs;
++    private android.content.BroadcastReceiver sekPadReceiver;   // Sekiro port: bench pad (SEK_PAD=1)
+     private FrameRating classicHud = null;
+     private WinlatorHUD modernHud = null;
+     private boolean graphicsControlsReady;
+@@ -1058,6 +1059,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     protected void onDestroy() {
++        if (sekPadReceiver != null) { unregisterReceiver(sekPadReceiver); sekPadReceiver = null; }   // Sekiro port
+         NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
+         runtimeStatusProbeStopped = true;
+         if (runtimeStatusProbeThread != null) runtimeStatusProbeThread.interrupt();
+@@ -1339,6 +1341,9 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+         if (exiting.get()) return;
+         com.winlator.cmod.steam.SteamLaunch.apply(this, shortcut, envVars);
++        com.winlator.cmod.core.SekFrameLog.configure(envVars.get("SEK_FRAMELOG"), imageFs.getRootDir());   // Sekiro port
++        if ("1".equals(envVars.get("SEK_PAD")) && sekPadReceiver == null)   // Sekiro port: bench pad
++            sekPadReceiver = com.winlator.cmod.core.SekPad.register(this, winHandler);
+         guestProgramLauncherComponent.setEnvVars(envVars);
+         guestProgramLauncherComponent.setTerminationCallback((status) -> runOnUiThread(this::exit));
+ 
+diff --git a/app/src/main/java/com/winlator/cmod/core/SekFrameLog.java b/app/src/main/java/com/winlator/cmod/core/SekFrameLog.java
+new file mode 100644
+index 0000000..2fe1708
+--- /dev/null
++++ b/app/src/main/java/com/winlator/cmod/core/SekFrameLog.java
+@@ -0,0 +1,32 @@
++package com.winlator.cmod.core;
++
++import android.system.Os;
++import android.util.Log;
++
++import java.io.File;
++import java.io.FileOutputStream;
++
++// Sekiro port: frame-time log for benchmarks. When the container's environment has SEK_FRAMELOG=1, C:\sek\frames.txt is
++// emptied and its path is put in this process's environment as SEK_FRAMELOG_FILE; the native X server (ludashix11,
++// NativeScreen::Present) then writes every present there as "<window id hex> <CLOCK_MONOTONIC us>".
++// tools/device/sek_app.sh frames reads it. Off by default.
++public final class SekFrameLog {
++    private SekFrameLog() {}
++
++    public static void configure(String flag, File rootDir) {
++        try {
++            if (!"1".equals(flag)) {
++                Os.unsetenv("SEK_FRAMELOG_FILE");
++                return;
++            }
++            File dir = new File(rootDir, "home/xuser/.wine/drive_c/sek");
++            dir.mkdirs();
++            File f = new File(dir, "frames.txt");
++            new FileOutputStream(f, false).close();
++            Os.setenv("SEK_FRAMELOG_FILE", f.getAbsolutePath(), true);
++            Log.i("SekFrames", "SEK_FRAMELOG=1: frame times to " + f);
++        } catch (Exception e) {
++            Log.e("SekFrames", "frame log not set up: " + e);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/winlator/cmod/core/SekPad.java b/app/src/main/java/com/winlator/cmod/core/SekPad.java
+new file mode 100644
+index 0000000..8dbb3a5
+--- /dev/null
++++ b/app/src/main/java/com/winlator/cmod/core/SekPad.java
+@@ -0,0 +1,66 @@
++package com.winlator.cmod.core;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++
++import com.winlator.cmod.inputcontrols.GamepadState;
++import com.winlator.cmod.winhandler.WinHandler;
++
++// Sekiro port: bench pad. When the container's environment has SEK_PAD=1, the broadcast com.sekirorecomp.android.PAD (only
++// from holders of android.permission.DUMP, i.e. adb's shell) sets a gamepad state that goes to the game through the same
++// fake-input path as the on-screen gamepad. tools/device/sek_app.sh pad sends it:
++//   am broadcast -a com.sekirorecomp.android.PAD --es s "b=<hex buttons> lx=<-1..1> ly= rx= ry= lt=<0..1> rt= d=<udlr, e.g. 1000>"
++//                [--ei t <ms>]   with t, everything is released t ms later (exact hold times, independent of adb's latency)
++// Buttons are bits 1 << ExternalController.IDX_BUTTON_* (A 0, B 1, X 2, Y 3, LB 4, RB 5, Select 6, Start 7, L3 8, R3 9).
++// Missing fields are 0, so "b=0" releases everything. Off by default.
++public final class SekPad {
++    public static final String ACTION = "com.sekirorecomp.android.PAD";
++
++    private SekPad() {}
++
++    public static GamepadState parse(String s) {
++        GamepadState g = new GamepadState();
++        if (s == null) return g;
++        for (String part : s.trim().split("\\s+")) {
++            int eq = part.indexOf('=');
++            if (eq <= 0) continue;
++            String k = part.substring(0, eq), v = part.substring(eq + 1);
++            try {
++                switch (k) {
++                    case "b": g.buttons = (short) Integer.parseInt(v, 16); break;
++                    case "lx": g.thumbLX = Float.parseFloat(v); break;
++                    case "ly": g.thumbLY = Float.parseFloat(v); break;
++                    case "rx": g.thumbRX = Float.parseFloat(v); break;
++                    case "ry": g.thumbRY = Float.parseFloat(v); break;
++                    case "lt": g.triggerL = Float.parseFloat(v); break;
++                    case "rt": g.triggerR = Float.parseFloat(v); break;
++                    case "d": for (int i = 0; i < 4 && i < v.length(); i++) g.dpad[i] = v.charAt(i) == '1'; break;
++                }
++            } catch (NumberFormatException ignored) {}
++        }
++        return g;
++    }
++
++    public static BroadcastReceiver register(Context context, WinHandler winHandler) {
++        Handler main = new Handler(Looper.getMainLooper());
++        Runnable release = () -> winHandler.writeSekPad(new GamepadState());
++        BroadcastReceiver r = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context c, Intent intent) {
++                if (winHandler == null) return;
++                main.removeCallbacks(release);
++                winHandler.writeSekPad(parse(intent.getStringExtra("s")));
++                int t = intent.getIntExtra("t", 0);
++                if (t > 0) main.postDelayed(release, t);
++            }
++        };
++        context.registerReceiver(r, new IntentFilter(ACTION), "android.permission.DUMP", null);
++        Log.i("SekPad", "SEK_PAD=1: bench pad listening for " + ACTION);
++        return r;
++    }
++}
+diff --git a/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java b/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
+index 7b6cd51..c8d78f1 100644
+--- a/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
++++ b/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
+@@ -651,6 +651,14 @@ public void setVibrationEnabledForSlot(int slot, boolean enabled) {
+         }
+     }
+ 
++    // Sekiro port: bench pad (core/SekPad.java, SEK_PAD=1), on a slot of its own like a physical controller.
++    private static final int SEK_PAD_DEVICE_ID = -0x5e4;
++
++    public void writeSekPad(GamepadState state) {
++        int slot = assignSlot(SEK_PAD_DEVICE_ID);
++        if (slot >= 0 && writers[slot] != null) writers[slot].writeGamepadState(state);
++    }
++
+     public void setXInputDisabled(boolean disabled) {
+         this.xinputDisabled = disabled;
+         this.xinputDisabledInitialized = true;

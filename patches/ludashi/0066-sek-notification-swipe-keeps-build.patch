@@ -1,0 +1,21 @@
+Sekiro port (0066, 2026-12-24): Winlator's NotificationService.onTaskRemoved no longer kills the process while a
+recompile waits or runs in it. Seen on the S10: after a swipe with a build waiting, SekGameService kept the process (0064) but
+this second onTaskRemoved killed it 1.7 s later (exit reason EXIT_SELF); the build came back only when Android restarted its
+service, about 4 min 20 s after the swipe. Without a recompile the swipe is as before. Next version (not 0.2.2: the build does
+come back by itself there).
+
+diff --git a/app/src/main/java/com/winlator/cmod/services/NotificationService.java b/app/src/main/java/com/winlator/cmod/services/NotificationService.java
+index d96465b..8e8354a 100644
+--- a/app/src/main/java/com/winlator/cmod/services/NotificationService.java
++++ b/app/src/main/java/com/winlator/cmod/services/NotificationService.java
+@@ -128,6 +128,10 @@ public class NotificationService extends Service {
+         stopSelf();
+         isRunning = false;
+         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
++        // Sekiro port (0066): a recompile waiting or running in this process outlives a swipe (0064); SekGameService ends the
++        // game's Wine itself. Seen on the S10: this kill ended the process 1.7 s after the swipe anyway, and the build only came
++        // back when Android restarted its service (about 4 min later)
++        if (com.sekirorecomp.app.SekAotBuildService.isRunning()) return;
+         android.os.Process.killProcess(android.os.Process.myPid());
+     }
+ 

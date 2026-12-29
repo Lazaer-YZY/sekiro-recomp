@@ -1,0 +1,38 @@
+Sekiro port, 2026-12-24 (our proposal): keep the AOT runtime's status file of the last three runs
+(C:\sek\aot_status.1.txt .. .3.txt, up to 1 MiB each) instead of deleting it at the next start, so an "AOT: exception" or
+"FRAME CLOBBERED" line (the recompiled code ending the game itself) is still there when a player saves a report. Only keeps files.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAot.java b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+index e563751..9e1c46f 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAot.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+@@ -143,6 +143,20 @@ public final class SekAot {
+     /** The runtime's load lines of the last run (SEK_AOT_STATUS=C:\sek\aot_status.txt): a line ending in
+      *  ": not used" means the library was refused (needs_rebuild=1), a "units at" line that it was used. The file is deleted
+      *  afterwards: the runtime appends per process. */
++    /** 0060: the runtime's status file of the last run becomes aot_status.1.txt, the older ones .2 and .3; the
++     *  oldest (.3, our own file, by its exact name) goes. An "AOT: exception" or "FRAME CLOBBERED" line there is the recompiled
++     *  code ending the game itself; the Save report shows the three with their times. The file's time stays as it was.
++     *  Only files up to 1 MiB are kept (three at most: 3 MiB). */
++    static void keepStatus(File f) {
++        if (f.length() > (1 << 20)) { SekLog.w("AOT status file " + (f.length() >> 10) + " KiB: not kept"); f.delete(); return; }   // size limit
++        File d = f.getParentFile();
++        File k1 = new File(d, "aot_status.1.txt"), k2 = new File(d, "aot_status.2.txt"), k3 = new File(d, "aot_status.3.txt");
++        if (k3.isFile()) k3.delete();
++        if (k2.isFile()) k2.renameTo(k3);
++        if (k1.isFile()) k1.renameTo(k2);
++        if (!f.renameTo(k1)) f.delete();   // as before when it cannot be kept: the next run must start without it
++    }
++
+     static void noteRuntime(Context ctx, File driveC) {
+         File f = new File(driveC, "sek/aot_status.txt");
+         if (!f.isFile()) return;
+@@ -156,7 +170,7 @@ public final class SekAot {
+         } catch (Exception e) {
+             return;
+         }
+-        f.delete();
++        keepStatus(f);   // 0060: kept (the last three) for the Save report, not deleted
+         Map<String, String> m = read(ctx);
+         if ("building".equals(m.get("state"))) return;
+         if (refused != null) { m.put("needs_rebuild", "1"); m.put("reason", refused); SekLog.w("AOT: the last run refused the library: " + refused); }

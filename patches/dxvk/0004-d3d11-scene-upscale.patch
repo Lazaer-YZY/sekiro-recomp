@@ -1,0 +1,1377 @@
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index 918a60f..d2ce500 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <cmath>
+ 
+ #include "d3d11_context.h"
+ #include "d3d11_context_def.h"
+@@ -668,6 +669,51 @@ namespace dxvk {
+     clearValue.depthStencil.depth   = Depth;
+     clearValue.depthStencil.stencil = Stencil;
+ 
++    // HUD at display size (0004): the shadow follows its original's clears
++    if (unlikely(D3D11SceneUpscaler::uiAssist())) {
++      auto shadow = D3D11SceneUpscaler::uiNoteClear(dsv->GetViewInfo().pResource, aspectMask, Depth, Stencil);
++
++      if (shadow && shadow == m_sekShadow) {
++        // The shadow is bound here: clear it inside the running pass, and the original only when the framebuffer
++        // changes (clearing an image that is not attached would suspend the pass: a store and reload on the tiler).
++        EmitCs([
++          cClearValue = clearValue,
++          cAspectMask = aspectMask,
++          cImageView  = shadow->view
++        ] (DxvkContext* ctx) {
++          ctx->clearRenderTarget(cImageView, cAspectMask, cClearValue, 0u);
++        });
++
++        if (m_sekOrigClear.view != nullptr && m_sekOrigClear.view != dsv->GetImageView())
++          SekFlushOrigClear();
++
++        m_sekOrigClear.view = dsv->GetImageView();
++        m_sekOrigClear.aspects |= aspectMask;
++        if (aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
++          m_sekOrigClear.value.depthStencil.depth = Depth;
++        if (aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
++          m_sekOrigClear.value.depthStencil.stencil = Stencil;
++        return;
++      }
++
++      if (shadow) {
++        // Not bound here: the shadow takes this clear when it is next bound (in CS order, any context)
++        EmitCs([
++          cCs         = shadow->cs,
++          cAspectMask = aspectMask,
++          cDepth      = Depth,
++          cStencil    = uint32_t(Stencil)
++        ] (DxvkContext* ctx) {
++          cCs->pending = true;
++          cCs->aspects |= cAspectMask;
++          if (cAspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
++            cCs->depth = cDepth;
++          if (cAspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
++            cCs->stencil = cStencil;
++        });
++      }
++    }
++
+     EmitCs([
+       cClearValue = clearValue,
+       cAspectMask = aspectMask,
+@@ -3466,7 +3512,26 @@ namespace dxvk {
+       // but the viewport coordinates are aligned to the top-left
+       // corner so we can get away with flipping the viewport.
+       for (uint32_t i = 0; i < viewportCount; i++) {
+-        const auto& vp = m_state.rs.viewports[i];
++        D3D11_VIEWPORT vp = m_state.rs.viewports[i];
++
++        // HUD at display size (0004): scale a viewport that fits the scene's depth-stencil up to the target
++        bool sekScaled = false;
++
++        if (unlikely(m_sekUiW) && vp.TopLeftX >= 0.0f && vp.TopLeftY >= 0.0f
++         && vp.TopLeftX + vp.Width <= float(m_sekUiW) + 0.5f && vp.TopLeftY + vp.Height <= float(m_sekUiH) + 0.5f) {
++          vp.TopLeftX *= m_sekUiSx;
++          vp.Width    *= m_sekUiSx;
++          vp.TopLeftY *= m_sekUiSy;
++          vp.Height   *= m_sekUiSy;
++          sekScaled = true;
++
++          static bool s_logged = false;
++          if (!s_logged) {
++            s_logged = true;
++            Logger::info(str::format("SceneUpscale: UI assist: viewport ", m_state.rs.viewports[i].Width, "x",
++              m_state.rs.viewports[i].Height, " -> ", vp.Width, "x", vp.Height));
++          }
++        }
+ 
+         auto* dst = new (m_csData->at(i)) DxvkViewport();
+         dst->viewport.x = vp.TopLeftX;
+@@ -3488,6 +3553,15 @@ namespace dxvk {
+           dst->scissor.extent = VkExtent2D {
+             uint32_t(std::max(sr.left, sr.right) - sr.left),
+             uint32_t(std::max(sr.top, sr.bottom) - sr.top) };
++
++          if (unlikely(sekScaled)) {
++            int32_t l = int32_t(std::floor(float(sr.left) * m_sekUiSx));
++            int32_t t = int32_t(std::floor(float(sr.top) * m_sekUiSy));
++            int32_t r = int32_t(std::ceil(float(std::max(sr.left, sr.right)) * m_sekUiSx));
++            int32_t b = int32_t(std::ceil(float(std::max(sr.top, sr.bottom)) * m_sekUiSy));
++            dst->scissor.offset = VkOffset2D { l, t };
++            dst->scissor.extent = VkExtent2D { uint32_t(r - l), uint32_t(b - t) };
++          }
+         }
+       }
+     } else {
+@@ -3508,6 +3582,9 @@ namespace dxvk {
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
++    if (unlikely(D3D11SceneUpscaler::mode()) && SceneUpscaleTry(&draw, nullptr))
++      return;
++
+     // Batch consecutive draws if there are no state changes
+     if (m_csDataType == D3D11CmdType::Draw) {
+       auto* drawInfo = m_csChunk->pushData(m_csData, 1u);
+@@ -3534,6 +3611,9 @@ namespace dxvk {
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
++    if (unlikely(D3D11SceneUpscaler::mode()) && SceneUpscaleTry(nullptr, &draw))
++      return;
++
+     // Batch consecutive draws if there are no state changes
+     if (m_csDataType == D3D11CmdType::DrawIndexed) {
+       auto* drawInfo = m_csChunk->pushData(m_csData, 1u);
+@@ -3656,6 +3736,9 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::BindFramebuffer() {
++    if (unlikely(m_sekOrigClear.view != nullptr))
++      SekFlushOrigClear();
++
+     DxvkDepthBiasRepresentation depthBiasRepresentation =
+       { VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT,
+         m_device->features().extDepthBiasControl.depthBiasExact };
+@@ -3680,6 +3763,30 @@ namespace dxvk {
+         depthBiasRepresentation.depthBiasRepresentation = FormatToDepthBiasRepresentation(m_state.om.dsv->GetViewFormat());
+     }
+ 
++    // HUD at display size (0004): a display-size shadow for the scene's smaller depth-stencil
++    float sekSx = 1.0f, sekSy = 1.0f;
++    uint32_t sekW = 0u, sekH = 0u;
++    std::shared_ptr<D3D11SekDsShadow> sekShadow;
++
++    if (unlikely(D3D11SceneUpscaler::uiAssist()) && SekUiScale(&sekSx, &sekSy, &sekW, &sekH)) {
++      const auto* rd = GetCommonTexture(m_state.om.rtvs[0]->GetViewInfo().pResource)->Desc();
++      sekShadow = D3D11SceneUpscaler::uiShadow(m_parent, m_state.om.dsv.ptr(), rd->Width, rd->Height);
++
++      if (sekShadow) {
++        attachments.depth.view = sekShadow->view;
++      } else {
++        // No shadow (creation failed): the colour targets without depth, viewports still scaled; never the small
++        // depth-stencil with the large targets (that would draw into the top-left corner)
++        attachments.depth.view = nullptr;
++
++        static bool s_logged = false;
++        if (!s_logged) {
++          s_logged = true;
++          Logger::warn("SceneUpscale: UI assist: no depth-stencil shadow, the HUD draws without depth");
++        }
++      }
++    }
++
+     // Create and bind the framebuffer object to the context
+     EmitCs([
+       cAttachments    = std::move(attachments),
+@@ -3689,11 +3796,42 @@ namespace dxvk {
+       ctx->bindRenderTargets(Forwarder::move(cAttachments), 0u);
+     });
+ 
++    // A clear of the original since the shadow was last bound: taken now, before any draw (the pass's load op)
++    if (sekShadow) {
++      EmitCs([
++        cCs   = sekShadow->cs,
++        cView = sekShadow->view
++      ] (DxvkContext* ctx) {
++        if (cCs->pending) {
++          VkClearValue cv = { };
++          cv.depthStencil.depth = cCs->depth;
++          cv.depthStencil.stencil = cCs->stencil;
++          VkImageAspectFlags aspects = cCs->aspects & cView->info().aspects;
++
++          if (aspects)
++            ctx->clearRenderTarget(cView, aspects, cv, 0u);
++
++          cCs->pending = false;
++          cCs->aspects = 0u;
++        }
++      });
++    }
++
++    m_sekShadow = std::move(sekShadow);
++
+     // If necessary, update push constant for the sample count
+     if (m_state.om.sampleCount != sampleCount) {
+       m_state.om.sampleCount = sampleCount;
+       ApplyRasterizerSampleCount();
+     }
++
++    if (unlikely(sekSx != m_sekUiSx || sekSy != m_sekUiSy || sekW != m_sekUiW || sekH != m_sekUiH)) {
++      m_sekUiSx = sekSx;
++      m_sekUiSy = sekSy;
++      m_sekUiW = sekW;
++      m_sekUiH = sekH;
++      ApplyViewportState();
++    }
+   }
+ 
+ 
+@@ -4810,6 +4948,9 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::ResetCommandListState() {
++    if (unlikely(m_sekOrigClear.view != nullptr))
++      SekFlushOrigClear();
++
+     EmitCs([
+       cUsedBindings = GetMaxUsedBindings()
+     ] (DxvkContext* ctx) {
+@@ -4912,6 +5053,13 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::ResetContextState() {
++    // HUD at display size (0004)
++    m_sekUiSx = 1.0f;
++    m_sekUiSy = 1.0f;
++    m_sekUiW = 0u;
++    m_sekUiH = 0u;
++    m_sekShadow = nullptr;
++
+     // Reset shaders
+     m_state.vs = nullptr;
+     m_state.hs = nullptr;
+@@ -5864,11 +6012,28 @@ namespace dxvk {
+     }
+ 
+     // Based on testing, the depth-stencil target is allowed
+-    // to be larger than all color targets, but not smaller
++    // to be larger than all color targets, but not smaller.
+     if (rtvExtent.width && dsvExtent.width) {
+       if (rtvExtent.width  > dsvExtent.width
+-       || rtvExtent.height > dsvExtent.height)
+-        return false;
++       || rtvExtent.height > dsvExtent.height) {
++        // HUD at display size (0004): with the UI assist a smaller one is kept when BindFramebuffer can swap in a
++        // shadow (the same test as SekUiScale); anything else keeps the upstream behaviour (the bind is dropped)
++        bool sekKeep = D3D11SceneUpscaler::uiAssist() && NumViews && ppRenderTargetViews[0]
++          && D3D11SceneUpscaler::uiCanShadow(rtvExtent.width, rtvExtent.height, dsvExtent.width, dsvExtent.height);
++
++        if (sekKeep) {
++          auto rv = static_cast<D3D11RenderTargetView*>(ppRenderTargetViews[0])->GetImageView();
++          auto dv = static_cast<D3D11DepthStencilView*>(pDepthStencilView)->GetImageView();
++          sekKeep = rv->mipLevelExtent(0).width == rtvExtent.width && rv->mipLevelExtent(0).height == rtvExtent.height
++            && rv->info().viewType == VK_IMAGE_VIEW_TYPE_2D && dv->info().viewType == VK_IMAGE_VIEW_TYPE_2D
++            && !rv->info().mipIndex && !dv->info().mipIndex
++            && rv->image()->info().sampleCount == VK_SAMPLE_COUNT_1_BIT
++            && dv->image()->info().sampleCount == VK_SAMPLE_COUNT_1_BIT;
++        }
++
++        if (!sekKeep)
++          return false;
++      }
+     }
+ 
+     return true;
+@@ -6105,6 +6270,432 @@ namespace dxvk {
+     EmitCs([cLine = std::move(s)] (DxvkContext* ctx) { D3D11PassLog::write(cLine); });
+   }
+ 
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::SceneUpscaleTry(
++    const VkDrawIndirectCommand*        pDraw,
++    const VkDrawIndexedIndirectCommand* pDrawIndexed) {
++    // HUD at display size: the composite (scene in t0 at the depth-stencil's size, display-size target)
++    if (m_sekUiW && SekUiCompositeTry(pDraw, pDrawIndexed))
++      return true;
++
++    // The older tone-map seat (scene_stretch without scene_ui; never matches in this game's frame) is off with the
++    // assist: the two set-ups are exclusive, and a stray match would redirect a game draw.
++    if (D3D11SceneUpscaler::uiAssist())
++      return false;
++
++    // The tone-map pass's shape: a full-screen draw, one colour target, no depth, the pixel
++    // shader's t0 a float texture smaller than the target, a viewport larger than t0.
++    uint32_t count = pDraw ? pDraw->vertexCount : pDrawIndexed->indexCount;
++    uint32_t instances = pDraw ? pDraw->instanceCount : pDrawIndexed->instanceCount;
++
++    if (count > 6u || instances != 1u || m_state.om.dsv != nullptr || m_state.om.rtvs[0] == nullptr
++     || m_state.ps == nullptr || !m_state.rs.numViewports)
++      return false;
++
++    for (uint32_t i = 1; i < m_state.om.rtvs.size(); i++) {
++      if (m_state.om.rtvs[i] != nullptr)
++        return false;
++    }
++
++    D3D11RenderTargetView* rtv = m_state.om.rtvs[0].ptr();
++    const auto& rvi = rtv->GetViewInfo();
++
++    if (rvi.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || rvi.Image.MinLevel || rtv->GetSampleCount() != 1)
++      return false;
++
++    D3D11ShaderResourceView* srv = m_state.srv[DxbcProgramType::PixelShader].views[0].ptr();
++
++    if (!srv)
++      return false;
++
++    const auto& svi = srv->GetViewInfo();
++
++    if (svi.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++      return false;
++
++    D3D11CommonTexture* rtex = GetCommonTexture(rvi.pResource);
++    D3D11CommonTexture* stex = GetCommonTexture(svi.pResource);
++
++    if (!rtex || !stex)
++      return false;
++
++    uint32_t dw = rtex->Desc()->Width;
++    uint32_t dh = rtex->Desc()->Height;
++    uint32_t sw = std::max(1u, stex->Desc()->Width  >> svi.Image.MinLevel);
++    uint32_t sh = std::max(1u, stex->Desc()->Height >> svi.Image.MinLevel);
++
++    if (sw >= dw || sh >= dh || sw < 64u || sh < 64u)
++      return false;
++
++    D3D11_SHADER_RESOURCE_VIEW_DESC sd = { };
++    srv->GetDesc(&sd);
++
++    if (sd.Format != DXGI_FORMAT_R11G11B10_FLOAT && sd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
++      return false;
++
++    const D3D11_VIEWPORT& gvp = m_state.rs.viewports[0];
++
++    if (gvp.Width <= float(sw) || gvp.Height <= float(sh))
++      return false;
++
++    D3D11_RENDER_TARGET_VIEW_DESC rd = { };
++    rtv->GetDesc(&rd);
++
++    // An LDR target (the bloom and DOF up-sample passes write float targets and would match otherwise)
++    if (rd.Format != DXGI_FORMAT_R10G10B10A2_UNORM && rd.Format != DXGI_FORMAT_R8G8B8A8_UNORM
++     && rd.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && rd.Format != DXGI_FORMAT_B8G8R8A8_UNORM
++     && rd.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
++      return false;
++
++    // No blending: the draw is redirected into a target that holds nothing yet
++    if (m_state.om.cbState) {
++      D3D11_BLEND_DESC1 bd = { };
++      m_state.om.cbState->GetDesc1(&bd);
++
++      if (bd.RenderTarget[0].BlendEnable || bd.RenderTarget[0].LogicOpEnable)
++        return false;
++    }
++
++    if (!m_sceneUp)
++      m_sceneUp = std::make_shared<D3D11SceneUpscaler>(m_parent, m_device);
++
++    if (!m_sceneUp->prepare(sw, sh, rd.Format))
++      return false;
++
++    if (m_sceneUp->shouldLog()) {
++      Logger::info(str::format("SceneUpscale: #", m_sceneUp->count(), " ",
++        m_state.ps->GetCommonShader()->GetName(), " ", sw, "x", sh, " -> ", dw, "x", dh,
++        " vp ", gvp.TopLeftX, ",", gvp.TopLeftY, " ", gvp.Width, "x", gvp.Height,
++        IsDeferred ? " (deferred)" : ""));
++    }
++
++    // 1. The game's draw into the W x H target (D3D11 viewports are flipped, as in ApplyViewportState).
++    EmitCs([
++      cRt = m_sceneUp->rtView(),
++      cW  = sw,
++      cH  = sh
++    ] (DxvkContext* ctx) mutable {
++      DxvkRenderTargets rt;
++      rt.color[0].view = std::move(cRt);
++      ctx->bindRenderTargets(std::move(rt), 0u);
++
++      DxvkViewport vp;
++      vp.viewport = { 0.0f, float(cH), float(cW), -float(cH), 0.0f, 1.0f };
++      vp.scissor  = { { 0, 0 }, { cW, cH } };
++      ctx->setViewports(1, &vp);
++    });
++
++    if (pDraw) {
++      EmitCs([cDraw = *pDraw] (DxvkContext* ctx) {
++        ctx->draw(1, &cDraw);
++      });
++    } else {
++      EmitCs([cDraw = *pDrawIndexed] (DxvkContext* ctx) {
++        ctx->drawIndexed(1, &cDraw);
++      });
++    }
++
++    // 2. Scale it into the game's target at the game's viewport, then restore the context's state.
++    D3D11SceneUpscaler::Params params = { };
++    params.srcSize[0] = float(sw);
++    params.srcSize[1] = float(sh);
++    params.srcSize[2] = 1.0f / float(sw);
++    params.srcSize[3] = 1.0f / float(sh);
++    params.params[0] = D3D11SceneUpscaler::edgeThreshold();
++    params.params[1] = D3D11SceneUpscaler::sharpness();
++    params.params[2] = float(D3D11SceneUpscaler::mode());
++
++    int32_t x0 = std::max(0, int32_t(gvp.TopLeftX));
++    int32_t y0 = std::max(0, int32_t(gvp.TopLeftY));
++    int32_t x1 = std::min(int32_t(dw), int32_t(gvp.TopLeftX + gvp.Width));
++    int32_t y1 = std::min(int32_t(dh), int32_t(gvp.TopLeftY + gvp.Height));
++
++    DxvkViewport ovp;
++    ovp.viewport = { gvp.TopLeftX, gvp.TopLeftY, gvp.Width, gvp.Height, 0.0f, 1.0f };
++    ovp.scissor  = { { x0, y0 }, { uint32_t(std::max(0, x1 - x0)), uint32_t(std::max(0, y1 - y0)) } };
++
++    const D3D11SceneUpscaler::ExternalPass ext = D3D11SceneUpscaler::external();
++    uint64_t token = ext.capture ? ext.capture() : 0u;
++
++    ResetDirtyTracking();
++    ResetCommandListState();
++
++    EmitCs([
++      cExtRun = ext.run,
++      cToken  = token,
++      cDevice = m_device,
++      cDst    = rtv->GetImageView(),
++      cSrc    = m_sceneUp->srView(),
++      cVs     = m_sceneUp->vs(),
++      cFs     = m_sceneUp->fs(),
++      cUbo    = m_sceneUp->ubo(),
++      cParams = params,
++      cVp     = ovp
++    ] (DxvkContext* ctx) mutable {
++      if (cExtRun && cExtRun(ctx, cDevice.ptr(), cSrc, cDst, cVp.scissor, cToken))
++        return;
++
++      DxvkRenderTargets rt;
++      rt.color[0].view = std::move(cDst);
++      ctx->bindRenderTargets(std::move(rt), 0u);
++
++      DxvkInputAssemblyState iaState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false);
++      ctx->setInputAssemblyState(iaState);
++      ctx->setViewports(1, &cVp);
++
++      Rc<DxvkResourceAllocation> slice = cUbo->allocateStorage();
++      std::memcpy(slice->mapPtr(), &cParams, sizeof(cParams));
++      ctx->invalidateBuffer(cUbo, std::move(slice));
++
++      ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(Rc<DxvkShader>(cVs));
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(Rc<DxvkShader>(cFs));
++      ctx->bindUniformBuffer(VK_SHADER_STAGE_FRAGMENT_BIT, 0, DxvkBufferSlice(cUbo));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 1, Rc<DxvkImageView>(cSrc));
++
++      VkDrawIndirectCommand draw = { };
++      draw.vertexCount   = 3u;
++      draw.instanceCount = 1u;
++      ctx->draw(1, &draw);
++
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 1, nullptr);
++      ctx->bindRenderTargets(DxvkRenderTargets(), 0u);
++      ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(nullptr);
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(nullptr);
++      ctx->bindUniformBuffer(VK_SHADER_STAGE_FRAGMENT_BIT, 0, DxvkBufferSlice());
++    });
++
++    RestoreCommandListState();
++    return true;
++  }
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::SekFlushOrigClear() {
++    EmitCs([
++      cClearValue = m_sekOrigClear.value,
++      cAspectMask = m_sekOrigClear.aspects,
++      cImageView  = std::move(m_sekOrigClear.view)
++    ] (DxvkContext* ctx) {
++      ctx->clearRenderTarget(cImageView, cAspectMask, cClearValue, 0u);
++    });
++
++    m_sekOrigClear = SekOrigClear();
++  }
++
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::SekUiScale(float* pSx, float* pSy, uint32_t* pDw, uint32_t* pDh) {
++    D3D11RenderTargetView* rtv = m_state.om.rtvs[0].ptr();
++    D3D11DepthStencilView* dsv = m_state.om.dsv.ptr();
++
++    if (!rtv || !dsv || rtv->GetSampleCount() != 1 || dsv->GetSampleCount() != 1)
++      return false;
++
++    const auto& rvi = rtv->GetViewInfo();
++    const auto& dvi = dsv->GetViewInfo();
++
++    if (rvi.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || dvi.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
++     || rvi.Image.MinLevel || dvi.Image.MinLevel)
++      return false;
++
++    D3D11CommonTexture* rt = GetCommonTexture(rvi.pResource);
++    D3D11CommonTexture* dt = GetCommonTexture(dvi.pResource);
++
++    if (!rt || !dt)
++      return false;
++
++    uint32_t rw = rt->Desc()->Width, rh = rt->Desc()->Height;
++    uint32_t dw = dt->Desc()->Width, dh = dt->Desc()->Height;
++
++    if (rw <= dw || rh <= dh || rw > 4u * dw || rh > 4u * dh)
++      return false;
++
++    *pSx = float(rw) / float(dw);
++    *pSy = float(rh) / float(dh);
++    *pDw = dw;
++    *pDh = dh;
++    return true;
++  }
++
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::SekUiCompositeTry(
++    const VkDrawIndirectCommand*        pDraw,
++    const VkDrawIndexedIndirectCommand* pDrawIndexed) {
++    // The composite under scene_ui: a full-screen draw into a display-size target with the scene's depth-stencil
++    // bound (m_sekUiW x m_sekUiH), the pixel shader's t0 an LDR texture of exactly that size (the tone-mapped scene).
++    // It samples t0 with a point sampler (made for 1:1), so t0 is first scaled to the target size with SGSR or
++    // bilinear and the draw reads that instead.
++    uint32_t count = pDraw ? pDraw->vertexCount : pDrawIndexed->indexCount;
++    uint32_t instances = pDraw ? pDraw->instanceCount : pDrawIndexed->instanceCount;
++
++    if (count > 6u || instances != 1u || m_state.ps == nullptr || m_state.om.rtvs[0] == nullptr)
++      return false;
++
++    D3D11ShaderResourceView* srv = m_state.srv[DxbcProgramType::PixelShader].views[0].ptr();
++
++    if (!srv)
++      return false;
++
++    const auto& svi = srv->GetViewInfo();
++
++    if (svi.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || svi.Image.MinLevel)
++      return false;
++
++    D3D11CommonTexture* stex = GetCommonTexture(svi.pResource);
++    D3D11CommonTexture* rtex = GetCommonTexture(m_state.om.rtvs[0]->GetViewInfo().pResource);
++
++    if (!stex || !rtex)
++      return false;
++
++    uint32_t sw = stex->Desc()->Width,  sh = stex->Desc()->Height;
++    uint32_t dw = rtex->Desc()->Width,  dh = rtex->Desc()->Height;
++
++    if (sw != m_sekUiW || sh != m_sekUiH || dw <= sw || dh <= sh)
++      return false;
++
++    // The game's composite exactly (gpu_upscaling_2026-12-13.md §2): t0 the RGB10A2 tone-mapped scene, t1 the HUD
++    // (RGBA8, the target's size), an RGB10A2 target, no blending. A HUD quad showing a scene-size image does not match.
++    D3D11_SHADER_RESOURCE_VIEW_DESC sd = { };
++    srv->GetDesc(&sd);
++
++    if (sd.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
++      return false;
++
++    D3D11_RENDER_TARGET_VIEW_DESC rtd = { };
++    m_state.om.rtvs[0]->GetDesc(&rtd);
++
++    if (rtd.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
++      return false;
++
++    D3D11ShaderResourceView* hud = m_state.srv[DxbcProgramType::PixelShader].views[1].ptr();
++
++    if (!hud || hud->GetViewInfo().Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++      return false;
++
++    D3D11CommonTexture* htex = GetCommonTexture(hud->GetViewInfo().pResource);
++    D3D11_SHADER_RESOURCE_VIEW_DESC hd = { };
++    hud->GetDesc(&hd);
++
++    if (!htex || htex->Desc()->Width != dw || htex->Desc()->Height != dh
++     || (hd.Format != DXGI_FORMAT_R8G8B8A8_UNORM && hd.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
++      && hd.Format != DXGI_FORMAT_B8G8R8A8_UNORM && hd.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
++      return false;
++
++    if (m_state.om.cbState) {
++      D3D11_BLEND_DESC1 bd = { };
++      m_state.om.cbState->GetDesc1(&bd);
++
++      if (bd.RenderTarget[0].BlendEnable || bd.RenderTarget[0].LogicOpEnable)
++        return false;
++    }
++
++    if (!m_uiUp)
++      m_uiUp = std::make_shared<D3D11SceneUpscaler>(m_parent, m_device);
++
++    if (!m_uiUp->prepare(dw, dh, sd.Format))
++      return false;
++
++    if (m_uiUp->shouldLog()) {
++      Logger::info(str::format("SceneUpscale: composite #", m_uiUp->count(), " ",
++        m_state.ps->GetCommonShader()->GetName(), " scene ", sw, "x", sh, " -> ", dw, "x", dh,
++        IsDeferred ? " (deferred)" : ""));
++    }
++
++    D3D11SceneUpscaler::Params params = { };
++    params.srcSize[0] = float(sw);
++    params.srcSize[1] = float(sh);
++    params.srcSize[2] = 1.0f / float(sw);
++    params.srcSize[3] = 1.0f / float(sh);
++    params.params[0] = D3D11SceneUpscaler::edgeThreshold();
++    params.params[1] = D3D11SceneUpscaler::sharpness();
++    params.params[2] = float(D3D11SceneUpscaler::mode());
++
++    DxvkViewport ovp;
++    ovp.viewport = { 0.0f, 0.0f, float(dw), float(dh), 0.0f, 1.0f };
++    ovp.scissor  = { { 0, 0 }, { dw, dh } };
++
++    // 1. Scale the scene into the display-size temporary: the external pass (a temporal upscaler, 0005) when one is
++    //    registered and has this frame's inputs, else SGSR / bilinear. The HUD is not in t0, so it never enters a history.
++    const D3D11SceneUpscaler::ExternalPass ext = D3D11SceneUpscaler::external();
++    uint64_t token = ext.capture ? ext.capture() : 0u;
++
++    ResetDirtyTracking();
++    ResetCommandListState();
++
++    EmitCs([
++      cExtRun = ext.run,
++      cToken  = token,
++      cDevice = m_device,
++      cDst    = m_uiUp->rtView(),
++      cSrc    = srv->GetImageView(),
++      cVs     = m_uiUp->vs(),
++      cFs     = m_uiUp->fs(),
++      cUbo    = m_uiUp->ubo(),
++      cParams = params,
++      cVp     = ovp
++    ] (DxvkContext* ctx) mutable {
++      if (cExtRun && cExtRun(ctx, cDevice.ptr(), cSrc, cDst, cVp.scissor, cToken))
++        return;
++
++      DxvkRenderTargets rt;
++      rt.color[0].view = std::move(cDst);
++      ctx->bindRenderTargets(std::move(rt), 0u);
++
++      DxvkInputAssemblyState iaState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false);
++      ctx->setInputAssemblyState(iaState);
++      ctx->setViewports(1, &cVp);
++
++      Rc<DxvkResourceAllocation> slice = cUbo->allocateStorage();
++      std::memcpy(slice->mapPtr(), &cParams, sizeof(cParams));
++      ctx->invalidateBuffer(cUbo, std::move(slice));
++
++      ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(Rc<DxvkShader>(cVs));
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(Rc<DxvkShader>(cFs));
++      ctx->bindUniformBuffer(VK_SHADER_STAGE_FRAGMENT_BIT, 0, DxvkBufferSlice(cUbo));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 1, Rc<DxvkImageView>(cSrc));
++
++      VkDrawIndirectCommand draw = { };
++      draw.vertexCount   = 3u;
++      draw.instanceCount = 1u;
++      ctx->draw(1, &draw);
++
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 1, nullptr);
++      ctx->bindRenderTargets(DxvkRenderTargets(), 0u);
++      ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(nullptr);
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(nullptr);
++      ctx->bindUniformBuffer(VK_SHADER_STAGE_FRAGMENT_BIT, 0, DxvkBufferSlice());
++    });
++
++    RestoreCommandListState();
++
++    // 2. The game's composite with t0 swapped for the scaled scene, then t0 back.
++    VkDrawIndirectCommand d = { };
++    VkDrawIndexedIndirectCommand di = { };
++
++    if (pDraw)
++      d = *pDraw;
++    else
++      di = *pDrawIndexed;
++
++    EmitCs([
++      cSlot    = computeSrvBinding(DxbcProgramType::PixelShader, 0),
++      cUp      = m_uiUp->srView(),
++      cOrig    = srv->GetImageView(),
++      cIndexed = pDraw == nullptr,
++      cDraw    = d,
++      cDrawI   = di
++    ] (DxvkContext* ctx) mutable {
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, cSlot, std::move(cUp));
++
++      if (cIndexed)
++        ctx->drawIndexed(1, &cDrawI);
++      else
++        ctx->draw(1, &cDraw);
++
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, cSlot, std::move(cOrig));
++    });
++
++    return true;
++  }
++
+   // Explicitly instantiate here
+   template class D3D11CommonContext<D3D11DeferredContext>;
+   template class D3D11CommonContext<D3D11ImmediateContext>;
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index 8a31c20..704fbb9 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -20,6 +20,9 @@
+ #include "d3d11_context_state.h"
+ #include "d3d11_device_child.h"
+ #include "d3d11_texture.h"
++#include "d3d11_scene_upscale.h"
++
++#include <memory>
+ 
+ namespace dxvk {
+ 
+@@ -788,6 +791,41 @@ namespace dxvk {
+     void PassLogOp(const char* Kind, ID3D11Resource* pDst, ID3D11Resource* pSrc);
+     void PassLogPresent();
+ 
++    // Scene upscale (patches/dxvk/0004): true if the draw was recognised and issued
++    bool SceneUpscaleTry(
++      const VkDrawIndirectCommand*        pDraw,
++      const VkDrawIndexedIndirectCommand* pDrawIndexed);
++
++    std::shared_ptr<D3D11SceneUpscaler> m_sceneUp;
++
++    // HUD at display size (0004): the composite reads the W x H scene; upscale it first, true if issued
++    bool SekUiCompositeTry(
++      const VkDrawIndirectCommand*        pDraw,
++      const VkDrawIndexedIndirectCommand* pDrawIndexed);
++
++    std::shared_ptr<D3D11SceneUpscaler> m_uiUp;
++
++    // HUD at display size (patches/dxvk/0004): RT0 larger than the bound depth-stencil; false if not
++    bool SekUiScale(float* pSx, float* pSy, uint32_t* pDw, uint32_t* pDh);
++
++    // HUD at display size (0004): the shadow bound on this context (null if none)
++    std::shared_ptr<D3D11SekDsShadow> m_sekShadow;
++
++    // HUD at display size (0004): a clear of the original issued while its shadow was bound, emitted when the
++    // framebuffer changes
++    struct SekOrigClear {
++      Rc<DxvkImageView>   view;
++      VkImageAspectFlags  aspects = 0u;
++      VkClearValue        value = { };
++    } m_sekOrigClear;
++
++    void SekFlushOrigClear();
++
++    float    m_sekUiSx = 1.0f;
++    float    m_sekUiSy = 1.0f;
++    uint32_t m_sekUiW = 0u;
++    uint32_t m_sekUiH = 0u;
++
+   protected:
+ 
+     D3D11DeviceContextExt<ContextType>        m_contextExt;
+diff --git a/src/d3d11/d3d11_scene_upscale.cpp b/src/d3d11/d3d11_scene_upscale.cpp
+new file mode 100755
+index 0000000..32bb412
+--- /dev/null
++++ b/src/d3d11/d3d11_scene_upscale.cpp
+@@ -0,0 +1,257 @@
++#include <cstdlib>
++#include <cstring>
++
++#include "d3d11_device.h"
++#include "d3d11_scene_upscale.h"
++#include "d3d11_texture.h"
++#include "d3d11_view_rtv.h"
++#include "d3d11_view_srv.h"
++#include "d3d11_view_dsv.h"
++
++#include "../util/thread.h"
++
++#include <vector>
++
++#include "../util/util_env.h"
++
++#include <d3d11_video_blit_vert.h>
++#include <d3d11_scene_upscale_frag.h>
++
++namespace dxvk {
++
++  D3D11SceneUpscaler::ExternalPass& D3D11SceneUpscaler::external() {
++    static ExternalPass s_external;
++    return s_external;
++  }
++
++
++  namespace {
++
++    // Creation and lookup of the depth-stencil shadows (rare: a few binds a frame find one already made). Leaked on
++    // purpose: never destroyed during DLL unload.
++    dxvk::mutex& uiSlotLock() {
++      static dxvk::mutex* s_lock = new dxvk::mutex;
++      return *s_lock;
++    }
++
++    std::shared_ptr<D3D11SekDsSlot>& uiSlot(ID3D11Resource* pOrig) {
++      std::shared_ptr<D3D11SekDsSlot>& slot = GetCommonTexture(pOrig)->SekDsSlot();
++      if (!slot)
++        slot = std::make_shared<D3D11SekDsSlot>();
++      return slot;
++    }
++
++  }
++
++
++  bool D3D11SceneUpscaler::uiAssist() {
++    static const bool s_on = [] {
++      bool on = env::getEnvVar("DXVK_SEK_UI_ASSIST") == "1";
++      if (on)
++        Logger::info("SceneUpscale: UI assist on");
++      return on;
++    }();
++    return s_on;
++  }
++
++
++  std::shared_ptr<D3D11SekDsShadow> D3D11SceneUpscaler::uiShadow(D3D11Device* pDevice, D3D11DepthStencilView* pOrig,
++      uint32_t w, uint32_t h) {
++    const auto& vi = pOrig->GetViewInfo();
++
++    if (vi.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || !GetCommonTexture(vi.pResource))
++      return nullptr;
++
++    std::lock_guard<dxvk::mutex> lock(uiSlotLock());
++    std::shared_ptr<D3D11SekDsSlot>& slot = uiSlot(vi.pResource);
++
++    if (slot->shadow && slot->shadow->w == w && slot->shadow->h == h)
++      return slot->shadow;
++
++    if (slot->failW == w && slot->failH == h)
++      return nullptr;
++
++    Com<ID3D11Texture2D> otex;
++    D3D11_DEPTH_STENCIL_VIEW_DESC dd = { };
++    pOrig->GetDesc(&dd);
++
++    if (dd.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D
++     || FAILED(vi.pResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&otex)))) {
++      Logger::warn("SceneUpscale: UI assist: depth-stencil is not a plain 2D view, left as is");
++      slot->failW = w;
++      slot->failH = h;
++      return nullptr;
++    }
++
++    D3D11_TEXTURE2D_DESC td = { };
++    otex->GetDesc(&td);
++    uint32_t ow = td.Width, oh = td.Height;
++    td.Width = w;
++    td.Height = h;
++    td.MipLevels = 1;
++    td.ArraySize = 1;
++    td.Usage = D3D11_USAGE_DEFAULT;
++    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
++    td.CPUAccessFlags = 0;
++    td.MiscFlags = 0;
++    dd.Texture2D.MipSlice = 0;
++
++    auto shadow = std::make_shared<D3D11SekDsShadow>();
++    shadow->w = w;
++    shadow->h = h;
++
++    if (FAILED(pDevice->CreateTexture2D(&td, nullptr, &shadow->tex))
++     || FAILED(pDevice->CreateDepthStencilView(shadow->tex.ptr(), &dd, &shadow->dsv))) {
++      Logger::err(str::format("SceneUpscale: UI assist: cannot create a ", w, "x", h, " depth-stencil; drawing without depth"));
++      slot->failW = w;
++      slot->failH = h;
++      return nullptr;
++    }
++
++    shadow->view = static_cast<D3D11DepthStencilView*>(shadow->dsv.ptr())->GetImageView();
++
++    // First bind clears it to the original's last clear value (no CS lambda can see it before this point)
++    shadow->cs = std::make_shared<D3D11SekDsCs>();
++    shadow->cs->pending = true;
++    shadow->cs->aspects = shadow->view->info().aspects;
++    shadow->cs->depth = slot->lastDepth;
++    shadow->cs->stencil = slot->lastStencil;
++
++    Logger::info(str::format("SceneUpscale: UI assist: depth-stencil shadow ", w, "x", h, " for ", ow, "x", oh,
++      ", format ", uint32_t(td.Format), slot->shadow ? " (replaces the previous size)" : ""));
++    slot->shadow = shadow;
++    return shadow;
++  }
++
++
++  std::shared_ptr<D3D11SekDsShadow> D3D11SceneUpscaler::uiNoteClear(ID3D11Resource* pOrig, VkImageAspectFlags aspects,
++      float depth, uint8_t stencil) {
++    if (!GetCommonTexture(pOrig))
++      return nullptr;
++
++    std::lock_guard<dxvk::mutex> lock(uiSlotLock());
++    std::shared_ptr<D3D11SekDsSlot>& slot = uiSlot(pOrig);
++
++    if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
++      slot->lastDepth = depth;
++    if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
++      slot->lastStencil = stencil;
++
++    return slot->shadow;
++  }
++
++
++  uint32_t D3D11SceneUpscaler::mode() {
++    static const uint32_t s_mode = [] {
++      std::string v = env::getEnvVar("DXVK_SEK_SCENE_UPSCALE");
++      uint32_t m = v == "sgsr" ? 2u : v == "bilinear" ? 1u : 0u;
++      if (m)
++        Logger::info(str::format("SceneUpscale: mode ", v));
++      return m;
++    }();
++    return s_mode;
++  }
++
++
++  float D3D11SceneUpscaler::sharpness() {
++    static const float s_v = [] {
++      std::string v = env::getEnvVar("DXVK_SEK_SGSR_SHARPNESS");
++      return v.empty() ? 2.0f : float(std::atof(v.c_str()));
++    }();
++    return s_v;
++  }
++
++
++  float D3D11SceneUpscaler::edgeThreshold() {
++    static const float s_v = [] {
++      std::string v = env::getEnvVar("DXVK_SEK_SGSR_EDGE");
++      return (v.empty() ? 8.0f : float(std::atof(v.c_str()))) / 255.0f;
++    }();
++    return s_v;
++  }
++
++
++  D3D11SceneUpscaler::D3D11SceneUpscaler(D3D11Device* pDevice, const Rc<DxvkDevice>& device)
++  : m_parent(pDevice), m_device(device) {
++    SpirvCodeBuffer vsCode(d3d11_video_blit_vert);
++    SpirvCodeBuffer fsCode(d3d11_scene_upscale_frag);
++
++    const std::array<DxvkBindingInfo, 2> fsBindings = {{
++      { 0u, 0u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_IMAGE_VIEW_TYPE_MAX_ENUM, VK_ACCESS_UNIFORM_READ_BIT, DxvkDescriptorFlag::UniformBuffer },
++      { 0u, 1u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_SHADER_READ_BIT },
++    }};
++
++    DxvkShaderCreateInfo vsInfo;
++    vsInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
++    vsInfo.outputMask = 0x1;
++    m_vs = new DxvkShader(vsInfo, std::move(vsCode));
++
++    DxvkShaderCreateInfo fsInfo;
++    fsInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
++    fsInfo.bindingCount = fsBindings.size();
++    fsInfo.bindings = fsBindings.data();
++    fsInfo.inputMask = 0x1;
++    fsInfo.outputMask = 0x1;
++    m_fs = new DxvkShader(fsInfo, std::move(fsCode));
++
++    DxvkBufferCreateInfo bufferInfo;
++    bufferInfo.size = sizeof(Params);
++    bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
++    bufferInfo.stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++    bufferInfo.access = VK_ACCESS_UNIFORM_READ_BIT;
++    bufferInfo.debugName = "Scene upscale parameters";
++    m_ubo = m_device->createBuffer(bufferInfo, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++  }
++
++
++  D3D11SceneUpscaler::~D3D11SceneUpscaler() {
++
++  }
++
++
++  bool D3D11SceneUpscaler::prepare(uint32_t w, uint32_t h, DXGI_FORMAT format) {
++    if (m_tex != nullptr && m_w == w && m_h == h && m_format == format)
++      return true;
++
++    m_srv = nullptr;
++    m_rtv = nullptr;
++    m_tex = nullptr;
++
++    D3D11_TEXTURE2D_DESC desc = { };
++    desc.Width = w;
++    desc.Height = h;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = format;
++    desc.SampleDesc.Count = 1;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++
++    if (FAILED(m_parent->CreateTexture2D(&desc, nullptr, &m_tex))
++     || FAILED(m_parent->CreateRenderTargetView(m_tex.ptr(), nullptr, &m_rtv))
++     || FAILED(m_parent->CreateShaderResourceView(m_tex.ptr(), nullptr, &m_srv))) {
++      Logger::err(str::format("SceneUpscale: cannot create a ", w, "x", h, " target, format ", uint32_t(format)));
++      m_srv = nullptr;
++      m_rtv = nullptr;
++      m_tex = nullptr;
++      return false;
++    }
++
++    m_w = w;
++    m_h = h;
++    m_format = format;
++    Logger::info(str::format("SceneUpscale: target ", w, "x", h, ", format ", uint32_t(format)));
++    return true;
++  }
++
++
++  Rc<DxvkImageView> D3D11SceneUpscaler::rtView() const {
++    return static_cast<D3D11RenderTargetView*>(m_rtv.ptr())->GetImageView();
++  }
++
++
++  Rc<DxvkImageView> D3D11SceneUpscaler::srView() const {
++    return static_cast<D3D11ShaderResourceView*>(m_srv.ptr())->GetImageView();
++  }
++
++}
+diff --git a/src/d3d11/d3d11_scene_upscale.h b/src/d3d11/d3d11_scene_upscale.h
+new file mode 100755
+index 0000000..1861e23
+--- /dev/null
++++ b/src/d3d11/d3d11_scene_upscale.h
+@@ -0,0 +1,144 @@
++#pragma once
++
++#include "d3d11_include.h"
++
++#include "../dxvk/dxvk_device.h"
++
++#include <memory>
++
++namespace dxvk {
++
++  class D3D11Device;
++  class D3D11DepthStencilView;
++
++  /// HUD at display size (0004): the shadow's clear state, touched only on the CS thread (in execution order)
++  struct D3D11SekDsCs {
++    bool               pending = true;      ///< a clear of the original not yet applied to the shadow
++    VkImageAspectFlags aspects = 0u;        ///< the aspects that clear covers
++    float              depth   = 0.0f;
++    uint32_t           stencil = 0u;
++  };
++
++  /// HUD at display size (0004): a display-size shadow of one depth-stencil texture (API side, under the slot lock)
++  struct D3D11SekDsShadow {
++    uint32_t                      w = 0u, h = 0u;
++    Com<ID3D11Texture2D>          tex;
++    Com<ID3D11DepthStencilView>   dsv;
++    Rc<DxvkImageView>             view;     ///< what the CS lambdas capture (no D3D11 object reaches the CS thread)
++    std::shared_ptr<D3D11SekDsCs> cs;
++  };
++
++  /// HUD at display size (0004): kept on the original depth-stencil's D3D11CommonTexture, so it dies with it
++  struct D3D11SekDsSlot {
++    float                             lastDepth   = 0.0f;   ///< the last clear of the original (the shadow's first clear)
++    uint8_t                           lastStencil = 0u;
++    uint32_t                          failW = 0u, failH = 0u;  ///< a size whose shadow could not be made (not retried)
++    std::shared_ptr<D3D11SekDsShadow> shadow;
++  };
++
++  /**
++   * \brief Scene upscale (Sekiro port, patches/dxvk/0004)
++   *
++   * Off unless DXVK_SEK_SCENE_UPSCALE=sgsr (Snapdragon GSR 1) or =bilinear (the same path with a plain bilinear filter,
++   * to price the path). With the stub's scene=WxH + scene_stretch=1 the game's tone-map pass reads the W x H HDR image
++   * and writes a display-size target; this redirects that one draw into a W x H target and then scales the result to
++   * the game's viewport with SGSR. The HUD and everything after stay at display size. The pass is recognised by its
++   * shape, not by a shader hash: one colour target and no depth, the pixel shader's t0 a float texture smaller than the
++   * target in both dimensions, a full-screen draw (<= 6 vertices). DXVK_SEK_SGSR_SHARPNESS (default 2.0) and
++   * DXVK_SEK_SGSR_EDGE (default 8, in 1/255) tune it.
++   */
++  class D3D11SceneUpscaler {
++
++  public:
++
++    struct Params {
++      float srcSize[4];
++      float params[4];
++    };
++
++    /**
++     * \brief Optional replacement for the second pass (for a temporal upscaler in a later patch)
++     *
++     * Set once, on the first draw (0005: D3D11Tup::enabled(), which every draw calls first). Two seats call it: the
++     * tone-map match (scene_stretch without scene_ui; never matches in this game) and, with the UI assist, the
++     * composite (SekUiCompositeTry: src = the W x H tone-mapped scene, dst = the display-size temporary the composite
++     * then reads 1:1, rect = all of it). capture() runs on the API thread; its result goes to run(), called on the CS
++     * thread after the context state is reset. run() returns false, with nothing drawn, to fall back to the built-in
++     * SGSR / bilinear pass.
++     */
++    struct ExternalPass {
++      uint64_t (*capture)() = nullptr;
++      bool (*run)(DxvkContext* ctx, DxvkDevice* device, const Rc<DxvkImageView>& src,
++        const Rc<DxvkImageView>& dst, const VkRect2D& rect, uint64_t token) = nullptr;
++    };
++
++    static ExternalPass& external();
++
++    /**
++     * \brief HUD at display size (DXVK_SEK_UI_ASSIST=1, with the stub's scene_ui=WxH)
++     *
++     * The stub creates the view's UI and Def targets at display size while the scene's depth-stencil stays W x H. The
++     * HUD and composite draws still bind that depth-stencil and a W x H viewport. While render target 0 is larger than
++     * the bound depth-stencil (uiCanShadow), the context binds a display-size shadow depth-stencil instead and scales
++     * the viewports and scissors that fit the small one by the size ratio. The shadow is kept on the original's
++     * texture (it dies with it, one per size). A clear of the original marks the shadow for a clear on the CS thread;
++     * the shadow takes it when it is next bound (the HUD pass's load op).
++     */
++    static bool uiAssist();
++
++    /// Colour targets of rw x rh with a depth-stencil of dw x dh: one the assist handles (larger, at most 4x)
++    static bool uiCanShadow(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
++      return rw > dw && rh > dh && rw <= 4u * dw && rh <= 4u * dh;
++    }
++
++    /// The display-size shadow (w x h) of a depth-stencil view's texture, made on first use; null if it cannot be made
++    static std::shared_ptr<D3D11SekDsShadow> uiShadow(D3D11Device* pDevice, D3D11DepthStencilView* pOrig,
++      uint32_t w, uint32_t h);
++
++    /// A clear of a depth-stencil texture: remembered for its first shadow; returns its shadow, if any
++    static std::shared_ptr<D3D11SekDsShadow> uiNoteClear(ID3D11Resource* pOrig, VkImageAspectFlags aspects,
++      float depth, uint8_t stencil);
++
++    /// 0 off, 1 bilinear, 2 SGSR
++    static uint32_t mode();
++    static float sharpness();
++    static float edgeThreshold();
++
++    D3D11SceneUpscaler(D3D11Device* pDevice, const Rc<DxvkDevice>& device);
++    ~D3D11SceneUpscaler();
++
++    /// Returns false if the target could not be created
++    bool prepare(uint32_t w, uint32_t h, DXGI_FORMAT format);
++
++    Rc<DxvkImageView> rtView() const;
++    Rc<DxvkImageView> srView() const;
++
++    const Rc<DxvkShader>& vs() const { return m_vs; }
++    const Rc<DxvkShader>& fs() const { return m_fs; }
++    const Rc<DxvkBuffer>& ubo() const { return m_ubo; }
++
++    /// Logs the first matches, then every 3600th
++    bool shouldLog() { return m_count++ < 8 || (m_count % 3600) == 0; }
++    uint64_t count() const { return m_count; }
++
++  private:
++
++    D3D11Device*                    m_parent;
++    Rc<DxvkDevice>                  m_device;
++
++    Com<ID3D11Texture2D>            m_tex;
++    Com<ID3D11RenderTargetView>     m_rtv;
++    Com<ID3D11ShaderResourceView>   m_srv;
++    uint32_t                        m_w = 0;
++    uint32_t                        m_h = 0;
++    DXGI_FORMAT                     m_format = DXGI_FORMAT_UNKNOWN;
++
++    Rc<DxvkShader>                  m_vs;
++    Rc<DxvkShader>                  m_fs;
++    Rc<DxvkBuffer>                  m_ubo;
++
++    uint64_t                        m_count = 0;
++
++  };
++
++}
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 80bdc5a..edda7d4 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <memory>
++
+ #include "../util/util_small_vector.h"
+ 
+ #include "../dxvk/dxvk_cs.h"
+@@ -81,10 +83,18 @@ namespace dxvk {
+    * aims to work around the issue that there are three
+    * different interfaces for basically the same thing.
+    */
++  struct D3D11SekDsSlot;
++
+   class D3D11CommonTexture {
+     
+   public:
+ 
++    /// Sekiro port (patches/dxvk/0004): the HUD assist's state for this depth-stencil (its display-size shadow);
++    /// dies with the texture. Accessed under D3D11SceneUpscaler's slot lock.
++    std::shared_ptr<D3D11SekDsSlot>& SekDsSlot() {
++      return m_sekDsSlot;
++    }
++
+     static constexpr uint32_t UnmappedSubresource = ~0u;
+ 
+     D3D11CommonTexture(
+@@ -559,6 +569,8 @@ namespace dxvk {
+             D3D11_COMMON_TEXTURE_DESC* pTextureDesc);
+ 
+   private:
++
++    std::shared_ptr<D3D11SekDsSlot> m_sekDsSlot;
+     
+     struct MappedBuffer {
+       Rc<DxvkBuffer>              buffer;
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 47e767b..a06d96d 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -45,6 +45,7 @@ d3d11_src = [
+   'd3d11_on_12.cpp',
+   'd3d11_options.cpp',
+   'd3d11_passlog.cpp',
++  'd3d11_scene_upscale.cpp',
+   'd3d11_query.cpp',
+   'd3d11_rasterizer.cpp',
+   'd3d11_resource.cpp',
+@@ -65,6 +66,7 @@ d3d11_src = [
+ d3d11_shaders = files([
+   'shaders/d3d11_video_blit_frag.frag',
+   'shaders/d3d11_video_blit_vert.vert',
++  'shaders/d3d11_scene_upscale_frag.frag',
+ ])
+ 
+ d3d11_ld_args      = []
+diff --git a/src/d3d11/shaders/d3d11_scene_upscale_frag.frag b/src/d3d11/shaders/d3d11_scene_upscale_frag.frag
+new file mode 100755
+index 0000000..22454de
+--- /dev/null
++++ b/src/d3d11/shaders/d3d11_scene_upscale_frag.frag
+@@ -0,0 +1,143 @@
++#version 450
++
++#extension GL_EXT_samplerless_texture_functions : require
++
++// Scene upscale for the Sekiro port (patches/dxvk/0004): upscales the tone-mapped W x H scene image to the size of the
++// game's viewport. mode 2: Snapdragon GSR 1 (SGSR, mobile, RGBA operation mode: green as luma), ported from Qualcomm's
++// sgsr1_shader_mobile.frag (Copyright (c) 2025, Qualcomm Innovation Center, Inc., SPDX-License-Identifier: BSD-3-Clause)
++// to texelFetch, so no sampler is needed: each textureGather becomes four fetches with the same texel order.
++// mode 1: plain bilinear (the same as the game's own stretch), for measuring the cost of the path.
++
++// The SGSR part is derived from Qualcomm's code under this license:
++//
++//   Copyright (c) 2023-2025, Qualcomm Innovation Center, Inc. All rights reserved.
++//
++//   Redistribution and use in source and binary forms, with or without
++//   modification, are permitted provided that the following conditions are met:
++//
++//   1. Redistributions of source code must retain the above copyright notice,
++//      this list of conditions and the following disclaimer.
++//
++//   2. Redistributions in binary form must reproduce the above copyright notice,
++//      this list of conditions and the following disclaimer in the documentation
++//      and/or other materials provided with the distribution.
++//
++//   3. Neither the name of the copyright holder nor the names of its contributors
++//      may be used to endorse or promote products derived from this software
++//      without specific prior written permission.
++//
++//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++//   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++//   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++//   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++//   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++//   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++//   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++//   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++//   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++//   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++//   POSSIBILITY OF SUCH DAMAGE.
++//
++//   SPDX-License-Identifier: BSD-3-Clause
++
++layout(std140, set = 0, binding = 0)
++uniform ubo_t {
++  vec4 src_size;      // w, h, 1/w, 1/h
++  vec4 params;        // edge threshold, edge sharpness, mode, unused
++};
++
++layout(set = 0, binding = 1) uniform texture2D s_scene;
++
++layout(location = 0) in vec2 i_texcoord;
++layout(location = 0) out vec4 o_color;
++
++ivec2 g_max;
++
++vec4 tap(ivec2 p) {
++  return texelFetch(s_scene, clamp(p, ivec2(0), g_max), 0);
++}
++
++float fastLanczos2(float x) {
++  float wA = x - 4.0;
++  float wB = x * wA - wA;
++  wA *= wA;
++  return wB * wA;
++}
++
++vec2 weightY(float dx, float dy, float c, float stdv) {
++  float x = ((dx * dx) + (dy * dy)) * 0.55 + clamp(abs(c) * stdv, 0.0, 1.0);
++  float w = fastLanczos2(x);
++  return vec2(w, w * c);
++}
++
++void main() {
++  g_max = ivec2(src_size.xy) - 1;
++
++  // Sample point in texel-centre space (texel i has its centre at i).
++  vec2 s = i_texcoord * src_size.xy - 0.5;
++  vec2 b = floor(s);
++  vec2 f = s - b;
++  ivec2 p = ivec2(b);
++
++  // The four nearest texels (bilinear base colour).
++  vec4 c00 = tap(p);
++  vec4 c10 = tap(p + ivec2(1, 0));
++  vec4 c01 = tap(p + ivec2(0, 1));
++  vec4 c11 = tap(p + ivec2(1, 1));
++  vec4 color = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
++
++  if (params.z > 1.5) {
++    float edgeThreshold = params.x;
++    float edgeSharpness = params.y;
++
++    // Names follow the original's gathers: left = (px-1..px, py-1..py) where its (px, py-1) is our p.
++    float lz = c00.g, ly = c01.g;
++    float edgeVote = abs(lz - ly) + abs(color.g - ly) + abs(color.g - lz);
++
++    if (edgeVote > edgeThreshold) {
++      float lx = tap(p + ivec2(-1, 1)).g;
++      float lw = tap(p + ivec2(-1, 0)).g;
++      float rx = c11.g, rw = c10.g;
++      float ry = tap(p + ivec2(2, 1)).g;
++      float rz = tap(p + ivec2(2, 0)).g;
++      float ux = tap(p + ivec2(0, -1)).g;
++      float uy = tap(p + ivec2(1, -1)).g;
++      float uz = tap(p + ivec2(1, 2)).g;
++      float uw = tap(p + ivec2(0, 2)).g;
++
++      float mean = (ly + lz + rx + rw) * 0.25;
++      lx -= mean; ly -= mean; lz -= mean; lw -= mean;
++      rx -= mean; ry -= mean; rz -= mean; rw -= mean;
++      ux -= mean; uy -= mean; uz -= mean; uw -= mean;
++      float cw = color.g - mean;
++
++      float sum = abs(lx) + abs(ly) + abs(lz) + abs(lw)
++                + abs(rx) + abs(ry) + abs(rz) + abs(rw)
++                + abs(ux) + abs(uy) + abs(uz) + abs(uw);
++      float stdv = 2.181818 / sum;
++
++      vec2 aWY = weightY(f.x,       f.y + 1.0, ux, stdv);
++      aWY     += weightY(f.x - 1.0, f.y + 1.0, uy, stdv);
++      aWY     += weightY(f.x - 1.0, f.y - 2.0, uz, stdv);
++      aWY     += weightY(f.x,       f.y - 2.0, uw, stdv);
++      aWY     += weightY(f.x + 1.0, f.y - 1.0, lx, stdv);
++      aWY     += weightY(f.x,       f.y - 1.0, ly, stdv);
++      aWY     += weightY(f.x,       f.y,       lz, stdv);
++      aWY     += weightY(f.x + 1.0, f.y,       lw, stdv);
++      aWY     += weightY(f.x - 1.0, f.y - 1.0, rx, stdv);
++      aWY     += weightY(f.x - 2.0, f.y - 1.0, ry, stdv);
++      aWY     += weightY(f.x - 2.0, f.y,       rz, stdv);
++      aWY     += weightY(f.x - 1.0, f.y,       rw, stdv);
++
++      float finalY = aWY.y / aWY.x;
++      float maxY = max(max(ly, lz), max(rx, rw));
++      float minY = min(min(ly, lz), min(rx, rw));
++      finalY = clamp(edgeSharpness * finalY, minY, maxY);
++
++      float deltaY = clamp(finalY - cw, -23.0 / 255.0, 23.0 / 255.0);
++      color.rgb = clamp(color.rgb + deltaY, 0.0, 1.0);
++    }
++  }
++
++  o_color = color;
++}

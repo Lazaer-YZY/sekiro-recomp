@@ -1,0 +1,778 @@
+diff -ruN a/src/codegen.cpp b/src/codegen.cpp
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -40,7 +40,7 @@
+   static std::once_flag once;
+   std::call_once(once, [] {
+     LLVMInitializeAArch64TargetInfo(); LLVMInitializeAArch64Target(); LLVMInitializeAArch64TargetMC();
+-    LLVMInitializeAArch64AsmPrinter();
++    LLVMInitializeAArch64AsmPrinter(); LLVMInitializeAArch64AsmParser(); // (0019: module assembly, the stub shards of stage 1)
+ #ifndef BBR_NO_X86  // (the phone build links only the AArch64 back end)
+     LLVMInitializeX86TargetInfo(); LLVMInitializeX86Target(); LLVMInitializeX86TargetMC(); LLVMInitializeX86AsmPrinter();
+     // LLVM 23 x86-fixup-bw-insts turns `movb 552(%rcx),%cl` into `movzbl` although the upper bits of rcx are live
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -461,6 +461,7 @@
+       new GlobalVariable(m, pt, true, GlobalValue::ExternalLinkage, ConstantArray::get(pt, ps), "bbr_inline_pair");
+       new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, g_sekInlineList.size()), "bbr_inline_pair_count");
+     }
++    new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, opt.onlyHot ? 1 : 2), "bbr_build_stage"); // (0019)
+   }
+   {
+     // bbr_eh_frame_hdr[3 * n]: per module {base, size, .eh_frame_hdr vaddr}, image-relative; bbr_eh_frame_hdr_count = n. The
+@@ -887,17 +888,52 @@
+     return 0;
+   }
+   const unsigned nshards = std::max(1u, std::min<unsigned>(plan.shards, todo.size()));
+-  // Shards of equal code size (compile time follows bytes, and the function sizes are very skewed).
++  // (0019) BBR_HOT_FUNCS: the hot functions first, in their own shards (hotShards of them, by their share of the bytes)
++  unsigned hotShards = 0;
++  size_t hotCount = 0;
++  uint64_t hotBytes = 0, hotHash = 0;
++  if (const char* hp = getenv("BBR_HOT_FUNCS"); hp && *hp) {
++    std::set<uint64_t> hot;
++    FILE* f = fopen(hp, "r");
++    if (!f) { bbrError("%s: %s", hp, strerror(errno)); return 1; }
++    char line[256];
++    while (fgets(line, sizeof line, f)) { unsigned long long a; if (line[0] != '#' && sscanf(line, "%llx", &a) == 1) hot.insert(a); }
++    fclose(f);
++    hotHash = 0xcbf29ce484222325ull;
++    for (uint64_t a : hot) { hotHash ^= a; hotHash *= 0x100000001b3ull; }
++    std::set<size_t> hotF; // a listed address marks the function that contains it (a unit entry or a function start)
++    for (uint64_t a : hot) {
++      auto it = std::upper_bound(funcs.begin(), funcs.end(), a, [](uint64_t v, const Func& f) { return v < f.start; });
++      if (it != funcs.begin() && a < (it - 1)->end) hotF.insert((size_t)(it - funcs.begin() - 1));
++    }
++    std::vector<size_t> h, c;
++    for (size_t i : todo) (hotF.count(i) ? h : c).push_back(i);
++    for (size_t i : h) hotBytes += funcs[i].end - funcs[i].start;
++    if (!h.empty() && !c.empty() && nshards >= 2) {
++      hotShards = (unsigned)std::min<uint64_t>(nshards - 1, std::max<uint64_t>(1, (nshards * hotBytes + totalBytes / 2) / totalBytes));
++      todo = h; todo.insert(todo.end(), c.begin(), c.end()); hotCount = h.size();
++    }
++    say("hot functions (BBR_HOT_FUNCS): %zu addresses listed, %zu functions here (%.1f MB of %.1f MB): %u of %u shards (hash %016" PRIx64 ")\n", hot.size(), h.size(), hotBytes / 1e6, totalBytes / 1e6, hotShards, nshards, hotHash);
++  }
++  if (opt.onlyHot && !hotShards) { bbrError("--only-hot needs BBR_HOT_FUNCS with hot and cold functions"); return 1; }
++  if (hotShards) say("build stage: %s (hot shards 0..%u of %u%s)\n", opt.onlyHot ? "hot" : "full", hotShards - 1, nshards, opt.onlyHot ? "; the other units are stubs the runtime runs on the JIT" : "");
++  // Shards of equal code size (compile time follows bytes, and the function sizes are very skewed); with hot shards, hot and cold apart.
+   std::vector<size_t> bound(nshards + 1, 0);
+-  {
+-    uint64_t acc = 0; unsigned k = 1;
+-    for (size_t j = 0; j < todo.size(); ++j) {
+-      while (k < nshards && acc >= totalBytes * k / nshards) bound[k++] = j;
++  auto split = [&](size_t j0, size_t j1, unsigned k0, unsigned k1) {
++    uint64_t tot = 0, acc = 0;
++    for (size_t j = j0; j < j1; ++j) tot += funcs[todo[j]].end - funcs[todo[j]].start;
++    const unsigned n = k1 - k0; unsigned k = 1;
++    bound[k0] = j0;
++    for (size_t j = j0; j < j1; ++j) {
++      while (k < n && acc >= tot * k / n) bound[k0 + k++] = j;
+       acc += funcs[todo[j]].end - funcs[todo[j]].start;
+     }
+-    while (k < nshards) bound[k++] = todo.size();
+-    bound[nshards] = todo.size();
+-  }
++    while (k < n) bound[k0 + k++] = j1;
++    bound[k1] = j1;
++  };
++  if (hotShards) {
++    split(0, hotCount, 0, hotShards); split(hotCount, todo.size(), hotShards, nshards);
++  } else split(0, todo.size(), 0, nshards);
+ 
+   // Pre-pass: lift every function once, only to learn the unit set (entries, ends, which are not function starts). Direct calls and
+   // jumps then go straight to any unit, not only to function starts, and bbr_dirty[] gets a fixed index per unit. Lifting is about
+@@ -1128,6 +1164,7 @@
+     double base = 0, per = 0, peak = plan.estPeakGB;
+     if (const char* m = getenv("BBR_SEK_MEM"); m && sscanf(m, "%lf %lf", &base, &per) == 2) peak = base + per * plan.jobs;
+     printf("BBR-INFO jobs=%u shards=%u peak_mb=%.0f\n", plan.jobs, nshards, peak * 1024);
++    printf("BBR-INFO stage=%s hot_shards=%u\n", opt.onlyHot ? "hot" : "full", hotShards); // (0019)
+     fflush(stdout);
+   }
+   bbrStage("compile", "Recompiling");
+@@ -1209,6 +1246,8 @@
+   if (opt.resume && wantCode) {
+     std::vector<uint64_t> hullLo(nshards, ~0ull), hullHi(nshards, 0);
+     std::vector<unsigned> shardOfPos(todo.size());
++    std::unordered_map<size_t, size_t> posOfFunc; posOfFunc.reserve(todo.size());
++    for (size_t j = 0; j < todo.size(); ++j) posOfFunc[todo[j]] = j;
+     for (unsigned k = 0; k < nshards; ++k) for (size_t j = bound[k]; j < bound[k + 1]; ++j) {
+       shardOfPos[j] = k;
+       hullLo[k] = std::min(hullLo[k], funcs[todo[j]].start); hullHi[k] = std::max(hullHi[k], funcs[todo[j]].end);
+@@ -1217,14 +1256,15 @@
+       auto it = std::upper_bound(funcs.begin(), funcs.end(), u.entry, [](uint64_t v, const Func& f) { return v < f.start; });
+       if (it == funcs.begin()) continue;
+       const size_t fi = (it - 1) - funcs.begin();
+-      auto tp = std::lower_bound(todo.begin(), todo.end(), fi);
+-      if (tp == todo.end() || *tp != fi) continue;
+-      const unsigned k = shardOfPos[tp - todo.begin()];
++      auto tp = posOfFunc.find(fi); // (0019: todo is not sorted when hot functions come first)
++      if (tp == posOfFunc.end()) continue;
++      const unsigned k = shardOfPos[tp->second];
+       hullLo[k] = std::min(hullLo[k], u.entry); hullHi[k] = std::max(hullHi[k], std::max(u.end, u.entry + 1));
+     }
+     for (unsigned k = 0; k < nshards; ++k) {
+       KeyHash h = globalKey;
+       h.u64(k); h.u64(bound[k]); h.u64(bound[k + 1]);
++      if (opt.onlyHot && k >= hotShards) h.str("stub-shard"); // (0019)
+       for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64(todo[j]);
+       if (!liftOpt.tsoAllOff()) for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64((uint64_t)liftOpt.tsoLevelOf(funcs[todo[j]].start, funcs[todo[j]].end));
+       if (liftOpt.tsoCheckRanges && !opt.tsoAlignCheck) { h.str("check"); for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64(liftOpt.alignCheckOf(funcs[todo[j]].start, funcs[todo[j]].end)); }
+@@ -1291,18 +1331,45 @@
+   }
+   for (auto& n : manifestNotes) say("manifest: %s\n", n.c_str());
+   uint64_t rebuildBytes = 0;
+-  for (unsigned k = 0; k < nshards; ++k) if (!keep[k]) rebuildBytes += shardBytes[k];
++  const auto isStubShard = [&](unsigned k) { return opt.onlyHot && k >= hotShards; }; // (0019) stage 1: a cold shard is stubs
++  for (unsigned k = 0; k < nshards; ++k) if (!keep[k] && !isStubShard(k)) rebuildBytes += shardBytes[k];
+   if (opt.resume && wantCode) {
+     say("reuse: %u of %u shards kept from an earlier run, %u to recompile (%.1f of %.1f MB of x86 code)%s\n", reusedN, nshards, nshards - reusedN, rebuildBytes / 1e6, totalBytes / 1e6,
+         haveManifest ? ", checked against the manifest" : "");
+     char st[96]; snprintf(st, sizeof st, "Recompiling %u of %u shards (%u reused)", nshards - reusedN, nshards, reusedN);
+     bbrStatus(st);
+   }
++  std::vector<uint32_t> preFirst, preOrder; // (0019) pre[preOrder[preFirst[fi] .. preFirst[fi + 1])] are the units of funcs[fi]
++  if (opt.onlyHot) {
++    std::vector<uint32_t> fOf(pre.size(), UINT32_MAX);
++    preFirst.assign(funcs.size() + 1, 0);
++    for (size_t q = 0; q < pre.size(); ++q) {
++      auto it = std::upper_bound(funcs.begin(), funcs.end(), pre[q].entry, [](uint64_t v, const Func& f) { return v < f.start; });
++      if (it == funcs.begin()) continue;
++      fOf[q] = (uint32_t)(it - funcs.begin() - 1); ++preFirst[fOf[q] + 1];
++    }
++    for (size_t i = 0; i < funcs.size(); ++i) preFirst[i + 1] += preFirst[i];
++    preOrder.resize(preFirst[funcs.size()]);
++    std::vector<uint32_t> fill(preFirst.begin(), preFirst.end() - 1);
++    for (size_t q = 0; q < pre.size(); ++q) if (fOf[q] != UINT32_MAX) preOrder[fill[fOf[q]]++] = (uint32_t)q;
++  }
+   // Progress (--progress): work units are code bytes of the shards that are built (a reused shard costs nothing), a shard's lift+lower share is kLiftShare percent of its work (measured: 54 of 1638 CPU seconds), the rest is optimiser + code generator.
+   constexpr uint64_t kLiftShare = 3;
+   const uint64_t workTotal = rebuildBytes * 100;
+   std::atomic<uint64_t> workDone {0};
+   bbrWork("compile", 0, workTotal);
++  // (0019 r3c) The order shards are built in: hot ones first, the rest spread with a stride. Neighbouring shards cost alike (the game's
++  // last ten hold twice the code of the others), and in address order every worker held one of them at once: 2.8 -> 4.1 GB at the end
++  // of the build. The library doesn't depend on this order (each shard is its own module; the link takes them by number).
++  std::vector<unsigned> buildOrder;
++  {
++    const unsigned first = hotShards, n = nshards - first;
++    for (unsigned k = 0; k < first; ++k) buildOrder.push_back(k);
++    unsigned stride = std::max(1u, (unsigned)(n * 0.382));
++    const auto gcd = [](unsigned x, unsigned y) { while (y) { const unsigned r = x % y; x = y; y = r; } return x; };
++    while (gcd(stride, n) != 1) ++stride;
++    for (unsigned i = 0; i < n; ++i) buildOrder.push_back(first + (unsigned)((uint64_t)i * stride % n));
++  }
+   std::atomic<unsigned> next {0};
+   std::atomic<bool> failed {false};
+   const unsigned jobs = std::max(1u, std::min(plan.jobs, nshards));
+@@ -1313,10 +1380,11 @@
+     auto tm = makeTargetMachine(opt.target);
+     if (!tm) { failed = true; return; }
+     for (;;) {
+-      const unsigned k = next++;
+-      if (k >= nshards || bbrStopRequested()) break;
++      const unsigned at = next++;
++      if (at >= nshards || bbrStopRequested()) break;
++      const unsigned k = buildOrder[at];
+       if (keep[k]) continue;
+-      bbrProgress(k, nshards);
++      bbrProgress(at, nshards);
+       ShardStats& st = stats[k];
+       const std::string path = wantCode ? shardPath(opt.objPath.empty() ? opt.soPath + ".o" : opt.objPath, nshards, k, ".o") : std::string();
+       const std::string& key = keys[k];
+@@ -1331,7 +1399,18 @@
+       Sink sink(ul, st);
+       auto t = clk::now();
+       bool aborted = false;
+-      for (size_t j = bound[k]; j < bound[k + 1]; ++j) {
++      if (isStubShard(k)) { // (0019) stage 1: every unit of the shard's functions is a stub; the table marks them dirty
++        for (size_t j = bound[k]; j < bound[k + 1]; ++j) {
++          const size_t fi = todo[j];
++          ++st.funcs;
++          for (uint32_t q = preFirst[fi]; q < preFirst[fi + 1]; ++q) {
++            const uint64_t e = pre[preOrder[q]].entry;
++            ++st.units; ++st.unitsWithTrap; st.unitVaddrs.push_back(e); st.trapVaddrs.push_back(e);
++          }
++        }
++        if (!ul.stubShard(st.unitVaddrs, opt.target.aarch64)) for (uint64_t e : st.unitVaddrs) ul.stub(e); // (0019 r2) assembly, else LLVM stubs
++      }
++      for (size_t j = isStubShard(k) ? bound[k + 1] : bound[k]; j < bound[k + 1]; ++j) {
+         if (bbrStopRequested()) { aborted = true; break; }
+         const Func& f = funcs[todo[j]];
+         FuncResult fr;
+@@ -1454,7 +1533,7 @@
+         objFiles[k] = path;
+         if (opt.resume) saveShard(path, key, st);
+       }
+-      workDone += shardBytes[k] * (100 - kLiftShare);
++      if (!isStubShard(k)) workDone += shardBytes[k] * (100 - kLiftShare);
+       bbrWork("compile", workDone, workTotal);
+     }
+   };
+@@ -1505,6 +1584,7 @@
+     { const size_t d = vj.objBase.rfind('.'); if (d != std::string::npos && d > vj.objBase.rfind('/') + 1) vj.objBase.resize(d); }
+     std::vector<Func> compiledF;
+     for (size_t i : todo) compiledF.push_back(funcs[i]);
++    std::sort(compiledF.begin(), compiledF.end(), [](const Func& a, const Func& b) { return a.start < b.start; }); // (0019)
+     vj.funcs = &compiledF;
+     // `trapUnits` is only known after the totals below: units with unsupported ops of the main compile
+     std::vector<uint64_t> trapSorted;
+@@ -1540,6 +1620,7 @@
+     std::vector<Func> compiled;
+     compiled.reserve(todo.size());
+     for (size_t i : todo) compiled.push_back(funcs[i]);
++    std::sort(compiled.begin(), compiled.end(), [](const Func& a, const Func& b) { return a.start < b.start; }); // (0019)
+     std::vector<uint64_t> nexts(pre.size());
+     for (size_t i = 0; i < pre.size(); ++i) nexts[i] = i + 1 < pre.size() ? pre[i + 1].entry : textEnd;
+     std::vector<uint8_t> dirtyInit(units.size(), 0);
+diff -ruN a/src/compile.h b/src/compile.h
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -21,6 +21,7 @@
+   uint64_t limit = 0;            // only the first N functions
+   uint64_t every = 1;            // only every Nth function (--every: a uniform sample, e.g. for compile time measurements)
+   int64_t onlyVaddr = -1;        // only the function containing this vaddr
++  bool onlyHot = false;          // (0019) --only-hot: with BBR_HOT_FUNCS, the cold shards become stub units (stage 1 of the phone build)
+   std::string objPath;           // --obj: object files (<base>.NNN.o per shard, <base>.table.o)
+   std::string llPath;            // --emit-ll: textual IR (<base>.NNN.ll per shard when shards > 1)
+   std::string soPath;            // --so: link an Android ARM64 shared object
+diff -ruN a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -2006,6 +2006,46 @@
+   o.isKnownUnit = [callName](uint64_t v) { return !callName(v).empty(); };
+ }
+ 
++bool UnitLowerer::stubShard(const std::vector<uint64_t>& entries, bool aarch64) {
++  auto& m = impl_->m;
++  if (entries.empty() || !aarch64 || !m.O.regAbi || !m.full || !m.O.entryPatch || !m.O.thinEntry() || m.pinOn()) return false;
++  for (uint64_t v : entries) if (v >> 32) return false;
++  // The first unit as an ordinary stub: it makes the shard's bbr_rdirty_common, which the assembly units branch to
++  stub(entries[0]);
++  Function* com = m.M.getFunction("bbr_rdirty_common");
++  if (!com) { fprintf(stderr, "bb-recomp: stub shard: no bbr_rdirty_common\n"); abort(); }
++  appendToUsed(m.M, {com});
++  // Per unit (what a dirty unit runs; stage 1's stub units start dirty):
++  //   bbr_<v>      nop; w1 = v; b bbr_dirty_entry       (memory ABI: x0 = the context)   bbr_<v>_d  the same without the nop
++  //   bbr_r_<v>    nop; w23 = v; b bbr_rdirty_common    (the body ABI: the routine saves the registers, calls bbr_dirty_entry, reloads)
++  //   bbr_r_<v>_d  the same without the nop             bbr_<v>_r  ret (a resume into the unit declines)
++  std::string s;
++  s.reserve(entries.size() * 720);
++  s += ".pushsection .text.bbr_stub,\"ax\",@progbits\n.p2align 2\n";
++  char b[1024];
++  for (size_t i = 1; i < entries.size(); ++i) {
++    const uint64_t v = entries[i];
++    const std::string e = unitName(v), r = unitNameWith("bbr_r_", v);
++    const unsigned lo = v & 0xffff, hi = v >> 16 & 0xffff;
++    auto sym = [&](const std::string& n, bool nop, const char* reg, const char* target) {
++      int k = snprintf(b, sizeof b, ".globl %s\n.hidden %s\n.type %s,@function\n%s:\n", n.c_str(), n.c_str(), n.c_str(), n.c_str());
++      s.append(b, k);
++      if (nop) s += "nop\n";
++      if (reg) { k = snprintf(b, sizeof b, "movz %s, #%u\nmovk %s, #%u, lsl #16\nb %s\n", reg, lo, reg, hi, target); s.append(b, k); }
++      else s += "ret\n";
++      k = snprintf(b, sizeof b, ".size %s, .-%s\n", n.c_str(), n.c_str()); s.append(b, k);
++    };
++    sym(e, true, "w1", "bbr_dirty_entry");
++    sym(e + kDirtyStubSuffix, false, "w1", "bbr_dirty_entry");
++    if (m.O.resumeSymbol) sym(e + kResumeSuffix, false, nullptr, nullptr);
++    sym(r, true, "w23", "bbr_rdirty_common");
++    sym(r + kDirtyStubSuffix, false, "w23", "bbr_rdirty_common");
++  }
++  s += ".popsection\n";
++  m.M.appendModuleInlineAsm(s);
++  return true;
++}
++
+ void UnitLowerer::stub(uint64_t entry) {
+   auto& m = impl_->m;
+   auto* f = cast<Function>(m.defFn(entry).getCallee());
+diff -ruN a/src/lower_llvm.h b/src/lower_llvm.h
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -187,6 +187,9 @@
+   void lower(uint64_t entry, const void* irView, LowerResult* res, const UnitMeta* meta = nullptr);
+   // A stub for a unit that could not be lifted: bbr_trap(s, BBR_TRAP_UNLIFTABLE | vaddr).
+   void stub(uint64_t entry);
++  // (0019) stage 1 of the two-stage build: the units of a stub shard, each only its dirty path, written as module assembly (the shard's
++  // bbr_rdirty_common stays LLVM's). False, with nothing emitted, outside the configuration it copies (reg ABI, full, entry patch, thin entry).
++  bool stubShard(const std::vector<uint64_t>& entries, bool aarch64);
+   // Names for the units lowered from now on (variants share one module): the functions defined get `defPrefix` + hex vaddr, a direct call
+   // goes to the symbol callName(target) (empty: not a direct target: the dispatcher).
+   void reconfigure(const std::string& defPrefix, std::function<std::string(uint64_t)> callName);
+diff -ruN a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -51,6 +51,8 @@
+         "  --out <dir>          census output directory (default out/recomp)\n"
+         "  --jobs <n>           worker threads (default: cores - 2, at most 22; fewer when the memory budget needs it)\n"
+         "  --limit <n>, --every <n>   census (and compile) only the first n functions / every nth function\n"
++        "  --only-hot           with BBR_HOT_FUNCS (one function rva per line): build only the hot shards; every other unit is a stub the runtime\n"
++        "                       runs on the JIT (stage 1). The same command without it and with --resume finishes the full library (stage 2)\n"
+ #ifdef __APPLE__
+         "  --base <hex>         host address of image vaddr 0 (default 0x3a7700000000 on macOS, which reserves everything below 0x7000000000:\n"
+         "                       no plain constant of the game falls in it, the library is the same as with 0x2b00000000)\n"
+@@ -236,6 +238,7 @@
+     else if (is("--jobs")) { co.jobs = std::max(1, atoi(arg())); jobsSet = true; }
+     else if (is("--limit")) co.limit = strtoull(arg(), nullptr, 0);
+     else if (is("--every")) co.every = std::max<uint64_t>(1, strtoull(arg(), nullptr, 0));
++    else if (is("--only-hot")) cc.onlyHot = true;
+     else if (is("--base")) { base = strtoull(arg(), nullptr, 16); baseSet = true; }
+     else if (is("--host")) {
+       co.lift.host = arg();
+diff -ruN a/src/sek_front.cpp b/src/sek_front.cpp
+--- a/src/sek_front.cpp
++++ b/src/sek_front.cpp
+@@ -1,218 +1,224 @@
+-// (Sekiro port patch 0017) The phone build's command line (Sekiro repo our notes): the APK runs
+-//   bb-recomp --exe <unwrapped exe> --data <data dir> --work <work dir> --jobs <n> --progress --resume [--mem-cap <GB>] [--host auto]
+-// and gets <work>/libsekaot.so. This turns those options into the ones the tool always had, before anything else runs:
+-//  - --exe: the ELF view, imports and extra entries of the exe made in <work> (sek_pe.cpp; redone only when the exe or the tool changed),
+-//  - --data: <data>/build.txt (the shipped build: options, environment, keyed lists, memory model; no game bytes) and <data>/bundle (the link inputs),
+-//  - keyed lists: resolved against this exe after the discovery (sekAfterDiscovery) into <work> (guards.tsv, order.txt, prof.bin); what this exe does
+-//    not have is dropped and counted,
+-//  - --host auto: the CPU profile of this phone (AT_HWCAP); --mem-cap <GB>: fewer jobs when the measured model (build.txt `mem`) says they would not fit.
+-// PC side: --sek-pe <exe> <out.elf> (the Python tools' outputs, for the byte check); --sek-keys <kind> <in> <out> (repeatable) keys an address list
+-// (guards | order | prof | lines) for the APK, --sek-resolve <kind> <in> <out> resolves one; both stop after the discovery (no compile).
+-#include "sek_pe.h"
+-#include "sek_hash.h"
+-#include "elf_image.h"
+-#include "fde_scan.h"
+-#include "progress.h"
+-#include "version.h"
+-
+-#include <cerrno>
+-#include <cinttypes>
+-#include <cmath>
+-#include <cstdio>
+-#include <cstdlib>
+-#include <cstring>
+-#include <string>
+-#include <sys/stat.h>
+-#include <vector>
+-#if defined(__aarch64__) && defined(__linux__)
+-#include <sys/auxv.h>
+-#endif
+-
+-namespace {
+-bool readAll(const std::string& p, std::string& s) {
+-  FILE* f = fopen(p.c_str(), "rb");
+-  if (!f) return false;
+-  s.clear(); char b[1 << 16];
+-  for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n);
+-  fclose(f);
+-  return true;
+-}
+-bool writeAll(const std::string& p, const std::string& s) {
+-  FILE* f = fopen((p + ".tmp").c_str(), "wb");
+-  if (!f) return false;
+-  const bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+-  if (fclose(f) != 0 || !ok) return false;
+-  return std::rename((p + ".tmp").c_str(), p.c_str()) == 0;
+-}
+-bool isDir(const std::string& d) { struct stat st; return stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
+-bool isFile(const std::string& d) { struct stat st; return stat(d.c_str(), &st) == 0 && S_ISREG(st.st_mode); }
+-std::vector<std::string> words(const std::string& l) {
+-  std::vector<std::string> v; std::string cur;
+-  for (char c : l) { if (c == ' ' || c == '\t' || c == '\r') { if (!cur.empty()) v.push_back(cur), cur.clear(); } else cur += c; }
+-  if (!cur.empty()) v.push_back(cur);
+-  return v;
+-}
+-// The CPU profile of this phone for --host (the lifter's host and the target features): LDAPUR (rcpc-immo, FEAT_LRCPC2) and LSE2 (FEAT_LSE2) make it
+-// the Thor's armv8.4+rcpc-immo; otherwise armv8.2 (LDAPR and LSE atomics are in every supported phone: Cortex-A76 and up).
+-std::string autoHost(std::string& why) {
+-#if defined(__aarch64__) && defined(__linux__)
+-  const unsigned long hw = getauxval(AT_HWCAP);
+-  const bool ilrcpc = hw & (1ul << 26), uscat = hw & (1ul << 25), lrcpc = hw & (1ul << 15), atomics = hw & (1ul << 8);
+-  char b[112]; snprintf(b, sizeof b, "hwcap %#lx: lrcpc %d ilrcpc %d uscat %d atomics %d", hw, lrcpc, ilrcpc, uscat, atomics); why = b;
+-  if (!lrcpc || !atomics) return "";
+-  return ilrcpc && uscat ? "armv8.4+rcpc-immo" : "armv8.2";
+-#else
+-  why = "not an arm64 build: give --host <profile>";
+-  return "";
+-#endif
+-}
+-// A list to convert once the functions are known (after the discovery).
+-struct Pending { std::string kind, in, out, env; bool toKeys = false, stop = false; };
+-std::vector<Pending> g_pending;
+-} // namespace
+-
+-// Returns -1 to go on with argc/argv (rewritten when the phone options were given), or the exit status of a finished subcommand / an error.
+-int sekFrontEnd(int& argc, char**& argv, std::vector<std::string>& store, std::vector<char*>& av) {
+-  if (argc >= 2 && !strcmp(argv[1], "--sek-pe")) {
+-    if (argc != 4) { fprintf(stderr, "usage: bb-recomp --sek-pe <exe> <out.elf>\n"); return 2; }
+-    SekPe pe; std::string err, sum;
+-    if (!sekReadPe(argv[2], pe, err)) { bbrError("%s", err.c_str()); return 1; }
+-    size_t fromData = 0;
+-    const std::vector<uint32_t> vt = sekVtableEntries(pe, &fromData);
+-    if (!sekWriteElf(pe, argv[3], err, &sum) || !sekWriteHexList(vt, std::string(argv[3]) + ".vtable_entries", err)) { bbrError("%s", err.c_str()); return 1; }
+-    printf("%s: %s\n%s: %zu relocated pointers into code from data, %zu outside .pdata functions at a function-like start\n", argv[2], sum.c_str(), argv[2], fromData, vt.size());
+-    return 0;
+-  }
+-  std::string exe, data, work, so, host; double memCap = 0;
+-  std::vector<std::string> rest;
+-  bool haveStats = false, haveBundle = false, changed = false;
+-  for (int i = 1; i < argc; ++i) {
+-    const std::string a = argv[i];
+-    auto val = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+-    if (a == "--exe") { exe = val(); changed = true; }
+-    else if (a == "--data") { data = val(); changed = true; }
+-    else if (a == "--work") { work = val(); changed = true; }
+-    else if (a == "--mem-cap") { memCap = atof(val().c_str()); changed = true; }
+-    else if (a == "--sek-keys" || a == "--sek-resolve") {
+-      Pending p; p.toKeys = a == "--sek-keys"; p.stop = true; p.kind = val(); p.in = val(); p.out = val();
+-      if (p.out.empty()) { bbrError("%s <guards|order|prof|lines> <in> <out>", a.c_str()); return 2; }
+-      g_pending.push_back(p); changed = true;
+-    }
+-    else if (a == "--so") { so = val(); rest.push_back(a); rest.push_back(so); }
+-    else if (a == "--host") { host = val(); if (host == "auto") changed = true; else { rest.push_back(a); rest.push_back(host); } }
+-    else { haveStats |= a == "--stats"; haveBundle |= a == "--bundle-dir"; rest.push_back(a); }
+-  }
+-  if (!changed) return -1;
+-  std::vector<std::string> out {argv[0]};
+-  if (host == "auto") {
+-    std::string why; const std::string h = autoHost(why);
+-    if (h.empty()) { bbrError("--host auto: no supported profile (%s)", why.c_str()); return 2; }
+-    printf("host: %s (%s)\n", h.c_str(), why.c_str());
+-    rest.push_back("--host"); rest.push_back(h);
+-  }
+-  if (!data.empty() && exe.empty()) { bbrError("--data needs --exe and --work"); return 2; }
+-  if (!exe.empty()) {
+-    if (work.empty()) { bbrError("--exe needs --work <dir>"); return 2; }
+-    while (work.size() > 1 && work.back() == '/') work.pop_back();
+-    if (!isDir(work) && mkdir(work.c_str(), 0700) != 0) { bbrError("--work %s: %s", work.c_str(), strerror(errno)); return 1; }
+-    bbrWork("prepare", 0, 2);
+-    // the exe's ELF view and lists, redone when the exe or the tool changed (stamp: exe hash and size, tool and compiler version)
+-    SekPe pe; std::string err;
+-    if (!sekReadPe(exe, pe, err)) { bbrError("%s", err.c_str()); return 1; }
+-    const std::string elf = work + "/sekiro.elf";
+-    char stamp[200];
+-    snprintf(stamp, sizeof stamp, "exe %016" PRIx64 " %zu tool %s compiler %s\n", bbrh::of(pe.file.data(), pe.file.size()), pe.file.size(), BBR_TOOL_VERSION, BBR_COMPILER_VERSION);
+-    std::string old;
+-    size_t fromData = 0;
+-    const std::vector<uint32_t> vt = sekVtableEntries(pe, &fromData);
+-    if (!(readAll(elf + ".stamp", old) && old == stamp && isFile(elf) && isFile(elf + ".imports") && isFile(elf + ".vtable_entries"))) {
+-      std::string sum;
+-      std::remove((elf + ".stamp").c_str());
+-      if (!sekWriteElf(pe, elf, err, &sum) || !sekWriteHexList(vt, elf + ".vtable_entries", err)) { bbrError("%s", err.c_str()); return 1; }
+-      if (!writeAll(elf + ".stamp", stamp)) { bbrError("%s: cannot write", (elf + ".stamp").c_str()); return 1; }
+-      printf("exe %s: %s\n", exe.c_str(), sum.c_str());
+-    } else printf("exe %s: the ELF view in %s is current\n", exe.c_str(), work.c_str());
+-    printf("exe: %zu relocated pointers into code from data, %zu extra entries outside .pdata functions\n", fromData, vt.size());
+-    bbrWork("prepare", 1, 2);
+-    out.insert(out.end(), {"--elf", elf, "--extra-entries", elf + ".vtable_entries"});
+-    if (!data.empty()) {
+-      while (data.size() > 1 && data.back() == '/') data.pop_back();
+-      std::string bt;
+-      if (!readAll(data + "/build.txt", bt)) { bbrError("--data %s: no build.txt", data.c_str()); return 1; }
+-      auto subst = [&](std::string w) {
+-        if (w == "@imports") return elf + ".imports";
+-        if (w.rfind("@data/", 0) == 0) return data + w.substr(5);
+-        if (w.rfind("@work/", 0) == 0) return work + w.substr(5);
+-        return w;
+-      };
+-      size_t ln = 0, start = 0;
+-      while (start < bt.size()) {
+-        size_t e = bt.find('\n', start); if (e == std::string::npos) e = bt.size();
+-        const std::vector<std::string> w = words(bt.substr(start, e - start));
+-        start = e + 1; ++ln;
+-        if (w.empty() || w[0][0] == '#') continue;
+-        if (w[0] == "arg") { for (size_t k = 1; k < w.size(); ++k) out.push_back(subst(w[k])); }
+-        else if (w[0] == "env" && w.size() == 2 && w[1].find('=') != std::string::npos) {
+-          const size_t q = w[1].find('=');
+-          setenv(w[1].substr(0, q).c_str(), subst(w[1].substr(q + 1)).c_str(), 1);
+-        } else if ((w[0] == "guards" || w[0] == "order" || w[0] == "profile") && w.size() == 2) {
+-          Pending p; p.in = subst(w[1]);
+-          if (w[0] == "guards") { p.kind = "guards"; p.out = work + "/guards.tsv"; p.env = "BBR_DISPATCH_GUARDS"; }
+-          else if (w[0] == "profile") { p.kind = "prof"; p.out = work + "/prof.bin"; p.env = "BBR_PGO_COUNTS"; }
+-          else { p.kind = "order"; p.out = work + "/order.txt"; p.env = "BBR_PGO_LINK"; }
+-          g_pending.push_back(p);
+-        } else if (w[0] == "mem" && w.size() == 3) {
+-          // mem <base GB> <GB per job>: the measured peak of this build (design note); with --mem-cap the jobs come down to fit
+-          const double base = atof(w[1].c_str()), per = atof(w[2].c_str());
+-          setenv("BBR_SEK_MEM", (w[1] + " " + w[2]).c_str(), 1); // (compile.cpp's BBR-INFO line)
+-          for (size_t k = 0; memCap > 0 && per > 0 && k + 1 < rest.size(); ++k) if (rest[k] == "--jobs") {
+-            const int want = atoi(rest[k + 1].c_str());
+-            const int fit = std::max(1, (int)std::floor((memCap - base) / per));
+-            if (fit < want) { printf("memory: --mem-cap %.1f GB fits %d jobs (%.2f + %.2f GB each), not %d\n", memCap, fit, base, per, want); rest[k + 1] = std::to_string(fit); }
+-            else printf("memory: %d jobs fit --mem-cap %.1f GB (estimated peak %.1f GB)\n", want, memCap, base + per * want);
+-          }
+-        } else { bbrError("%s/build.txt line %zu: not `arg ...`, `env NAME=VALUE`, `guards|order|profile <file>` or `mem <base GB> <GB per job>`", data.c_str(), ln); return 2; }
+-      }
+-      if (!haveBundle && isDir(data + "/bundle")) { out.push_back("--bundle-dir"); out.push_back(data + "/bundle"); }
+-    }
+-    if (so.empty()) { out.push_back("--so"); out.push_back(work + "/libsekaot.so"); }
+-    if (!haveStats) { out.push_back("--stats"); out.push_back(work + "/stats.txt"); }
+-    bbrWork("prepare", 2, 2);
+-  }
+-  out.insert(out.end(), rest.begin(), rest.end());
+-  store = out;
+-  av.clear();
+-  for (auto& s : store) av.push_back(const_cast<char*>(s.c_str()));
+-  av.push_back(nullptr);
+-  argc = (int)store.size(); argv = av.data();
+-  std::string cmd;
+-  for (size_t k = 1; k < store.size(); ++k) cmd += " " + store[k];
+-  printf("command:%s\n", cmd.c_str());
+-  fflush(stdout);
+-  return -1;
+-}
+-
+-// After the discovery (main.cpp): the keyed lists against this image's functions. -1 = go on; else the exit status (--sek-keys / --sek-resolve stop here).
+-int sekAfterDiscovery(const ElfImage& img, const std::vector<Func>& funcs) {
+-  if (g_pending.empty()) return -1;
+-  // the mapped image (vaddr = rva) and the function list
+-  uint64_t size = 0;
+-  for (auto& s : img.loads) size = std::max(size, s.vaddr + s.memsz);
+-  std::vector<uint8_t> image(size, 0);
+-  for (auto& s : img.loads) memcpy(&image[s.vaddr], &img.file[s.offset], std::min(s.filesz, s.memsz));
+-  std::vector<std::pair<uint64_t, uint64_t>> fs; fs.reserve(funcs.size());
+-  for (auto& f : funcs) fs.push_back({f.start, f.end});
+-  SekKeys keys; keys.build(image, fs);
+-  bool stop = false;
+-  for (const Pending& p : g_pending) {
+-    SekListStats st; std::string err;
+-    if (!sekConvertList(keys, p.kind, p.in, p.out, p.toKeys, st, err)) { bbrError("%s", err.c_str()); return 1; }
+-    printf("%s %s %s: %zu items, %zu %s, %zu dropped%s%s\n", p.toKeys ? "keys" : "data", p.kind.c_str(), p.in.c_str(), st.items, st.done, p.toKeys ? "keyed" : "match this exe", st.dropped,
+-           st.firstDropped.empty() ? "" : " (first: ", st.firstDropped.empty() ? "" : (st.firstDropped + ")").c_str());
+-    if (p.env == "BBR_PGO_LINK") setenv(p.env.c_str(), ("--symbol-ordering-file=" + p.out + " --no-warn-symbol-ordering").c_str(), 1);
+-    else if (!p.env.empty()) setenv(p.env.c_str(), p.out.c_str(), 1);
+-    stop |= p.stop;
+-  }
+-  fflush(stdout);
+-  return stop ? 0 : -1;
+-}
++// (Sekiro port patch 0017) The phone build's command line (Sekiro repo our notes): the APK runs
++//   bb-recomp --exe <unwrapped exe> --data <data dir> --work <work dir> --jobs <n> --progress --resume [--mem-cap <GB>] [--host auto]
++// and gets <work>/libsekaot.so. This turns those options into the ones the tool always had, before anything else runs:
++//  - --exe: the ELF view, imports and extra entries of the exe made in <work> (sek_pe.cpp; redone only when the exe or the tool changed),
++//  - --data: <data>/build.txt (the shipped build: options, environment, keyed lists, memory model; no game bytes) and <data>/bundle (the link inputs),
++//  - keyed lists: resolved against this exe after the discovery (sekAfterDiscovery) into <work> (guards.tsv, order.txt, prof.bin); what this exe does
++//    not have is dropped and counted,
++//  - --host auto: the CPU profile of this phone (AT_HWCAP); --mem-cap <GB>: fewer jobs when the measured model (build.txt `mem`) says they would not fit.
++// PC side: --sek-pe <exe> <out.elf> (the Python tools' outputs, for the byte check); --sek-keys <kind> <in> <out> (repeatable) keys an address list
++// (guards | order | prof | lines) for the APK, --sek-resolve <kind> <in> <out> resolves one; both stop after the discovery (no compile).
++#include "sek_pe.h"
++#include "sek_hash.h"
++#include "elf_image.h"
++#include "fde_scan.h"
++#include "progress.h"
++#include "version.h"
++
++#include <cerrno>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <sys/stat.h>
++#include <vector>
++#if defined(__aarch64__) && defined(__linux__)
++#include <sys/auxv.h>
++#endif
++
++namespace {
++bool readAll(const std::string& p, std::string& s) {
++  FILE* f = fopen(p.c_str(), "rb");
++  if (!f) return false;
++  s.clear(); char b[1 << 16];
++  for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n);
++  fclose(f);
++  return true;
++}
++bool writeAll(const std::string& p, const std::string& s) {
++  FILE* f = fopen((p + ".tmp").c_str(), "wb");
++  if (!f) return false;
++  const bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
++  if (fclose(f) != 0 || !ok) return false;
++  return std::rename((p + ".tmp").c_str(), p.c_str()) == 0;
++}
++bool isDir(const std::string& d) { struct stat st; return stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
++bool isFile(const std::string& d) { struct stat st; return stat(d.c_str(), &st) == 0 && S_ISREG(st.st_mode); }
++std::vector<std::string> words(const std::string& l) {
++  std::vector<std::string> v; std::string cur;
++  for (char c : l) { if (c == ' ' || c == '\t' || c == '\r') { if (!cur.empty()) v.push_back(cur), cur.clear(); } else cur += c; }
++  if (!cur.empty()) v.push_back(cur);
++  return v;
++}
++// The CPU profile of this phone for --host (the lifter's host and the target features): LDAPUR (rcpc-immo, FEAT_LRCPC2) and LSE2 (FEAT_LSE2) make it
++// the Thor's armv8.4+rcpc-immo; otherwise armv8.2 (LDAPR and LSE atomics are in every supported phone: Cortex-A76 and up).
++std::string autoHost(std::string& why) {
++#if defined(__aarch64__) && defined(__linux__)
++  const unsigned long hw = getauxval(AT_HWCAP);
++  const bool ilrcpc = hw & (1ul << 26), uscat = hw & (1ul << 25), lrcpc = hw & (1ul << 15), atomics = hw & (1ul << 8);
++  char b[112]; snprintf(b, sizeof b, "hwcap %#lx: lrcpc %d ilrcpc %d uscat %d atomics %d", hw, lrcpc, ilrcpc, uscat, atomics); why = b;
++  if (!lrcpc || !atomics) return "";
++  return ilrcpc && uscat ? "armv8.4+rcpc-immo" : "armv8.2";
++#else
++  why = "not an arm64 build: give --host <profile>";
++  return "";
++#endif
++}
++// A list to convert once the functions are known (after the discovery).
++struct Pending { std::string kind, in, out, env; bool toKeys = false, stop = false; };
++std::vector<Pending> g_pending;
++} // namespace
++
++// Returns -1 to go on with argc/argv (rewritten when the phone options were given), or the exit status of a finished subcommand / an error.
++int sekFrontEnd(int& argc, char**& argv, std::vector<std::string>& store, std::vector<char*>& av) {
++  if (argc >= 2 && !strcmp(argv[1], "--sek-pe")) {
++    if (argc != 4) { fprintf(stderr, "usage: bb-recomp --sek-pe <exe> <out.elf>\n"); return 2; }
++    SekPe pe; std::string err, sum;
++    if (!sekReadPe(argv[2], pe, err)) { bbrError("%s", err.c_str()); return 1; }
++    size_t fromData = 0;
++    const std::vector<uint32_t> vt = sekVtableEntries(pe, &fromData);
++    if (!sekWriteElf(pe, argv[3], err, &sum) || !sekWriteHexList(vt, std::string(argv[3]) + ".vtable_entries", err)) { bbrError("%s", err.c_str()); return 1; }
++    printf("%s: %s\n%s: %zu relocated pointers into code from data, %zu outside .pdata functions at a function-like start\n", argv[2], sum.c_str(), argv[2], fromData, vt.size());
++    return 0;
++  }
++  std::string exe, data, work, so, host; double memCap = 0;
++  std::vector<std::string> rest;
++  bool haveStats = false, haveBundle = false, changed = false;
++  for (int i = 1; i < argc; ++i) {
++    const std::string a = argv[i];
++    auto val = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
++    if (a == "--exe") { exe = val(); changed = true; }
++    else if (a == "--data") { data = val(); changed = true; }
++    else if (a == "--work") { work = val(); changed = true; }
++    else if (a == "--mem-cap") { memCap = atof(val().c_str()); changed = true; }
++    else if (a == "--sek-keys" || a == "--sek-resolve") {
++      Pending p; p.toKeys = a == "--sek-keys"; p.stop = true; p.kind = val(); p.in = val(); p.out = val();
++      if (p.out.empty()) { bbrError("%s <guards|order|prof|lines> <in> <out>", a.c_str()); return 2; }
++      g_pending.push_back(p); changed = true;
++    }
++    else if (a == "--so") { so = val(); rest.push_back(a); rest.push_back(so); }
++    else if (a == "--host") { host = val(); if (host == "auto") changed = true; else { rest.push_back(a); rest.push_back(host); } }
++    else { haveStats |= a == "--stats"; haveBundle |= a == "--bundle-dir"; rest.push_back(a); }
++  }
++  if (!changed) return -1;
++  std::vector<std::string> out {argv[0]};
++  if (host == "auto") {
++    std::string why; const std::string h = autoHost(why);
++    if (h.empty()) { bbrError("--host auto: no supported profile (%s)", why.c_str()); return 2; }
++    printf("host: %s (%s)\n", h.c_str(), why.c_str());
++    rest.push_back("--host"); rest.push_back(h);
++  }
++  if (!data.empty() && exe.empty()) { bbrError("--data needs --exe and --work"); return 2; }
++  if (!exe.empty()) {
++    if (work.empty()) { bbrError("--exe needs --work <dir>"); return 2; }
++    while (work.size() > 1 && work.back() == '/') work.pop_back();
++    if (!isDir(work) && mkdir(work.c_str(), 0700) != 0) { bbrError("--work %s: %s", work.c_str(), strerror(errno)); return 1; }
++    bbrWork("prepare", 0, 2);
++    // the exe's ELF view and lists, redone when the exe or the tool changed (stamp: exe hash and size, tool and compiler version)
++    SekPe pe; std::string err;
++    if (!sekReadPe(exe, pe, err)) { bbrError("%s", err.c_str()); return 1; }
++    const std::string elf = work + "/sekiro.elf";
++    char stamp[200];
++    snprintf(stamp, sizeof stamp, "exe %016" PRIx64 " %zu tool %s compiler %s\n", bbrh::of(pe.file.data(), pe.file.size()), pe.file.size(), BBR_TOOL_VERSION, BBR_COMPILER_VERSION);
++    std::string old;
++    size_t fromData = 0;
++    const std::vector<uint32_t> vt = sekVtableEntries(pe, &fromData);
++    if (!(readAll(elf + ".stamp", old) && old == stamp && isFile(elf) && isFile(elf + ".imports") && isFile(elf + ".vtable_entries"))) {
++      std::string sum;
++      std::remove((elf + ".stamp").c_str());
++      if (!sekWriteElf(pe, elf, err, &sum) || !sekWriteHexList(vt, elf + ".vtable_entries", err)) { bbrError("%s", err.c_str()); return 1; }
++      if (!writeAll(elf + ".stamp", stamp)) { bbrError("%s: cannot write", (elf + ".stamp").c_str()); return 1; }
++      printf("exe %s: %s\n", exe.c_str(), sum.c_str());
++    } else printf("exe %s: the ELF view in %s is current\n", exe.c_str(), work.c_str());
++    printf("exe: %zu relocated pointers into code from data, %zu extra entries outside .pdata functions\n", fromData, vt.size());
++    bbrWork("prepare", 1, 2);
++    out.insert(out.end(), {"--elf", elf, "--extra-entries", elf + ".vtable_entries"});
++    if (!data.empty()) {
++      while (data.size() > 1 && data.back() == '/') data.pop_back();
++      std::string bt;
++      if (!readAll(data + "/build.txt", bt)) { bbrError("--data %s: no build.txt", data.c_str()); return 1; }
++      auto subst = [&](std::string w) {
++        if (w == "@imports") return elf + ".imports";
++        if (w.rfind("@data/", 0) == 0) return data + w.substr(5);
++        if (w.rfind("@work/", 0) == 0) return work + w.substr(5);
++        return w;
++      };
++      size_t ln = 0, start = 0;
++      while (start < bt.size()) {
++        size_t e = bt.find('\n', start); if (e == std::string::npos) e = bt.size();
++        const std::vector<std::string> w = words(bt.substr(start, e - start));
++        start = e + 1; ++ln;
++        if (w.empty() || w[0][0] == '#') continue;
++        if (w[0] == "arg") { for (size_t k = 1; k < w.size(); ++k) out.push_back(subst(w[k])); }
++        else if (w[0] == "env" && w.size() == 2 && w[1].find('=') != std::string::npos) {
++          const size_t q = w[1].find('=');
++          setenv(w[1].substr(0, q).c_str(), subst(w[1].substr(q + 1)).c_str(), 1);
++        } else if (w[0] == "inline" && w.size() == 2) { // (0019) lever 10: caller/callee pairs, keyed both (the guards converter: two fields)
++          Pending p; p.in = subst(w[1]); p.kind = "guards"; p.out = work + "/inline_pairs.txt"; p.env = "BBR_INLINE_PAIRS";
++          g_pending.push_back(p);
++        } else if (w[0] == "hot" && w.size() == 2) { // (0019) the hot units: BBR_HOT_FUNCS (both stages of the two-stage build read it)
++          Pending p; p.in = subst(w[1]); p.kind = "lines"; p.out = work + "/hot.txt"; p.env = "BBR_HOT_FUNCS";
++          g_pending.push_back(p);
++        } else if ((w[0] == "guards" || w[0] == "order" || w[0] == "profile") && w.size() == 2) {
++          Pending p; p.in = subst(w[1]);
++          if (w[0] == "guards") { p.kind = "guards"; p.out = work + "/guards.tsv"; p.env = "BBR_DISPATCH_GUARDS"; }
++          else if (w[0] == "profile") { p.kind = "prof"; p.out = work + "/prof.bin"; p.env = "BBR_PGO_COUNTS"; }
++          else { p.kind = "order"; p.out = work + "/order.txt"; p.env = "BBR_PGO_LINK"; }
++          g_pending.push_back(p);
++        } else if (w[0] == "mem" && w.size() == 3) {
++          // mem <base GB> <GB per job>: the measured peak of this build (design note); with --mem-cap the jobs come down to fit
++          const double base = atof(w[1].c_str()), per = atof(w[2].c_str());
++          setenv("BBR_SEK_MEM", (w[1] + " " + w[2]).c_str(), 1); // (compile.cpp's BBR-INFO line)
++          for (size_t k = 0; memCap > 0 && per > 0 && k + 1 < rest.size(); ++k) if (rest[k] == "--jobs") {
++            const int want = atoi(rest[k + 1].c_str());
++            const int fit = std::max(1, (int)std::floor((memCap - base) / per));
++            if (fit < want) { printf("memory: --mem-cap %.1f GB fits %d jobs (%.2f + %.2f GB each), not %d\n", memCap, fit, base, per, want); rest[k + 1] = std::to_string(fit); }
++            else printf("memory: %d jobs fit --mem-cap %.1f GB (estimated peak %.1f GB)\n", want, memCap, base + per * want);
++          }
++        } else { bbrError("%s/build.txt line %zu: not `arg ...`, `env NAME=VALUE`, `guards|order|profile <file>` or `mem <base GB> <GB per job>`", data.c_str(), ln); return 2; }
++      }
++      if (!haveBundle && isDir(data + "/bundle")) { out.push_back("--bundle-dir"); out.push_back(data + "/bundle"); }
++    }
++    if (so.empty()) { out.push_back("--so"); out.push_back(work + "/libsekaot.so"); }
++    if (!haveStats) { out.push_back("--stats"); out.push_back(work + "/stats.txt"); }
++    bbrWork("prepare", 2, 2);
++  }
++  out.insert(out.end(), rest.begin(), rest.end());
++  store = out;
++  av.clear();
++  for (auto& s : store) av.push_back(const_cast<char*>(s.c_str()));
++  av.push_back(nullptr);
++  argc = (int)store.size(); argv = av.data();
++  std::string cmd;
++  for (size_t k = 1; k < store.size(); ++k) cmd += " " + store[k];
++  printf("command:%s\n", cmd.c_str());
++  fflush(stdout);
++  return -1;
++}
++
++// After the discovery (main.cpp): the keyed lists against this image's functions. -1 = go on; else the exit status (--sek-keys / --sek-resolve stop here).
++int sekAfterDiscovery(const ElfImage& img, const std::vector<Func>& funcs) {
++  if (g_pending.empty()) return -1;
++  // the mapped image (vaddr = rva) and the function list
++  uint64_t size = 0;
++  for (auto& s : img.loads) size = std::max(size, s.vaddr + s.memsz);
++  std::vector<uint8_t> image(size, 0);
++  for (auto& s : img.loads) memcpy(&image[s.vaddr], &img.file[s.offset], std::min(s.filesz, s.memsz));
++  std::vector<std::pair<uint64_t, uint64_t>> fs; fs.reserve(funcs.size());
++  for (auto& f : funcs) fs.push_back({f.start, f.end});
++  SekKeys keys; keys.build(image, fs);
++  bool stop = false;
++  for (const Pending& p : g_pending) {
++    SekListStats st; std::string err;
++    if (!sekConvertList(keys, p.kind, p.in, p.out, p.toKeys, st, err)) { bbrError("%s", err.c_str()); return 1; }
++    printf("%s %s %s: %zu items, %zu %s, %zu dropped%s%s\n", p.toKeys ? "keys" : "data", p.kind.c_str(), p.in.c_str(), st.items, st.done, p.toKeys ? "keyed" : "match this exe", st.dropped,
++           st.firstDropped.empty() ? "" : " (first: ", st.firstDropped.empty() ? "" : (st.firstDropped + ")").c_str());
++    if (p.env == "BBR_PGO_LINK") setenv(p.env.c_str(), ("--symbol-ordering-file=" + p.out + " --no-warn-symbol-ordering").c_str(), 1);
++    else if (!p.env.empty()) setenv(p.env.c_str(), p.out.c_str(), 1);
++    stop |= p.stop;
++  }
++  fflush(stdout);
++  return stop ? 0 : -1;
++}
+diff -ruN a/src/version.h b/src/version.h
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,6 +9,6 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "1-sek18b" // (Sekiro port: bumped with each change of the lowering patches, so --resume never keeps a shard of another lowering)
++#define BBR_COMPILER_VERSION "1-sek19b" // (Sekiro port: bumped with each change of the lowering patches, so --resume never keeps a shard of another lowering)
+ constexpr unsigned kBbrAbiVersionDiet = 3; // Sekiro port patch 0012: a library built with --entry-patch, --resume-symbols or --fixed-image-base (tables bbr_unit_dstub, bbr_unit_resume, bbr_fixed_image_base)
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

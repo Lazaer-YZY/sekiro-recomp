@@ -1,0 +1,467 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index fefcbe4..8f98689 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -205,7 +205,15 @@ preBuild.dependsOn(tasks.named("preparePulseAudioCpp"))
+ android {
+     sourceSets.main.assets.srcDir(pulseAudioAssets)
+     sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir("generated/component-tools"))
+-    sourceSets.main.assets.srcDir(bundledFreedrenoAssets)
++    // Sekiro port: the bundled Freedreno OpenGL driver is not packaged: SekDownloads fetches the same pinned release zip.
++    // Not packaged either: third-party runtime files the app downloads from their upstream sources on first start
++    // (com.sekirorecomp.app.SekDownloads; Zink too), and extras the port never uses (the Proton 9 x86_64 template, the
++    // Steam client). Mali's DXVK 1.10.3 stays (DefaultVersion selects it there). aapt's default ignore list comes first.
++    androidResources {
++        ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~' +
++                ':!imagefs.tar.zst:!proton-11.0-7-arm64ec.tar.zst:!container_pattern_common.tzst:!direct3d.tzst' +
++                ':!proton-9.0-x86_64_container_pattern.tzst:!valve-steam-x86_64.tzst:!opengl_zink.tzst:!steam.exe:!steamservice.exe:!steamservice.dll:!service_current_versions.vdf:!service_minimum_versions.vdf:!directmusic.tzst:!directplay.tzst:!directshow.tzst:!directsound.tzst:!xaudio.tzst:!vcrun2010.tzst:!nglide.tzst:!dd7to9.tzst:!wt_210k_G.sf2:!wt_210k_G_LICENSE.txt'
++    }
+     namespace 'com.winlator.cmod'
+     // Keep compileSdk from your current config. If you want to match Termux-X11, you could set to 34.
+     compileSdk 35
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekDownloads.java b/app/src/main/java/com/sekirorecomp/app/SekDownloads.java
+new file mode 100644
+index 0000000..38108db
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekDownloads.java
+@@ -0,0 +1,219 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++import android.net.ConnectivityManager;
++import android.net.NetworkCapabilities;
++import android.net.Uri;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.io.RandomAccessFile;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++import okhttp3.OkHttpClient;
++import okhttp3.Request;
++import okhttp3.Response;
++import okhttp3.ResponseBody;
++
++/**
++ * Sekiro port: the third-party runtime files the APK no longer carries. Each is fetched once
++ * from its upstream source, pinned to an exact URL and SHA-256; any other bytes are refused. Files live in
++ * files/sek_dl/ (kept across app updates, so an update re-uses them) and are read in place of the APK asset of the same
++ * name (open(), called from TarCompressorUtils and FileUtils.getSize). If a link is gone, the player can pick the file.
++ * Our own pieces are not here: they stay in the APK.
++ */
++public final class SekDownloads {
++    private SekDownloads() {}
++
++    public static final class Item {
++        public final String asset, label, version, licence, sha256;
++        final String[] urls; final long[] sizes;
++        Item(String asset, String label, String version, String licence, String[] urls, long[] sizes, String sha256) {
++            this.asset = asset; this.label = label; this.version = version; this.licence = licence;
++            this.urls = urls; this.sizes = sizes; this.sha256 = sha256;
++        }
++        public long size() { long s = 0; for (long x : sizes) s += x; return s; }
++        public String firstUrl() { return urls[0]; }
++    }
++
++    // Winlator-Ludashi's own asset repository (its build.gradle and Proton downloader use it; formerly named Other-backup/...).
++    static final String IMAGEFS = "https://raw.githubusercontent.com/stevenmx2/winlator-imagefs-v2/6a08be6ea2d142c7739707a1aa5bbe1fac2c4c75/imagefs.tar.zst";
++    static final String LUDASHI = "https://raw.githubusercontent.com/StevenMXZ/Winlator-Ludashi/3c19563f7c2ed1674d1008f41f9ce7f754fc75be/app/src/main/assets/";
++
++    public static final Item[] ITEMS = {
++        new Item("imagefs.tar.zst", "Linux system files (Winlator-Ludashi imagefs)", "imagefs v2, commit 6a08be6", "mixed (GPL, LGPL, MIT packages)",
++                new String[]{ IMAGEFS + ".00", IMAGEFS + ".01" }, new long[]{ 99614720L, 93810529L },
++                "7838756e6a05c91afff68f4bf12aa2780f815877753f8dd354e203e99b9caf8a"),
++        new Item("proton-11.0-7-arm64ec.tar.zst", "Wine (Proton 11.0-7 ARM64EC)", "11.0-7 arm64ec", "LGPL-2.1+ (Wine), BSD-3 (Proton parts)",
++                new String[]{ "https://github.com/stevenmx2/winlator-imagefs-v2/releases/download/pnew2/proton-wine-11.0-7-arm64ec.wcp" },
++                new long[]{ 112607135L }, "1ef0bb9efceb2278933b3fa2bfd374999b0d9a7c74045b67b9af8a9b5260f734"),
++        new Item("container_pattern_common.tzst", "Windows folder template (Winlator-Ludashi)", "Winlator-Ludashi 3c19563", "GPL-3.0 (Winlator-Ludashi), LGPL (Wine)",
++                new String[]{ LUDASHI + "container_pattern_common.tzst" }, new long[]{ 40450609L },
++                "d725ac5a22ef60c73a848bef5cd67f73eaab1de71bbf2f6163ff12d5db91a6c4"),
++        new Item("wincomponents/direct3d.tzst", "Direct3D runtime DLLs (Winlator-Ludashi wincomponents)", "Winlator-Ludashi 3c19563", "Microsoft redistributable",
++                new String[]{ LUDASHI + "wincomponents/direct3d.tzst" }, new long[]{ 31207067L },
++                "149d55436e050bfa3fe8caf650cb97ddb2bc9fa99cd96869bd2bc4977b708fb5"),
++        // The OpenGL driver a new container selects on Adreno (OpenGLDriverManager installs it at the first game start).
++        new Item("graphics_driver/opengl_freedreno.zip", "OpenGL driver (Mesa Freedreno, Winlator-Ludashi build)", "Freedreno DRI3 dfa64af (release freedreno-dri3-dfa64af-10-1)", "MIT (Mesa)",
++                new String[]{ "https://github.com/StevenMXZ/Freedreno/releases/download/freedreno-dri3-dfa64af-10-1/Freedreno-DRI3-dfa64af.zip" },
++                new long[]{ 5425687L }, "38b1a84e14d9b1fbb6bd697918c4e952113c1f5dbdfd06bfcf8ff98adc75d4b9"),
++        // The OpenGL driver a new container selects everywhere else (Mali, PowerVR, Xclipse; Adreno without Turnip).
++        new Item("graphics_driver/opengl_zink.tzst", "OpenGL driver (Mesa Zink, Winlator-Ludashi build)", "Winlator-Ludashi 3c19563", "MIT (Mesa)",
++                new String[]{ LUDASHI + "graphics_driver/opengl_zink.tzst" }, new long[]{ 17499538L },
++                "e97297744874cf1eb85b8960981607f40672569eaf3b2a52aa09959607f63c0c"),
++    };
++
++    public interface Progress { void on(Item it, long done, long total); }
++
++    static File dir(Context c) { File d = new File(c.getFilesDir(), "sek_dl"); d.mkdirs(); return d; }
++    static File file(Context c, Item it) { return new File(dir(c), it.asset.replace('/', '_')); }
++    static File stamp(Context c, Item it) { return new File(dir(c), it.asset.replace('/', '_') + ".ok"); }
++    static File part(Context c, Item it) { return new File(dir(c), it.asset.replace('/', '_') + ".part"); }
++
++    static Item find(String asset) { for (Item it : ITEMS) if (it.asset.equals(asset)) return it; return null; }
++
++    /** The checked local copy (its stamp holds the SHA-256 verified after the download), or null. */
++    static File ready(Context c, Item it) {
++        File f = file(c, it), s = stamp(c, it);
++        if (!f.isFile() || f.length() != it.size() || !s.isFile()) return null;
++        try { return it.sha256.equals(read(s).trim()) ? f : null; } catch (IOException e) { return null; }
++    }
++
++    public static List<Item> missing(Context c) {
++        List<Item> m = new ArrayList<>();
++        for (Item it : ITEMS) if (ready(c, it) == null) m.add(it);
++        return m;
++    }
++
++    public static long bytes(List<Item> items) { long s = 0; for (Item it : items) s += it.size(); return s; }
++
++    /** An asset by name: the downloaded copy when it is one of ours, else the APK's. */
++    public static InputStream open(Context c, String asset) throws IOException {
++        Item it = find(asset);
++        File f = it == null ? null : ready(c, it);
++        return f != null ? new FileInputStream(f) : c.getAssets().open(asset);
++    }
++
++    /** The asset's size (FileUtils.getSize's progress estimate), or -1 when it is not a downloaded one. */
++    public static long size(Context c, String asset) {
++        Item it = find(asset);
++        File f = it == null ? null : ready(c, it);
++        return f != null ? f.length() : -1;
++    }
++
++    /** null = no network; true = metered (mobile data); false = Wi-Fi or another unmetered link. */
++    public static Boolean metered(Context c) {
++        ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
++        if (cm == null || cm.getActiveNetwork() == null) return null;
++        NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork());
++        if (nc == null || !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null;
++        return !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
++    }
++
++    static final OkHttpClient HTTP = new OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS)
++            .readTimeout(60, TimeUnit.SECONDS).followRedirects(true).followSslRedirects(true).build();
++
++    /** Downloads one item into its .part file, resuming where an earlier try stopped, then checks the SHA-256. */
++    public static void download(Context c, Item it, Progress p, AtomicBoolean cancel) throws IOException {
++        File part = part(c, it);
++        long total = it.size();
++        if (part.length() > total) part.delete();
++        long start = 0;
++        for (int i = 0; i < it.urls.length; i++) {
++            long end = start + it.sizes[i];
++            long have = part.length();
++            if (have >= end) { start = end; continue; }
++            long from = Math.max(0, have - start);
++            Request.Builder rb = new Request.Builder().url(it.urls[i]).header("User-Agent", "SekiroRecomp");
++            if (from > 0) rb.header("Range", "bytes=" + from + "-");
++            try (Response r = HTTP.newCall(rb.build()).execute()) {
++                ResponseBody body = r.body();
++                if (body == null || (r.code() != 200 && r.code() != 206))
++                    throw new IOException("HTTP " + r.code() + " from " + it.urls[i]);
++                if (r.code() == 200 && from > 0) {   // the server ignored the range: this part from its start
++                    try (RandomAccessFile raf = new RandomAccessFile(part, "rw")) { raf.setLength(start); }
++                    from = 0;
++                }
++                SekLog.i("download " + it.asset + " part " + i + " from byte " + from + ": " + it.urls[i]);
++                long done = start + from;
++                try (InputStream in = body.byteStream(); OutputStream out = new FileOutputStream(part, true)) {
++                    byte[] buf = new byte[1 << 16];
++                    int n; long last = 0;
++                    while ((n = in.read(buf)) > 0) {
++                        if (cancel != null && cancel.get()) throw new IOException("cancelled");
++                        if (done + n > end) throw new IOException("more bytes than expected from " + it.urls[i]);
++                        out.write(buf, 0, n); done += n;
++                        if (p != null && done - last >= (1 << 20)) { last = done; p.on(it, done, total); }
++                    }
++                }
++            }
++            if (part.length() != end)
++                throw new IOException("the download of " + it.asset + " stopped early (" + part.length() + " of " + end + " bytes); try again to resume");
++            start = end;
++        }
++        accept(c, it, part);
++    }
++
++    /** "Pick the file": a copy the player supplies, accepted only with the pinned size and SHA-256. Returns the item it is, or null. */
++    public static Item importFrom(Context c, Uri uri, Progress p) throws IOException {
++        File tmp = new File(dir(c), "picked.part");
++        long n = 0;
++        try (InputStream in = c.getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
++            if (in == null) throw new IOException("cannot open the picked file");
++            byte[] buf = new byte[1 << 16]; int k;
++            while ((k = in.read(buf)) > 0) { out.write(buf, 0, k); n += k; }
++        }
++        String h = sha256(tmp);
++        for (Item it : ITEMS) {
++            if (it.size() == n && it.sha256.equals(h)) {
++                File part = part(c, it); part.delete();
++                if (!tmp.renameTo(part)) throw new IOException("cannot move the picked file");
++                accept(c, it, part);
++                return it;
++            }
++        }
++        tmp.delete();
++        return null;
++    }
++
++    static void accept(Context c, Item it, File part) throws IOException {
++        String h = sha256(part);
++        if (!it.sha256.equals(h)) {
++            part.delete();
++            throw new IOException(it.asset + ": SHA-256 " + h + " is not the pinned " + it.sha256 + "; the file was refused");
++        }
++        File f = file(c, it);
++        f.delete();
++        if (!part.renameTo(f)) throw new IOException("cannot rename " + part);
++        try (OutputStream o = new FileOutputStream(stamp(c, it))) { o.write((h + "\n").getBytes(StandardCharsets.UTF_8)); }
++        SekLog.i("download " + it.asset + ": SHA-256 checked, " + f.length() + " bytes");
++    }
++
++    static String sha256(File f) throws IOException {
++        try (InputStream in = new FileInputStream(f)) {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            byte[] buf = new byte[1 << 16]; int n;
++            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
++            StringBuilder sb = new StringBuilder();
++            for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
++            return sb.toString();
++        } catch (java.security.NoSuchAlgorithmException e) { throw new IOException(e); }
++    }
++
++    static String read(File f) throws IOException {
++        try (InputStream in = new FileInputStream(f)) {
++            byte[] b = new byte[(int) Math.min(f.length(), 4096)];
++            int n = in.read(b);
++            return n <= 0 ? "" : new String(b, 0, n, StandardCharsets.UTF_8);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index 2a040a9..e02cb2b 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -57,7 +57,7 @@ import java.util.concurrent.Executors;
+  * the setup (SekSetup, kept alive by SekSetupService) and starts the game. Design: our notes.
+  */
+ public class SekLauncherActivity extends AppCompatActivity {
+-    static final int REQ_PICK = 41, REQ_ALL_FILES = 42, REQ_STORAGE = 43;
++    static final int REQ_PICK = 41, REQ_ALL_FILES = 42, REQ_STORAGE = 43, REQ_RUNTIME = 44;
+     final Handler ui = new Handler(Looper.getMainLooper());
+     final ExecutorService worker = Executors.newSingleThreadExecutor();
+     TextView title, status, detail;
+@@ -252,6 +252,9 @@ public class SekLauncherActivity extends AppCompatActivity {
+             String p = SekPaths.fromUri(this, data.getData(), why);
+             if (p == null) askExe("That file cannot be used: " + why[0] + ".");
+             else picked(p);
++        } else if (req == REQ_RUNTIME) {
++            if (res != Activity.RESULT_OK || data == null) { next(); return; }
++            runtimePicked(data.getData());
+         } else if (req == REQ_ALL_FILES) next();
+     }
+ 
+@@ -271,7 +274,121 @@ public class SekLauncherActivity extends AppCompatActivity {
+         busy = true;
+         show("Getting Sekiro ready", "First start: about a minute. Later starts: a few seconds.", true);
+         SekSetupService.start(this, "Getting Sekiro ready");
+-        ensureRuntime(() -> ensureContainer(c -> worker.execute(() -> setupAndLaunch(c, exe))));
++        ensureDownloads(() -> ensureRuntime(() -> ensureContainer(c -> worker.execute(() -> setupAndLaunch(c, exe)))));
++    }
++
++    // ---- first start: the third-party runtime files, from their upstream sources (SekDownloads) ----
++    boolean mobileOk;
++    Runnable afterDownloads;
++    final java.util.concurrent.atomic.AtomicBoolean dlCancel = new java.util.concurrent.atomic.AtomicBoolean();
++
++    static String mb(long b) { return (b + (1 << 19)) / (1 << 20) + " MB"; }
++
++    String sources(List<SekDownloads.Item> items) {
++        StringBuilder sb = new StringBuilder();
++        for (SekDownloads.Item it : items) sb.append("\n• ").append(it.label).append(", ").append(mb(it.size()));
++        return sb.toString();
++    }
++
++    void ensureDownloads(Runnable then) {
++        afterDownloads = then;
++        List<SekDownloads.Item> miss = SekDownloads.missing(this);
++        if (miss.isEmpty()) { then.run(); return; }
++        if (runtimeInPlace()) { SekLog.i("downloads: runtime already installed (an update): " + miss.size() + " files left until needed"); then.run(); return; }
++        long total = SekDownloads.bytes(miss);
++        String what = "Sekiro Recomp downloads the Windows runtime once (" + mb(total) + ") from the pages of "
++                + "the Winlator-Ludashi project; each file is checked against a fixed SHA-256." + sources(miss);
++        Boolean metered = SekDownloads.metered(this);
++        if (metered == null) { downloadProblem("No internet connection.", what); return; }
++        if (metered && !mobileOk) {
++            SekSetupService.stop(this); busy = false;
++            show("Download over mobile data?", what + "\n\nThis phone is on mobile data. Wi-Fi is recommended.", false);
++            button("Download over mobile data", v -> { mobileOk = true; busy = true; SekSetupService.start(this, "Downloading the Windows runtime"); ensureDownloads(then); });
++            button("I am on Wi-Fi now: check again", v -> next());
++            button("Pick the files", v -> pickRuntime());
++            button("Quit", v -> finish());
++            return;
++        }
++        show("Downloading the Windows runtime", what, true);
++        SekLog.i("downloads: " + miss.size() + " files, " + total + " bytes" + (metered ? " (mobile data, accepted)" : ""));
++        dlCancel.set(false);
++        worker.execute(() -> {
++            long[] before = { 0 };
++            try {
++                for (SekDownloads.Item it : miss) {
++                    final long base = before[0];
++                    final int[] lastPct = { -1 };
++                    SekDownloads.download(this, it, (item, done, t) -> {
++                        int pct = (int) ((base + done) * 100 / total);
++                        if (pct == lastPct[0]) return;
++                        lastPct[0] = pct;
++                        ui.post(() -> { bar.setIndeterminate(false); bar.setProgress(pct);
++                            status.setText("Downloading the Windows runtime: " + mb(base + done) + " of " + mb(total)); });
++                        SekSetupService.update(this, "Downloading the Windows runtime", pct);
++                    }, dlCancel);
++                    before[0] += it.size();
++                }
++                ui.post(() -> { bar.setIndeterminate(true); show("Getting Sekiro ready", "Downloads checked.", true); then.run(); });
++            } catch (Exception e) {
++                SekLog.e("downloads failed", e);
++                ui.post(() -> downloadProblem("The download stopped: " + e.getMessage(), what));
++            }
++        });
++    }
++
++    /** The runtime is installed and the container is up to date with it (an update over 0.1.x, which carried the files):
++     *  nothing reads the downloaded files until the imagefs version or the Windows components change (the OpenGL
++     *  driver is read only while its folder is missing). */
++    boolean runtimeInPlace() {
++        try {
++            ImageFs fs = ImageFs.find(this);
++            if (!(fs.isValid() && fs.getVersion() >= ImageFsInstaller.LATEST_VERSION && WineRuntimeGuard.isBundledMainInstalled(this))) return false;
++            List<Container> all = new ContainerManager(this).getContainers();
++            if (all.isEmpty()) return false;
++            File gl = new File(getFilesDir(), "opengl-bundled-v1");   // the OpenGL driver (Freedreno or Zink), installed at the first game start
++            if (!new File(gl, "freedreno-dfa64af/libGL.so.1").isFile() && !new File(gl, "zink/libGL.so.1").isFile()) return false;
++            Container c = all.get(0);
++            return String.valueOf(fs.getVersion()).equals(c.getExtra("imgVersion")) && c.getWinComponents().equals(c.getExtra("wincomponents"));
++        } catch (Exception e) { return false; }
++    }
++
++    void downloadProblem(String why, String what) {
++        SekSetupService.stop(this);
++        busy = false;
++        show("The Windows runtime is not downloaded yet", why + "\n\n" + what
++                + "\n\nTry again (a stopped download resumes), or pick each file if you already have it: the exact file from "
++                + "the source listed in INSTALL.txt. Only the expected files are accepted.\n\nLog: " + SekLog.file(this).getPath(), false);
++        button("Try again", v -> next());
++        button("Pick the files", v -> pickRuntime());
++        button("Quit", v -> finish());
++    }
++
++    void pickRuntime() {
++        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++        i.addCategory(Intent.CATEGORY_OPENABLE);
++        i.setType("*/*");
++        try { startActivityForResult(i, REQ_RUNTIME); }
++        catch (Exception e) { downloadProblem("No file picker on this phone.", ""); }
++    }
++
++    void runtimePicked(Uri uri) {
++        busy = true;
++        show("Checking the picked file", "Copying and checking its SHA-256.", true);
++        worker.execute(() -> {
++            String msg;
++            try {
++                SekDownloads.Item it = SekDownloads.importFrom(this, uri, null);
++                msg = it == null ? "That file is not one of the expected runtime files (size or SHA-256 differ)." : null;
++                if (it != null) SekLog.i("downloads: picked " + it.asset);
++            } catch (Exception e) { SekLog.e("pick failed", e); msg = "The picked file could not be read: " + e.getMessage(); }
++            final String m = msg;
++            ui.post(() -> {
++                busy = false;
++                List<SekDownloads.Item> miss = SekDownloads.missing(this);
++                if (m == null && miss.isEmpty()) { next(); return; }
++                downloadProblem(m != null ? m : "Accepted. Still missing: " + miss.size() + " file(s).", "Missing:" + sources(miss));
++            });
++        });
+     }
+ 
+     /** Upstream's imagefs + bundled Proton install (its own version stamp in the imagefs). */
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+index 005da23..03564aa 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -229,6 +229,10 @@ public final class SekSetup {
+             }
+         }
+         kv.putIfAbsent("language", stubLanguage());
++        // Save transfer (0.2.0): <game folder>\saves as the container sees it. A save put in saves/import/S0000.sl2
++        // replaces the game's at the next start (the old one kept in saves/backup/); each start exports to saves/export/.
++        String saveDir = saveDirFor(SekSettings.get(ctx, SekSettings.EXE_PATH, ""));
++        if (saveDir != null) kv.putIfAbsent("save_dir", saveDir);
+         if (isRelease(ctx)) kv.put("log", "0");   // a release (assets/sek/release.txt): the stub's log off (applyEnv: at every start)
+         else kv.putIfAbsent("log", "1");
+         StringBuilder b = new StringBuilder("[stub]\r\n");
+@@ -236,6 +240,20 @@ public final class SekSetup {
+         writeText(f, b.toString());
+     }
+ 
++    /** The game folder's saves\ on drive F: (Container.DEFAULT_DRIVES: F: = the phone's shared storage), with its
++     *  import/ folder created so a file manager shows it; null when the game is elsewhere (an SD card: no drive). */
++    static String saveDirFor(String exe) {
++        if (exe == null || exe.isEmpty()) return null;
++        File game = new File(exe).getParentFile();
++        if (game == null) return null;
++        String root = android.os.Environment.getExternalStorageDirectory().getAbsolutePath(), p = game.getAbsolutePath();
++        if (p.equals("/sdcard") || p.startsWith("/sdcard/")) p = root + p.substring("/sdcard".length());
++        if (!(p.equals(root) || p.startsWith(root + "/"))) { SekLog.w("save transfer off: the game folder is not on the phone's shared storage"); return null; }
++        File imp = new File(p, "saves/import");
++        if (!imp.isDirectory() && !imp.mkdirs()) SekLog.w("save transfer: cannot create " + imp);
++        return "F:" + p.substring(root.length()).replace('/', '\\') + "\\saves";
++    }
++
+     /** A release build (sek_app_build.sh SEK_VERSION: assets/sek/release.txt): no diagnostics on by default. */
+     static boolean isRelease(Context ctx) {
+         try (InputStream in = ctx.getAssets().open("sek/release.txt")) { return true; } catch (IOException e) { return false; }
+diff --git a/app/src/main/java/com/winlator/cmod/contents/OpenGLDriverManager.java b/app/src/main/java/com/winlator/cmod/contents/OpenGLDriverManager.java
+index 1f2b4a8..7d6dada 100644
+--- a/app/src/main/java/com/winlator/cmod/contents/OpenGLDriverManager.java
++++ b/app/src/main/java/com/winlator/cmod/contents/OpenGLDriverManager.java
+@@ -161,7 +161,7 @@ public final class OpenGLDriverManager {
+         try {
+             File libs;
+             if (freedreno) {
+-                extractPackage(context.getAssets().open("graphics_driver/opengl_freedreno.zip"), stage);
++                extractPackage(com.sekirorecomp.app.SekDownloads.open(context, "graphics_driver/opengl_freedreno.zip"), stage);   // Sekiro port: downloaded
+                 libs = stage;
+             } else {
+                 if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, context,
+diff --git a/app/src/main/java/com/winlator/cmod/core/FileUtils.java b/app/src/main/java/com/winlator/cmod/core/FileUtils.java
+index bb01a6e..6cdb78d 100644
+--- a/app/src/main/java/com/winlator/cmod/core/FileUtils.java
++++ b/app/src/main/java/com/winlator/cmod/core/FileUtils.java
+@@ -421,6 +421,8 @@ public abstract class FileUtils {
+     }
+ 
+     public static long getSize(Context context, String assetFile) {
++        long downloaded = com.sekirorecomp.app.SekDownloads.size(context, assetFile);   // Sekiro port: downloaded runtime files
++        if (downloaded >= 0) return downloaded;
+         try (InputStream inStream = context.getAssets().open(assetFile)) {
+             return inStream.available();
+         }
+diff --git a/app/src/main/java/com/winlator/cmod/core/TarCompressorUtils.java b/app/src/main/java/com/winlator/cmod/core/TarCompressorUtils.java
+index 678da06..c905fa2 100644
+--- a/app/src/main/java/com/winlator/cmod/core/TarCompressorUtils.java
++++ b/app/src/main/java/com/winlator/cmod/core/TarCompressorUtils.java
+@@ -165,7 +165,7 @@ public abstract class TarCompressorUtils {
+             return D7VKManager.applyInstalled(context, D7VKManager.selectionFromAssetRequest(assetFile), destination);
+         }
+         try {
+-            return extract(type, context.getAssets().open(assetFile), destination, onExtractFileListener);
++            return extract(type, com.sekirorecomp.app.SekDownloads.open(context, assetFile), destination, onExtractFileListener);   // Sekiro port: downloaded runtime files
+         }
+         catch (IOException e) {
+             return false;

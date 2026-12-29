@@ -1,0 +1,38 @@
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -9,6 +9,10 @@
+ add_subdirectory(adrenotools)
+ 
+ add_library(gpuusage SHARED gpuusage/kgsl_busy.c)
++
++# Sekiro port: the second screen's one native call (turned buffer, com.sekirorecomp.secondscreen.SecondTurn)
++add_library(seksecond SHARED seksecond/sek_second_turn.c)
++target_link_libraries(seksecond android nativewindow)
+ 
+ # Shaders for Winlator Labs' offscreen rotating 3D cube benchmark.
+ # Generated only at build time; no impact on normal VulkanRendererContext.
+diff --git a/app/src/main/cpp/seksecond/sek_second_turn.c b/app/src/main/cpp/seksecond/sek_second_turn.c
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/cpp/seksecond/sek_second_turn.c
+@@ -0,0 +1,19 @@
++// Sekiro port: size and turn of the lower screen's next buffers (SecondSurface, "turned buffer"). The picture is drawn turned clockwise
++// by "turn" already, so the buffer is marked with the turn back: together they are upright and the display hardware has nothing to turn.
++#include <android/native_window_jni.h>
++#include <jni.h>
++
++JNIEXPORT jint JNICALL Java_com_sekirorecomp_secondscreen_SecondTurn_nativeSet(JNIEnv* env, jclass c, jobject surface, jint bw, jint bh, jint turn) {
++    (void)c;
++    ANativeWindow* w = ANativeWindow_fromSurface(env, surface);
++    if (!w) return -1;
++    const int back = turn == 90 ? ANATIVEWINDOW_TRANSFORM_ROTATE_270 : turn == 270 ? ANATIVEWINDOW_TRANSFORM_ROTATE_90 : -1;
++    int e = back < 0 ? -2 : ANativeWindow_setBuffersGeometry(w, bw, bh, WINDOW_FORMAT_RGBX_8888);
++    if (!e) e = ANativeWindow_setBuffersTransform(w, back);
++    if (e) {  // upright again, the size back to the surface's own
++        ANativeWindow_setBuffersGeometry(w, 0, 0, 0);
++        ANativeWindow_setBuffersTransform(w, ANATIVEWINDOW_TRANSFORM_IDENTITY);
++    }
++    ANativeWindow_release(w);
++    return e;
++}

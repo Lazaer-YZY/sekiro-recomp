@@ -1,0 +1,89 @@
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 5c32345..77ae1b5 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -175,6 +175,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     // Sekiro port: the in-game Menu (com.sekirorecomp.menu; hooks patch 0006).
+     private com.sekirorecomp.menu.SekMenu sekMenu;
+     private boolean sekPaused, sekRestart;
++    // Sekiro port: our on-screen controller and pad (com.sekirorecomp.controls; hooks patch 0009)
++    private com.sekirorecomp.controls.SekControls sekControls;
+     private Boolean sekFps;   // the Menu's FPS counter: null = Winlator's own HUD setting
+ 
+     /** Applies the Menu's FPS counter through Winlator's classic HUD, not saved into the shortcut; a call made before the
+@@ -190,10 +192,11 @@ public class XServerDisplayActivity extends AppCompatActivity {
+             @Override public void setPaused(boolean paused) {
+                 if (paused == sekPaused) return;
+                 sekPaused = paused;
++                if (paused && sekControls != null) sekControls.release();   // Sekiro port: the controls
+                 if (paused) ProcessHelper.pauseAllWineProcesses(); else ProcessHelper.resumeAllWineProcesses();
+             }
+             @Override public boolean isPaused() { return sekPaused; }
+-            @Override public void releaseInput() { if (winHandler != null) winHandler.sekReleaseAll(); }
++            @Override public void releaseInput() { if (sekControls != null) sekControls.release(); if (winHandler != null) winHandler.sekReleaseAll(); }
+             @Override public void restartGame() { if (sekPaused) setPaused(false); sekRestart = true; exit(); }
+             @Override public void quitApp() { if (sekPaused) setPaused(false); exit(); }
+             @Override public void openDrawer() { if (drawerLayout != null) drawerLayout.openDrawer(GravityCompat.START); }
+@@ -933,6 +936,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     public void onPause() {
++        if (sekControls != null) sekControls.release();   // Sekiro port: the controls
+         if (taskManagerSidebar != null) taskManagerSidebar.stop();
+         super.onPause();
+ 
+@@ -1117,6 +1121,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     protected void onDestroy() {
++        if (sekControls != null) { sekControls.destroy(); sekControls = null; }   // Sekiro port: the controls
+         if (sekPadReceiver != null) { unregisterReceiver(sekPadReceiver); sekPadReceiver = null; }   // Sekiro port
+         NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
+         runtimeStatusProbeStopped = true;
+@@ -1187,6 +1192,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+     @Override
+     public void onWindowFocusChanged(boolean hasFocus) {
+         super.onWindowFocusChanged(hasFocus);
++        if (!hasFocus && sekControls != null) sekControls.release();   // Sekiro port: the controls
+ 
+         if (hasFocus && cursorLock) {
+             touchpadView.requestPointerCapture();
+@@ -1619,6 +1625,10 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         inputControlsView.setXServer(xServer);
+         inputControlsView.setVisibility(View.GONE);
+         rootView.addView(inputControlsView);
++        sekControls = com.sekirorecomp.controls.SekControls.attach(this, rootView, new com.sekirorecomp.controls.SekControls.Host() {   // Sekiro port
++            @Override public void writePad(com.winlator.cmod.inputcontrols.GamepadState s) { if (winHandler != null) winHandler.writeSekPad(s); }
++            @Override public boolean inputBlocked() { return sekPaused || isPaused; }
++        });
+ 
+         boolean isTimeoutEnabled = preferences.getBoolean("touchscreen_timeout_enabled", false);
+         if (isTimeoutEnabled) {
+@@ -3424,6 +3434,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+ 
+     @Override
+     public boolean dispatchGenericMotionEvent(MotionEvent event) {
++        if (sekControls != null && sekControls.onMotion(event)) return true;   // Sekiro port: the controls
+         boolean handledByWinHandler = false;
+         boolean handledByTouchpadView = false;
+ 
+@@ -3467,6 +3478,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+                 onBackPressed();
+             return true;
+         }
++        if (sekControls != null && sekControls.onKey(event)) return true;   // Sekiro port: the controls
+ 
+         if (inputControlsView != null && inputControlsView.onKeyEvent(event)) return true;
+         if (winHandler != null && winHandler.onKeyEvent(event)) return true;
+diff --git a/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java b/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
+index 9de2f95..34fc66e 100644
+--- a/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
++++ b/app/src/main/java/com/winlator/cmod/winhandler/WinHandler.java
+@@ -356,6 +356,7 @@ public class WinHandler {
+     }
+ 
+     private void triggerVibration(int strong, int weak, int durationMs, int slot) {
++    if (com.sekirorecomp.controls.SekControls.rumble(strong, weak, durationMs, slot)) return;   // Sekiro port: the controls
+     if (!isValidSlot(slot) || !vibrationEnabledSlots[slot])
+         return;
+ 

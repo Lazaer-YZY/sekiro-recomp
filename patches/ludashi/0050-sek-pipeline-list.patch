@@ -1,0 +1,33 @@
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+index 03564aa..8b3dd07 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -360,6 +360,7 @@ public final class SekSetup {
+             mergeDxvkConfig(env, gpuDxvkOptions(adreno6));
+             mergeTuDebug(env, adreno6 ? Arrays.asList("noubwc", "syncdraw") : new ArrayList<>());
+         }
++        applyPipelineList(c, env, stockDxvk);
+         c.setEnvVars(String.join(" ", env));
+         c.saveData();
+         SekLog.i("container " + c.id + " env: " + c.getEnvVars());
+@@ -368,6 +369,20 @@ public final class SekSetup {
+             SekLog.w("mods: " + m.substring(4) + ".dll in the game folder replaces the port's DXVK");
+     }
+ 
++    /** The recorded pipeline list (assets/sek/pipes.skp: shader hashes and render states, no shader code), copied to C:\\sek with the
++     *  other pieces. DXVK (patch 0040) compiles it at the start and in loading screens, so that the first visit to a place does not
++     *  stutter; a DXVK without that patch does not read the variables. The guard file lets it leave the list out by itself after two
++     *  starts that ended while it was compiling. SEK_PIPES=0: tests set (or leave out) the variables themselves. */
++    void applyPipelineList(Container c, List<String> env, boolean stockDxvk) {
++        if (env.contains("SEK_PIPES=0")) return;
++        env.removeIf(e -> e.startsWith("DXVK_SEK_PIPE_PREBUILD=") || e.startsWith("DXVK_SEK_PIPE_GUARD="));
++        boolean listed = false;   // by this app version, not a file an older one left behind
++        try { listed = (readAsset("manifest.txt") + "\n").contains(" pipes.skp\n"); } catch (IOException e) { SekLog.w("pipeline list: " + e); }
++        if (stockDxvk || !listed || !new File(driveC(c), "sek/pipes.skp").isFile()) return;
++        env.add("DXVK_SEK_PIPE_PREBUILD=C:\\sek\\pipes.skp");
++        env.add("DXVK_SEK_PIPE_GUARD=C:\\sek\\pipes_guard.txt");
++    }
++
+     /** The DXVK options this flow manages: set or removed at every launch by gpuDxvkOptions; other DXVK_CONFIG keys stay. */
+     static final String[] DXVK_KEYS = { "dxvk.enableGraphicsPipelineLibrary" };
+ 

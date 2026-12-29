@@ -1,0 +1,345 @@
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index d13616b..534a489 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -107,6 +107,64 @@ namespace dxvk {
+     this->submitDescriptorPool(true);
+ 
+     m_renderPassIndex = 0u;
++
++    if (unlikely(m_sekLight.active()))
++      m_sekLight.endFrame();
++  }
++
++
++  bool DxvkContext::sekLightDraw() {
++    // Sekiro port (0042): returns true for a stencil mark that can be left out, see dxvk_sek_lightpass.h
++    if (m_state.gp.shaders.fs == nullptr)
++      return false;
++
++    auto kind = DxvkSekLightPass::classify(m_state.gp.shaders.fs->getShaderKey().sha1().dword(0));
++
++    if (likely(kind == DxvkSekLightPass::Kind::None)) {
++      // Any other draw that the marks can stop counts as well
++      const auto& op = m_state.dyn.depthStencilState.stencilOpFront();
++
++      if (likely(op.compareOp() != VK_COMPARE_OP_LESS_OR_EQUAL || !(op.compareMask() & 0x7u) || op.compareMask() == 0xffu))
++        return false;
++
++      kind = DxvkSekLightPass::Kind::Other;
++    }
++
++    const auto& cb = m_uniformBuffers[DxvkSekLightPass::CbSlot];
++    const void* cbData = cb.length() >= DxvkSekLightPass::CbSize ? cb.mapPtr(0) : nullptr;
++
++    if (!cbData && kind != DxvkSekLightPass::Kind::Other) {
++      m_sekLight.unknown();
++      return false;
++    }
++
++    const auto& ds = m_state.dyn.depthStencilState;
++    bool isMark = kind == DxvkSekLightPass::Kind::Mark;
++    bool state = true;
++
++    for (const auto& op : { ds.stencilOpFront(), ds.stencilOpBack() }) {
++      state = state && op.compareOp() == VK_COMPARE_OP_LESS_OR_EQUAL && op.compareMask() == 0x17u
++        && op.failOp() == VK_STENCIL_OP_KEEP && op.depthFailOp() == VK_STENCIL_OP_KEEP
++        && op.writeMask() == (isMark ? 0x7u : 0x0u) && (!isMark || op.passOp() == VK_STENCIL_OP_REPLACE);
++    }
++
++    for (uint32_t i = 0; i < 2u && !isMark; i++) {
++      const auto& b = m_state.gp.state.omBlend[i];
++      state = state && b.blendEnable() && b.colorBlendOp() == VK_BLEND_OP_ADD
++        && b.srcColorBlendFactor() == VK_BLEND_FACTOR_SRC_ALPHA
++        && b.dstColorBlendFactor() == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
++    }
++
++    auto volume = DxvkSekLightPass::read(cbData, m_state.dyn.stencilReference, kind == DxvkSekLightPass::Kind::Light, state);
++
++    if (isMark) {
++      if (m_sekLight.mark(volume))
++        return true;
++    } else {
++      m_sekLight.light(volume);
++    }
++
++    return false;
+   }
+ 
+ 
+@@ -7540,6 +7598,12 @@ namespace dxvk {
+     if (m_flags.all(DxvkContextFlag::GpHasPushData, DxvkContextFlag::DirtyPushData))
+       this->updatePushData<VK_PIPELINE_BIND_POINT_GRAPHICS>();
+ 
++    // Sekiro port (0042)
++    if (unlikely(m_sekLight.active()) && m_state.dyn.depthStencilState.stencilTest()) {
++      if (this->sekLightDraw())
++        return false;
++    }
++
+     if (m_flags.test(DxvkContextFlag::DirtyDrawBuffer) && Indirect)
+       this->trackDrawBuffer();
+ 
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 2389c0c..13db352 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -2,6 +2,7 @@
+ 
+ #include "dxvk_barrier.h"
+ #include "dxvk_bind_mask.h"
++#include "dxvk_sek_lightpass.h"
+ #include "dxvk_cmdlist.h"
+ #include "dxvk_context_state.h"
+ #include "dxvk_descriptor_heap.h"
+@@ -1420,6 +1421,9 @@ namespace dxvk {
+ 
+     DxvkImplicitResolveTracker  m_implicitResolves;
+ 
++    DxvkSekLightPass            m_sekLight;
++    bool sekLightDraw();
++
+     void blitImageFb(
+             Rc<DxvkImageView>     dstView,
+       const VkOffset3D*           dstOffsets,
+diff --git a/src/dxvk/dxvk_sek_lightpass.h b/src/dxvk/dxvk_sek_lightpass.h
+new file mode 100755
+index 0000000..a885601
+--- /dev/null
++++ b/src/dxvk/dxvk_sek_lightpass.h
+@@ -0,0 +1,235 @@
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++
++#include "../util/log/log.h"
++#include "../util/util_env.h"
++#include "../util/util_string.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Sekiro port (0042): the baked-light pass without its stencil marks
++   *
++   * The game draws one box per light volume, farthest priority first, each blended over the ones before. A volume fades in
++   * over its outermost metres and is fully opaque inside. Before the boxes the game marks, in the stencil buffer, the opaque
++   * inner part of up to six volumes, so that volumes which would be painted over there are not shaded at all. The marks save
++   * shading and never change the picture. On Adreno 6xx they cost far more than they save: they write stencil from a shader
++   * that discards, which that hardware only survives with late depth testing (Mesa a70d2af5, 456a0eea, 15d4459e).
++   *
++   * A mark is left out only if this was checked with the constants of an earlier frame: a volume drawn after every volume
++   * that the mark would stop covers the marked region with an opacity of one, into both targets. A volume seen for the first
++   * time keeps its mark for that frame. Every frame is checked again; three wrong ones turn this off for the session.
++   */
++  class DxvkSekLightPass {
++
++  public:
++
++    enum class Kind : uint32_t { None, Mark, Light, Other };   ///< Other: tests the marks, but paints nothing over for certain
++
++    struct Volume {
++      float    row[3][4];
++      float    half[3];
++      float    fade;
++      float    opacity;
++      uint32_t ref;
++      bool     both;
++      bool     state;   ///< blend, stencil and depth state are the ones this was made for
++      bool     skipped;
++      uint64_t key;
++    };
++
++    static constexpr uint32_t CbSlot = 3u;            ///< the volume's constants, pixel stage
++    static constexpr size_t   CbSize = 21u * 16u;
++
++    bool     skipMarks = env::getEnvVar("DXVK_SEK_LIGHT_MARKS") == "0";
++
++    bool active() const {
++      return skipMarks;
++    }
++
++    static Kind classify(uint32_t fs) {
++      // First four bytes of the pixel shader's hash. The eight full shaders of the family write both targets with the same
++      // opacity: smoothstep(clamp(distance to the box's nearest face * fade)) * opacity.
++      switch (fs) {
++        case 0xd18fe41bu: // 1be48fd1
++          return Kind::Mark;
++        case 0x5264a1b3u: // b3a16452
++        case 0x7985030cu: // 0c038579
++        case 0x2870b581u: // 81b57028
++        case 0xd3d5ff97u: // 97ffd5d3
++        case 0x51ab2cc9u: // c92cab51
++        case 0x0903f3e2u: // e2f30309
++        case 0x62f55371u: // 7153f562
++        case 0xf954bdd9u: // d9bd54f9
++          return Kind::Light;
++        default:
++          return Kind::None;
++      }
++    }
++
++    static Volume read(const void* cb, uint32_t ref, bool both, bool state) {
++      std::array<float, 21u * 4u> c = { };
++
++      if (cb)
++        std::memcpy(c.data(), cb, CbSize);
++
++      Volume v = { };
++      std::memcpy(v.row, &c[16], sizeof(v.row));
++      std::memcpy(v.half, &c[32], sizeof(v.half));
++      v.fade = c[38];
++      v.opacity = c[80];
++      v.ref = ref;
++      v.both = both;
++      v.state = state;
++      v.key = 0xcbf29ce484222325ull;
++
++      for (size_t i = 0; i < sizeof(v.row); i++)
++        v.key = (v.key ^ reinterpret_cast<const uint8_t*>(v.row)[i]) * 0x100000001b3ull;
++
++      return v;
++    }
++
++    /** \brief A mark is about to be drawn. Returns true to leave it out. */
++    bool mark(Volume v) {
++      v.skipped = false;
++
++      if (skipMarks && !m_off && v.state && v.opacity == 1.0f) {
++        auto e = m_checked.find(v.key);
++        v.skipped = e != m_checked.end();
++
++        if (v.skipped)
++          e->second = m_frame;
++      }
++
++      m_marks.push_back(v);
++      return v.skipped;
++    }
++
++    void light(const Volume& v) {
++      m_lights.push_back(v);
++    }
++
++    /** \brief Constants could not be read: no mark of this frame counts as checked */
++    void unknown() {
++      Volume v = { };
++      m_lights.push_back(v);
++    }
++
++    void endFrame() {
++      if (!m_marks.empty() && skipMarks && !m_off)
++        this->check();
++
++      m_marks.clear();
++      m_lights.clear();
++      m_frame++;
++
++      if (!(m_frame & 1023u)) {
++        for (auto i = m_checked.begin(); i != m_checked.end(); )
++          i = m_frame - i->second > 4096u ? m_checked.erase(i) : std::next(i);
++
++        if (skipMarks && !(m_frame & 4095u))
++          Logger::info(str::format("SEK: light pass: marks left out ", m_numSkipped, ", drawn ", m_numDrawn, ", wrong ", m_numWrong));
++      }
++    }
++
++  private:
++
++    std::vector<Volume>                     m_marks;
++    std::vector<Volume>                     m_lights;
++    std::unordered_map<uint64_t, uint32_t>  m_checked;   ///< volume -> frame it was last used in
++    uint32_t                                m_frame = 0u;
++    uint32_t                                m_numWrong = 0u;
++    uint64_t                                m_numSkipped = 0u;
++    uint64_t                                m_numDrawn = 0u;
++    bool                                    m_off = false;
++
++    void check() {
++      for (const auto& m : m_marks) {
++        bool ok = m.state && m.opacity == 1.0f && this->painted(m);
++
++        if (m.skipped) m_numSkipped++; else m_numDrawn++;
++
++        if (ok) {
++          if (m_checked.empty())
++            Logger::info("SEK: light pass: stencil marks left out from now on");
++          m_checked.insert({ m.key, m_frame });
++        } else {
++          m_checked.erase(m.key);
++
++          if (m.skipped) {
++            Logger::warn(str::format("SEK: light pass: mark ", m.ref, " was needed in frame ", m_frame));
++
++            if (++m_numWrong >= 3u) {
++              Logger::warn("SEK: light pass: marks are drawn again for this session");
++              m_off = true;
++              return;
++            }
++          }
++        }
++      }
++    }
++
++    bool painted(const Volume& m) const {
++      // Every volume this mark stops must be drawn before the one that paints over it
++      size_t first = 0u;
++
++      for (size_t i = 0; i < m_lights.size(); i++) {
++        if (!m_lights[i].state)
++          return false;
++        if (m_lights[i].ref > m.ref)
++          first = i + 1u;
++      }
++
++      for (size_t i = first; i < m_lights.size(); i++) {
++        if (m_lights[i].both && m_lights[i].opacity == 1.0f && covers(m_lights[i], m))
++          return true;
++      }
++
++      return false;
++    }
++
++    /** \brief Is the volume's fade complete in the whole marked box? */
++    static bool covers(const Volume& l, const Volume& m) {
++      double a = m.row[0][0], b = m.row[0][1], c = m.row[0][2];
++      double d = m.row[1][0], e = m.row[1][1], f = m.row[1][2];
++      double g = m.row[2][0], h = m.row[2][1], i = m.row[2][2];
++      double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
++
++      if (!(std::abs(det) > 1e-30))
++        return false;
++
++      double inv[3][3] = {
++        { (e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det },
++        { (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det },
++        { (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det } };
++
++      for (uint32_t axis = 0; axis < 3; axis++) {
++        double center = l.row[axis][3], extent = 0.0;
++
++        for (uint32_t col = 0; col < 3; col++) {
++          double k = 0.0;
++          for (uint32_t n = 0; n < 3; n++)
++            k += double(l.row[axis][n]) * inv[n][col];
++          center -= k * m.row[col][3];
++          extent += std::abs(k);
++        }
++
++        // Missing part of the fade at the marked box's farthest point; the shader's smoothstep turns x into 3 x^2,
++        // so 0.004 is an opacity of 0.99995 and below what the 11 / 10 bit targets can show
++        double steps = double(l.half[axis]) * l.fade;
++
++        if (!(steps > 1.0) || !((std::abs(center) + extent - 1.0) * steps + 1.0 <= 0.004))
++          return false;
++      }
++
++      return true;
++    }
++
++  };
++
++}

@@ -1,0 +1,1056 @@
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index d037a70..b584e02 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -1,14 +1,23 @@
+ #include <algorithm>
+ #include <cmath>
++#include <unordered_map>
++#include <vector>
+ 
+ #include "d3d11_context.h"
+ #include "d3d11_context_def.h"
+ #include "d3d11_context_imm.h"
+ #include "d3d11_passlog.h"
++#include "d3d11_sek_wide.h"
+ #include "d3d11_tup.h"
+ 
++#include <d3d11_video_blit_vert.h>
++#include <d3d11_sek_wide_frag.h>
++
+ namespace dxvk {
+ 
++  // Backdrop extend (patches/dxvk/0011): the CPU copy of the UI geometry, defined with the rest of it below
++  static void SekWideShadowWrite(class D3D11Buffer* b, size_t offset, size_t length, const void* src);
++
+   template<typename ContextType>
+   D3D11CommonContext<ContextType>::D3D11CommonContext(
+           D3D11Device*            pParent,
+@@ -3585,6 +3594,9 @@ namespace dxvk {
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
++    if (unlikely(D3D11SekWide::enabled()) && !m_sekWideBusy && SekWideTry(&draw, nullptr))
++      return;
++
+     if (unlikely(D3D11SceneUpscaler::mode()) && SceneUpscaleTry(&draw, nullptr))
+       return;
+ 
+@@ -3616,6 +3628,9 @@ namespace dxvk {
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
++    if (unlikely(D3D11SekWide::enabled()) && !m_sekWideBusy && SekWideTry(nullptr, &draw))
++      return;
++
+     if (unlikely(D3D11SceneUpscaler::mode()) && SceneUpscaleTry(nullptr, &draw))
+       return;
+ 
+@@ -5938,6 +5953,12 @@ namespace dxvk {
+       if (unlikely(offset + length > bufferSize))
+         return;
+ 
++      // Backdrop extend reads the UI's geometry from these updates (patches/dxvk/0011)
++      if (unlikely(D3D11SekWide::enabled()) && D3D11SekWide::uiExtend()
++       && (bufferResource->Desc()->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER))
++       && bufferResource->Desc()->Usage == D3D11_USAGE_DEFAULT && bufferSize <= (4u << 20) && pSrcData)
++        SekWideShadowWrite(bufferResource, size_t(offset), size_t(length), pSrcData);
++
+       // Still try to be fast if a box is provided but we update the full buffer
+       if (likely(bufferResource->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_DIRECT)) {
+         CopyFlags &= D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE;
+@@ -6936,6 +6957,688 @@ namespace dxvk {
+     return false;
+   }
+ 
++  // A movie draw zoomed to the full width, or the UI target's side bars filled before the composite (0011)
++  static std::atomic<bool> s_sekWideMovie = { false };
++
++  // The texture the last plane conversion drew into (Bink's planes -> an RGB frame); compared by address only
++  static std::atomic<ID3D11Resource*> s_sekWideFrame = { nullptr };
++
++  // The UI target (the composite's t1), noted at each composite: backdrop extend looks at draws into it only
++  static std::atomic<ID3D11Resource*> s_sekWideUi = { nullptr };
++
++  // A CPU copy of the UI's DEFAULT vertex and index buffers (the game writes them only with UpdateSubresource), by cookie
++  struct SekWideShadow {
++    dxvk::mutex                                         lock;
++    std::unordered_map<uint64_t, std::vector<uint8_t>> data;
++  };
++
++  static SekWideShadow& sekWideShadow() {
++    static SekWideShadow s_shadow;
++    return s_shadow;
++  }
++
++  static void SekWideShadowWrite(D3D11Buffer* b, size_t offset, size_t length, const void* src) {
++    auto& sh = sekWideShadow();
++    std::lock_guard<dxvk::mutex> lock(sh.lock);
++
++    if (sh.data.size() >= 32u && !sh.data.count(b->GetCookie()))
++      sh.data.clear();
++
++    auto& v = sh.data[b->GetCookie()];
++
++    if (v.size() != b->Desc()->ByteWidth)
++      v.assign(b->Desc()->ByteWidth, uint8_t(0u));
++
++    std::memcpy(v.data() + offset, src, length);
++  }
++
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::SekWideExtend(
++    const VkDrawIndirectCommand*        pDraw,
++    const VkDrawIndexedIndirectCommand* pDrawIndexed) {
++    if (m_state.ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || m_state.ia.inputLayout == nullptr)
++      return false;
++
++    D3D11CommonTexture* rt = GetCommonTexture(m_state.om.rtvs[0]->GetViewInfo().pResource);
++
++    if (!rt)
++      return false;
++
++    uint32_t dw = rt->Desc()->Width, dh = rt->Desc()->Height;
++    uint32_t count = pDraw ? pDraw->vertexCount : pDrawIndexed->indexCount;
++
++    if (!D3D11SekWide::isWide(dw, dh) || count < 3u || count > 4096u)
++      return false;
++
++    // The vertex shader's constants as the game wrote them (a deferred context keeps its own map entries)
++    const auto& cb = m_state.cbv[DxbcProgramType::VertexShader].buffers[0];
++
++    if (cb.buffer == nullptr || cb.buffer->Desc()->Usage != D3D11_USAGE_DYNAMIC)
++      return false;
++
++    const uint8_t* cp = nullptr;
++
++    if constexpr (std::is_same_v<ContextType, D3D11DeferredContext>)
++      cp = reinterpret_cast<const uint8_t*>(static_cast<ContextType*>(this)->FindMapEntry(cb.buffer->GetCookie()).pData);
++
++    if (!cp)
++      cp = reinterpret_cast<const uint8_t*>(cb.buffer->GetMapPtr());
++
++    uint32_t n = std::min(cb.constantBound, 256u);
++
++    if (!cp || n < 2u || size_t(cb.constantOffset + n) * 16u > cb.buffer->Desc()->ByteWidth)
++      return false;
++
++    const float* c = reinterpret_cast<const float*>(cp + size_t(cb.constantOffset) * 16u);
++
++    // The 2D transform: a row pair (x row, y row) at constant 0 or 2, without rotation
++    int32_t at = -1;
++
++    for (uint32_t o = 0u; o <= 8u && o + 8u <= n * 4u && at < 0; o += 8u) {
++      const float* m = c + o;
++
++      if (m[1] == 0.0f && m[2] == 0.0f && m[4] == 0.0f && m[6] == 0.0f && m[0] > 0.0f && m[5] < 0.0f)
++        at = int32_t(o);
++    }
++
++    if (at < 0)
++      return false;
++
++    const float* m = c + at;
++
++    // The position: the first R32G32_SFLOAT attribute from buffer 0
++    D3D11InputLayout* il = m_state.ia.inputLayout.ptr();
++    int32_t posOff = -1;
++
++    for (uint32_t i = 0u; i < il->GetAttributeCount() && posOff < 0; i++) {
++      DxvkVertexAttribute va = il->GetInput(i).attribute();
++
++      if (va.binding == 0u && va.format == VK_FORMAT_R32G32_SFLOAT)
++        posOff = int32_t(va.offset);
++    }
++
++    const auto& vb = m_state.ia.vertexBuffers[0];
++    const auto& ib = m_state.ia.indexBuffer;
++
++    if (posOff < 0 || vb.buffer == nullptr || !vb.stride || (pDrawIndexed && ib.buffer == nullptr))
++      return false;
++
++    // A textured layer only from the menus' BC7 art (their boards); a loading screen's picture (its own BC1 texture) is
++    // detail and stays in the box, beside plain black
++    if (auto* tv = m_state.srv[DxbcProgramType::PixelShader].views[0].ptr()) {
++      D3D11CommonTexture* tt = GetCommonTexture(tv->GetViewInfo().pResource);
++      DXGI_FORMAT tf = tt ? tt->Desc()->Format : DXGI_FORMAT_UNKNOWN;
++
++      if (tf != DXGI_FORMAT_BC7_TYPELESS && tf != DXGI_FORMAT_BC7_UNORM && tf != DXGI_FORMAT_BC7_UNORM_SRGB)
++        return false;
++    }
++
++    // Triangles that reach the box's left or right edge and span the full height (the other triangles: the rest)
++    float box = float(dh) * 16.0f / 9.0f / float(dw);
++    float tol = 6.0f / float(dw);   // 3 px
++    std::vector<uint32_t> triL, triR, others;
++
++    { auto& sh = sekWideShadow();
++      std::lock_guard<dxvk::mutex> lock(sh.lock);
++      auto vit = sh.data.find(vb.buffer->GetCookie());
++
++      if (vit == sh.data.end())
++        return false;
++
++      const std::vector<uint8_t>& V = vit->second;
++      const std::vector<uint8_t>* I = nullptr;
++
++      if (pDrawIndexed) {
++        auto iit = sh.data.find(ib.buffer->GetCookie());
++
++        if (iit == sh.data.end())
++          return false;
++
++        I = &iit->second;
++      }
++
++      bool i16 = ib.format == DXGI_FORMAT_R16_UINT;
++
++      for (uint32_t t = 0u; t + 3u <= count; t += 3u) {
++        float x0 = 2.0f, x1 = -2.0f, y0 = 2.0f, y1 = -2.0f;
++
++        for (uint32_t k = 0u; k < 3u; k++) {
++          uint32_t idx;
++
++          if (pDrawIndexed) {
++            size_t o = ib.offset + size_t(pDrawIndexed->firstIndex + t + k) * (i16 ? 2u : 4u);
++
++            if (o + (i16 ? 2u : 4u) > I->size())
++              return false;
++
++            if (i16) { uint16_t v16; std::memcpy(&v16, I->data() + o, 2u); idx = v16; }
++            else     { std::memcpy(&idx, I->data() + o, 4u); }
++
++            idx = uint32_t(int32_t(idx) + pDrawIndexed->vertexOffset);
++          } else {
++            idx = pDraw->firstVertex + t + k;
++          }
++
++          size_t vo = vb.offset + size_t(idx) * vb.stride + size_t(posOff);
++
++          if (vo + 8u > V.size())
++            return false;
++
++          float p[2];
++          std::memcpy(p, V.data() + vo, 8u);
++          float x = m[0] * p[0] + m[3], y = m[5] * p[1] + m[7];
++          x0 = std::min(x0, x); x1 = std::max(x1, x);
++          y0 = std::min(y0, y); y1 = std::max(y1, y);
++        }
++
++        bool full = y0 < -0.99f && y1 > 0.99f;
++        bool l = full && std::abs(x0 + box) < tol;
++        bool r = full && std::abs(x1 - box) < tol;
++
++        if (l) triL.push_back(t);
++        if (r) triR.push_back(t);
++
++        if (!l && !r)
++          others.push_back(t);
++      }
++    }
++
++    if (triL.empty() && triR.empty())
++      return false;
++
++    bool textured = m_state.srv[DxbcProgramType::PixelShader].views[0] != nullptr;
++
++    if (m_sekWideCb == nullptr) {
++      D3D11_BUFFER_DESC bd = { };
++      bd.ByteWidth = 4096u;
++      bd.Usage = D3D11_USAGE_DEFAULT;
++      bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++
++      if (FAILED(m_parent->CreateBuffer(&bd, nullptr, &m_sekWideCb)))
++        return false;
++    }
++
++    // State to put back
++    Com<D3D11Buffer, false> oCb = cb.buffer;
++    UINT oFirst = cb.constantOffset, oNum = cb.constantCount;
++    D3D11RasterizerState* oRs = m_state.rs.state;
++    UINT oNs = m_state.rs.numScissors;
++    std::array<D3D11_RECT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> oSc = m_state.rs.scissors;
++
++    D3D11_RASTERIZER_DESC rsd = { };
++
++    if (oRs) {
++      oRs->GetDesc(&rsd);
++    } else {
++      rsd.FillMode = D3D11_FILL_SOLID;
++      rsd.CullMode = D3D11_CULL_BACK;
++      rsd.DepthClipEnable = TRUE;
++    }
++
++    rsd.ScissorEnable = TRUE;
++    Com<ID3D11RasterizerState> rs;
++
++    if (FAILED(m_parent->CreateRasterizerState(&rsd, &rs)))
++      return false;
++
++    m_sekWideBusy = true;
++
++    if (pDraw) BatchDraw(*pDraw);
++    else       BatchDrawIndexed(*pDrawIndexed);   // the layer and its draw first: the copies go over its ragged edge
++
++    // Consecutive triangles in one draw
++    auto drawTris = [&] (const std::vector<uint32_t>& tris) {
++      for (size_t i = 0u; i < tris.size(); ) {
++        size_t j = i + 1u;
++
++        while (j < tris.size() && tris[j] == tris[j - 1u] + 3u)
++          j++;
++
++        uint32_t first = tris[i], num = tris[j - 1u] + 3u - first;
++
++        if (pDrawIndexed) {
++          VkDrawIndexedIndirectCommand d = *pDrawIndexed;
++          d.firstIndex += first;
++          d.indexCount = num;
++          BatchDrawIndexed(d);
++        } else {
++          VkDrawIndirectCommand d = *pDraw;
++          d.firstVertex += first;
++          d.vertexCount = num;
++          BatchDraw(d);
++        }
++
++        i = j;
++      }
++    };
++
++    // Scissors in the units ApplyViewportState expects: with 0004's UI assist (the scene smaller than the display, the HUD
++    // at display size) a viewport inside the game's own size is scaled up when applied, and the scissors with it
++    // (sekScaled); ours are display pixels, so they go in divided (else the right side's strip lands off screen)
++    const auto& vp0 = m_state.rs.viewports[0];
++    bool sekScaledHere = m_sekUiW && m_state.rs.numViewports && vp0.TopLeftX >= 0.0f && vp0.TopLeftY >= 0.0f
++      && vp0.TopLeftX + vp0.Width <= float(m_sekUiW) + 0.5f && vp0.TopLeftY + vp0.Height <= float(m_sekUiH) + 0.5f
++      && m_sekUiSx > 0.0f && m_sekUiSy > 0.0f;
++
++    auto sekGameRect = [&] (LONG l, LONG t, LONG r, LONG b) {
++      if (sekScaledHere) {
++        l = LONG(std::floor(float(l) / m_sekUiSx));
++        t = LONG(std::floor(float(t) / m_sekUiSy));
++        r = LONG(std::ceil(float(r) / m_sekUiSx));
++        b = LONG(std::ceil(float(b) / m_sekUiSy));
++      }
++
++      return D3D11_RECT { l, t, r, b };
++    };
++
++    uint32_t side = (dw - uint32_t(float(dh) * 16.0f / 9.0f + 0.5f)) / 2u;
++    uint32_t over = textured ? uint32_t(float(dh) * 0.08f) : 0u;
++    float shift = 2.0f * float(side) / float(dw);
++    std::array<float, 1024> tmp;
++    std::memcpy(tmp.data(), c, size_t(n) * 16u);
++
++    for (uint32_t s = 0u; s < 2u; s++) {
++      const auto& tris = s == 0u ? triL : triR;
++
++      if (tris.empty())
++        continue;
++
++      tmp[at + 3] = m[3] + (s == 0u ? -shift : shift);
++      UpdateSubresource(m_sekWideCb.ptr(), 0, nullptr, tmp.data(), 0, 0);
++      ID3D11Buffer* b = m_sekWideCb.ptr();
++      VSSetConstantBuffers(0, 1, &b);
++      RSSetState(rs.ptr());
++      D3D11_RECT r = s == 0u
++        ? sekGameRect(0, 0, LONG(side + over), LONG(dh))
++        : sekGameRect(LONG(dw - side - over), 0, LONG(dw), LONG(dh));
++      RSSetScissorRects(1, &r);
++      drawTris(tris);
++
++      // The copy covered a strip inside the box: the draw's other triangles there again, in place, on top
++      if (over && !others.empty()) {
++        ID3D11Buffer* ob = oCb.ptr();
++        VSSetConstantBuffers1(0, 1, &ob, &oFirst, &oNum);
++        D3D11_RECT q = s == 0u
++          ? sekGameRect(LONG(side), 0, LONG(side + over), LONG(dh))
++          : sekGameRect(LONG(dw - side - over), 0, LONG(dw - side), LONG(dh));
++        RSSetScissorRects(1, &q);
++        drawTris(others);
++      }
++    }
++
++    ID3D11Buffer* ob = oCb.ptr();
++    VSSetConstantBuffers1(0, 1, &ob, &oFirst, &oNum);
++    RSSetState(oRs);
++    RSSetScissorRects(oNs, oNs ? oSc.data() : nullptr);
++    m_sekWideBusy = false;
++
++    // Log: the first match, and with DXVK_SEK_WIDE_LOG=1 up to 40 textured and 8 flat ones
++    static std::atomic<uint32_t> s_loggedT = { 0u }, s_loggedF = { 0u };
++    auto& nLog = textured ? s_loggedT : s_loggedF;
++
++    if (nLog.load() < 1u || (D3D11SekWide::verbose() && nLog.load() < (textured ? 40u : 8u))) {
++      nLog++;
++      std::string tex = "-";
++
++      if (textured) {
++        auto* tv = m_state.srv[DxbcProgramType::PixelShader].views[0].ptr();
++        D3D11CommonTexture* tt = GetCommonTexture(tv->GetViewInfo().pResource);
++
++        if (tt)
++          tex = str::format(tt->Desc()->Width, "x", tt->Desc()->Height, " f", uint32_t(tt->Desc()->Format), " mips ", tt->Desc()->MipLevels);
++      }
++
++      Logger::info(str::format("SekWide: backdrop ", m_state.ps->GetCommonShader()->GetName(), textured ? " (textured " : " (flat",
++        textured ? tex : std::string(), textured ? ")" : ")", sekScaledHere ? " [UI assist]" : "", ", ", count / 3u, " triangles, ", triL.size(), " left / ", triR.size(),
++        " right extended by shifted copies (", side, " px, overlap ", over, ", ", others.size(), " other triangles)"));
++    }
++
++    return true;
++  }
++
++
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::SekWideTry(
++    const VkDrawIndirectCommand*        pDraw,
++    const VkDrawIndexedIndirectCommand* pDrawIndexed) {
++    uint32_t count = pDraw ? pDraw->vertexCount : pDrawIndexed->indexCount;
++    uint32_t instances = pDraw ? pDraw->instanceCount : pDrawIndexed->instanceCount;
++
++    if (instances != 1u || m_state.ps == nullptr || m_state.om.rtvs[0] == nullptr || !m_state.rs.numViewports)
++      return false;
++
++    if (D3D11SekWide::uiExtend() && m_state.om.rtvs[0]->GetViewInfo().pResource == s_sekWideUi.load()
++     && SekWideExtend(pDraw, pDrawIndexed))
++      return true;
++
++    const auto& views = m_state.srv[DxbcProgramType::PixelShader].views;
++
++    if (views[0] == nullptr)
++      return false;
++
++    // A draw that samples the converted movie frame (the game shows it as a Scaleform bitmap: 30 indices), any count
++    bool frame = false;
++
++    if (ID3D11Resource* fres = s_sekWideFrame.load()) {
++      for (uint32_t i = 0; i < 8u && !frame; i++)
++        frame = views[i] != nullptr && views[i]->GetViewInfo().pResource == fres;
++    }
++
++    if (count > 6u && !frame)
++      return false;
++
++    ID3D11Resource* rres = m_state.om.rtvs[0]->GetViewInfo().pResource;
++    D3D11CommonTexture* rtex = GetCommonTexture(rres);
++
++    if (!rtex || rtex->Desc()->ArraySize != 1u)
++      return false;
++
++    uint32_t dw = rtex->Desc()->Width, dh = rtex->Desc()->Height;
++
++    struct SekTex { DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; uint32_t w = 0u, h = 0u; };
++    SekTex t[4];
++
++    for (uint32_t i = 0; i < 4u; i++) {
++      D3D11ShaderResourceView* v = views[i].ptr();
++
++      if (!v || v->GetViewInfo().Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++        continue;
++
++      D3D11CommonTexture* tex = GetCommonTexture(v->GetViewInfo().pResource);
++
++      if (!tex)
++        continue;
++
++      D3D11_SHADER_RESOURCE_VIEW_DESC d = { };
++      v->GetDesc(&d);
++      t[i].fmt = d.Format;
++      t[i].w = tex->Desc()->Width;
++      t[i].h = tex->Desc()->Height;
++    }
++
++    // Bink's planes (at least two R8 textures, the luma one at least twice the chroma's width): the movie itself, or
++    // its conversion into an RGB frame that a later draw shows
++    uint32_t n8 = 0u, wMax = 0u, wMin = ~0u;
++
++    for (uint32_t i = 0; i < 4u; i++) {
++      if (t[i].fmt != DXGI_FORMAT_R8_UNORM)
++        continue;
++
++      n8++;
++      wMax = std::max(wMax, t[i].w);
++      wMin = std::min(wMin, t[i].w);
++    }
++
++    bool planes = n8 >= 2u && wMax >= 320u && wMax >= 2u * wMin;
++
++    if (planes && !D3D11SekWide::isWide(dw, dh)) {
++      if (s_sekWideFrame.exchange(rres) != rres) {
++        Logger::info(str::format("SekWide: movie frame ", dw, "x", dh, " drawn by ",
++          m_state.ps->GetCommonShader()->GetName(), " from ", n8, " R8 planes"));
++      }
++      return false;
++    }
++
++    if (!D3D11SekWide::isWide(dw, dh))
++      return false;
++
++    D3D11_RENDER_TARGET_VIEW_DESC rtd = { };
++    m_state.om.rtvs[0]->GetDesc(&rtd);
++
++    // The composite: t0 the tone-mapped scene (RGB10A2), t1 the UI target (RGBA8 at the target's size), an RGB10A2 target
++    auto isRgba8 = [] (DXGI_FORMAT f) {
++      return f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
++          || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
++    };
++
++    if (t[0].fmt == DXGI_FORMAT_R10G10B10A2_UNORM && rtd.Format == DXGI_FORMAT_R10G10B10A2_UNORM
++     && isRgba8(t[1].fmt) && t[1].w == dw && t[1].h == dh) {
++      bool movie = s_sekWideMovie.exchange(false);
++      s_sekWideUi.store(views[1]->GetViewInfo().pResource);
++      static uint32_t s_logged = 0u;
++
++      if (s_logged < 2u || (D3D11SekWide::verbose() && s_logged < 8u)) {
++        s_logged++;
++        Logger::info(str::format("SekWide: composite ", m_state.ps->GetCommonShader()->GetName(), " UI ", dw, "x", dh,
++          movie ? ": movie this frame, side bars left alone" : !D3D11SekWide::uiFill() ? ": UI side bars left alone (DXVK_SEK_WIDE_UI=1 fills them)"
++                : str::format(": UI side bars: full-screen effects carried out from the box's edge, UI detail not; no smooth band: ",
++                    D3D11SekWide::uiElse() == 1u ? "the live scene" : D3D11SekWide::uiElse() == 2u ? "dim" : "black",
++                    " (threshold ", D3D11SekWide::smoothThreshold() * 255.0f, "/255)")));
++      }
++
++      if (!movie && D3D11SekWide::uiFill())
++        SekWideFillUi(views[1].ptr(), dw, dh);
++
++      return false;
++    }
++
++    // The movie: Bink's planes drawn straight into the wide target, or a draw that samples the converted frame
++    if (!planes && !frame)
++      return false;
++
++    // The viewport as it would be applied (0004's UI assist scales one that fits the scene's size), then zoomed about
++    // the target's centre: a 16:9 picture in the middle reaches both sides, its top and bottom are cropped.
++    D3D11_VIEWPORT vp = m_state.rs.viewports[0];
++
++    if (m_sekUiW && vp.TopLeftX >= 0.0f && vp.TopLeftY >= 0.0f
++     && vp.TopLeftX + vp.Width <= float(m_sekUiW) + 0.5f && vp.TopLeftY + vp.Height <= float(m_sekUiH) + 0.5f) {
++      vp.TopLeftX *= m_sekUiSx;
++      vp.Width    *= m_sekUiSx;
++      vp.TopLeftY *= m_sekUiSy;
++      vp.Height   *= m_sekUiSy;
++    }
++
++    float k = (float(dw) * 9.0f) / (float(dh) * 16.0f);
++    float cx = 0.5f * float(dw), cy = 0.5f * float(dh);
++
++    vp.TopLeftX = cx + (vp.TopLeftX - cx) * k;
++    vp.TopLeftY = cy + (vp.TopLeftY - cy) * k;
++    vp.Width   *= k;
++    vp.Height  *= k;
++
++    static uint32_t s_movieLogged = 0u;
++
++    if (s_movieLogged < 4u) {
++      s_movieLogged++;
++      Logger::info(str::format("SekWide: movie draw ", m_state.ps->GetCommonShader()->GetName(), " (",
++        frame ? "the converted frame" : "Bink's planes", ", ", count, " vertices) into ", dw, "x", dh, ": zoom ", k,
++        ", viewport ", vp.TopLeftX, ",", vp.TopLeftY, " ", vp.Width, "x", vp.Height));
++    }
++
++    DxvkViewport dvp;
++    dvp.viewport = { vp.TopLeftX, vp.TopLeftY + vp.Height, vp.Width, -vp.Height, vp.MinDepth, vp.MaxDepth };
++    dvp.scissor  = { { 0, 0 }, { dw, dh } };
++
++    EmitCs([cVp = dvp] (DxvkContext* ctx) {
++      ctx->setViewports(1, &cVp);
++    });
++
++    s_sekWideMovie = true;
++    m_sekWideBusy = true;
++
++    if (pDraw)
++      BatchDraw(*pDraw);
++    else
++      BatchDrawIndexed(*pDrawIndexed);
++
++    m_sekWideBusy = false;
++    ApplyViewportState();
++    return true;
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::SekWideFillUi(D3D11ShaderResourceView* pUi, uint32_t w, uint32_t h) {
++    // The 16:9 box the game lays its UI out in: centred, the target's height
++    uint32_t box = uint32_t(float(h) * 16.0f / 9.0f + 0.5f);
++
++    if (box + 8u > w || h < 16u)
++      return;
++
++    uint32_t x0 = (w - box) / 2u;   // left bar: [0, x0)
++    uint32_t x1 = x0 + box;          // right bar: [x1, w)
++    uint32_t nb = (h + 15u) / 16u;   // bands of 16 rows
++
++    D3D11_SHADER_RESOURCE_VIEW_DESC sd = { };
++    pUi->GetDesc(&sd);
++
++    if (m_sekWideTmpH != h || m_sekWideTmpFmt != sd.Format) {
++      m_sekWideTmpRtv = nullptr;
++      m_sekWideTmpSrv = nullptr;
++      m_sekWideTmp = nullptr;
++      m_sekWideFlagsRtv = nullptr;
++      m_sekWideFlagsSrv = nullptr;
++      m_sekWideFlags = nullptr;
++      m_sekWideTmpH = h;
++      m_sekWideTmpFmt = sd.Format;
++
++      auto make = [this] (uint32_t tw, uint32_t th, DXGI_FORMAT f, Com<ID3D11Texture2D>& tex,
++          Com<ID3D11ShaderResourceView>& srv, Com<ID3D11RenderTargetView>& rtv) {
++        D3D11_TEXTURE2D_DESC td = { };
++        td.Width = tw;
++        td.Height = th;
++        td.MipLevels = 1u;
++        td.ArraySize = 1u;
++        td.Format = f;
++        td.SampleDesc.Count = 1u;
++        td.Usage = D3D11_USAGE_DEFAULT;
++        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++
++        return SUCCEEDED(m_parent->CreateTexture2D(&td, nullptr, &tex))
++            && SUCCEEDED(m_parent->CreateShaderResourceView(tex.ptr(), nullptr, &srv))
++            && SUCCEEDED(m_parent->CreateRenderTargetView(tex.ptr(), nullptr, &rtv));
++      };
++
++      if (!make(2u, h, sd.Format, m_sekWideTmp, m_sekWideTmpSrv, m_sekWideTmpRtv)
++       || !make(2u, nb, DXGI_FORMAT_R8G8B8A8_UNORM, m_sekWideFlags, m_sekWideFlagsSrv, m_sekWideFlagsRtv)) {
++        Logger::err(str::format("SekWide: cannot create the side-bar textures for a UI height of ", h,
++          "; side bars left alone"));
++        m_sekWideTmpRtv = nullptr;
++        m_sekWideFlagsRtv = nullptr;
++      }
++    }
++
++    if (m_sekWideTmpRtv == nullptr || m_sekWideFlagsRtv == nullptr)
++      return;
++
++    if (m_sekWideFs == nullptr) {
++      SpirvCodeBuffer vsCode(d3d11_video_blit_vert);
++      SpirvCodeBuffer fsCode(d3d11_sek_wide_frag);
++
++      const std::array<DxvkBindingInfo, 3> fsBindings = {{
++        { 0u, 0u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_IMAGE_VIEW_TYPE_MAX_ENUM, VK_ACCESS_UNIFORM_READ_BIT, DxvkDescriptorFlag::UniformBuffer },
++        { 0u, 1u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_SHADER_READ_BIT },
++        { 0u, 2u, 2u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_SHADER_READ_BIT },
++      }};
++
++      DxvkShaderCreateInfo vsInfo;
++      vsInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
++      vsInfo.outputMask = 0x1;
++      m_sekWideVs = new DxvkShader(vsInfo, std::move(vsCode));
++
++      DxvkShaderCreateInfo fsInfo;
++      fsInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
++      fsInfo.bindingCount = fsBindings.size();
++      fsInfo.bindings = fsBindings.data();
++      fsInfo.inputMask = 0x1;
++      fsInfo.outputMask = 0x1;
++      m_sekWideFs = new DxvkShader(fsInfo, std::move(fsCode));
++
++      DxvkBufferCreateInfo bufferInfo;
++      bufferInfo.size = 32u;
++      bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
++      bufferInfo.stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++      bufferInfo.access = VK_ACCESS_UNIFORM_READ_BIT;
++      bufferInfo.debugName = "Wide UI side bars";
++      m_sekWideUbo = m_device->createBuffer(bufferInfo,
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    }
++
++    struct Params {
++      int32_t box[4];
++      float   cfg[4];
++    };
++
++    Params pFlags = { { int32_t(x0), int32_t(x1), int32_t(h), int32_t(nb) },
++      { D3D11SekWide::smoothThreshold(), float(D3D11SekWide::uiElse()), 0.0f, 0.0f } };
++    Params pRows = pFlags;
++    pRows.cfg[2] = 1.0f;
++
++    ResetDirtyTracking();
++    ResetCommandListState();
++
++    // Pass 0: is each band of the edge strips smooth; pass 1: each bar's colour, row by row (2 x h); then that is
++    // stretched over the bars (nearest: one colour per row). The box's edge column itself is covered too (it may be
++    // partly covered by the UI's anti-aliasing).
++    EmitCs([
++      cUi     = pUi->GetImageView(),
++      cTmpRt  = static_cast<D3D11RenderTargetView*>(m_sekWideTmpRtv.ptr())->GetImageView(),
++      cTmpSr  = static_cast<D3D11ShaderResourceView*>(m_sekWideTmpSrv.ptr())->GetImageView(),
++      cFlRt   = static_cast<D3D11RenderTargetView*>(m_sekWideFlagsRtv.ptr())->GetImageView(),
++      cFlSr   = static_cast<D3D11ShaderResourceView*>(m_sekWideFlagsSrv.ptr())->GetImageView(),
++      cVs     = m_sekWideVs,
++      cFs     = m_sekWideFs,
++      cUbo    = m_sekWideUbo,
++      cFlags  = pFlags,
++      cRows   = pRows,
++      cX0     = int32_t(x0),
++      cX1     = int32_t(x1),
++      cW      = int32_t(w),
++      cH      = int32_t(h),
++      cNb     = nb
++    ] (DxvkContext* ctx) mutable {
++      DxvkInputAssemblyState iaState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false);
++      ctx->setInputAssemblyState(iaState);
++      ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(Rc<DxvkShader>(cVs));
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(Rc<DxvkShader>(cFs));
++
++      auto pass = [&] (const Rc<DxvkImageView>& dst, uint32_t th, const Params& prm, const Rc<DxvkImageView>& flags) {
++        DxvkRenderTargets rt;
++        rt.color[0].view = dst;
++        ctx->bindRenderTargets(std::move(rt), 0u);
++
++        DxvkViewport vp;
++        vp.viewport = { 0.0f, 0.0f, 2.0f, float(th), 0.0f, 1.0f };
++        vp.scissor  = { { 0, 0 }, { 2u, th } };
++        ctx->setViewports(1, &vp);
++
++        Rc<DxvkResourceAllocation> slice = cUbo->allocateStorage();
++        std::memcpy(slice->mapPtr(), &prm, sizeof(prm));
++        ctx->invalidateBuffer(cUbo, std::move(slice));
++
++        ctx->bindUniformBuffer(VK_SHADER_STAGE_FRAGMENT_BIT, 0, DxvkBufferSlice(cUbo));
++        ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 1, Rc<DxvkImageView>(cUi));
++        ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 2, Rc<DxvkImageView>(flags));
++
++        VkDrawIndirectCommand draw = { };
++        draw.vertexCount   = 3u;
++        draw.instanceCount = 1u;
++        ctx->draw(1, &draw);
++
++        ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 2, nullptr);
++        ctx->bindRenderTargets(DxvkRenderTargets(), 0u);
++      };
++
++      pass(cFlRt, cNb, cFlags, cUi);
++      pass(cTmpRt, uint32_t(cH), cRows, cFlSr);
++
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, 1, nullptr);
++      ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(nullptr);
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(nullptr);
++      ctx->bindUniformBuffer(VK_SHADER_STAGE_FRAGMENT_BIT, 0, DxvkBufferSlice());
++
++      VkOffset3D tmpL[2] = { { 0, 0, 0 }, { 1, cH, 1 } };
++      VkOffset3D tmpR[2] = { { 1, 0, 0 }, { 2, cH, 1 } };
++      VkOffset3D dstL[2] = { { 0, 0, 0 }, { cX0 + 1, cH, 1 } };
++      VkOffset3D dstR[2] = { { cX1 - 1, 0, 0 }, { cW, cH, 1 } };
++
++      ctx->blitImageView(cUi, dstL, cTmpSr, tmpL, VK_FILTER_NEAREST);
++      ctx->blitImageView(cUi, dstR, cTmpSr, tmpR, VK_FILTER_NEAREST);
++    });
++
++    RestoreCommandListState();
++  }
++
+   // Explicitly instantiate here
+   template class D3D11CommonContext<D3D11DeferredContext>;
+   template class D3D11CommonContext<D3D11ImmediateContext>;
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index 3552236..52d9092 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -852,6 +852,33 @@ namespace dxvk {
+     uint32_t m_sekUiW = 0u;
+     uint32_t m_sekUiH = 0u;
+ 
++    // Wide screens (patches/dxvk/0011): the movie zoom (true if the draw was issued) and the UI side-bar fill
++    bool SekWideTry(
++      const VkDrawIndirectCommand*        pDraw,
++      const VkDrawIndexedIndirectCommand* pDrawIndexed);
++
++    void SekWideFillUi(D3D11ShaderResourceView* pUi, uint32_t w, uint32_t h);
++
++    // Backdrop extend: true if the draw (and its two shifted copies) was issued
++    bool SekWideExtend(
++      const VkDrawIndirectCommand*        pDraw,
++      const VkDrawIndexedIndirectCommand* pDrawIndexed);
++
++    Com<ID3D11Buffer>                 m_sekWideCb;          // the copies' vertex-shader constants (4 KiB)
++
++    bool                              m_sekWideBusy = false;
++    Com<ID3D11Texture2D>              m_sekWideTmp;         // 2 x h, the UI's format: each bar's colour, row by row
++    Com<ID3D11ShaderResourceView>     m_sekWideTmpSrv;
++    Com<ID3D11RenderTargetView>       m_sekWideTmpRtv;
++    Com<ID3D11Texture2D>              m_sekWideFlags;       // 2 x bands, RGBA8: smooth or not, mean alpha
++    Com<ID3D11ShaderResourceView>     m_sekWideFlagsSrv;
++    Com<ID3D11RenderTargetView>       m_sekWideFlagsRtv;
++    uint32_t                          m_sekWideTmpH = 0u;
++    DXGI_FORMAT                       m_sekWideTmpFmt = DXGI_FORMAT_UNKNOWN;
++    Rc<DxvkShader>                    m_sekWideVs;
++    Rc<DxvkShader>                    m_sekWideFs;
++    Rc<DxvkBuffer>                    m_sekWideUbo;
++
+   protected:
+ 
+     D3D11DeviceContextExt<ContextType>        m_contextExt;
+diff --git a/src/d3d11/d3d11_sek_wide.h b/src/d3d11/d3d11_sek_wide.h
+new file mode 100644
+index 0000000..3739569
+--- /dev/null
++++ b/src/d3d11/d3d11_sek_wide.h
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <atomic>
++#include <cstdlib>
++#include <cstdint>
++#include <string>
++
++#include "../util/util_env.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Wide screens (patches/dxvk/0011, Sekiro port)
++   *
++   * With the game's Fill screen patch the 3D scene fills a display wider than 16:9, but the game lays its UI (Scaleform)
++   * out in a centred 16:9 box of the UI target, and draws its pre-rendered movies into that box too. Two fixes, both
++   * off on displays at 16:9 or narrower:
++   *  - Backdrops (DXVK_SEK_WIDE_EXT, on by default; 0 turns it off): the game's full-screen layers (the menus' and pop-ups'
++   *    dark boards, dims, the death screen's backdrop) end at the 16:9 box. In a UI draw, the triangles that reach the
++   *    box's side edge and span the target's full height are drawn twice more, shifted out by the side bar's width and
++   *    clipped to that bar, so the layer's own outer columns (its ragged edge, its texture) continue to the screen's edge:
++   *    nothing stretched, no pixels carried from elsewhere, and the draw's other triangles (panels, text batched with the
++   *    board) never copied. Positions come from the game's own data: the UI's vertex and index buffers are DEFAULT buffers
++   *    the game fills with UpdateSubresource, of which a CPU copy is kept (SekWideShadowWrite); the transform is the
++   *    vertex shader's row pair at constant 0 or 2. A textured layer's copy also covers a strip just inside the box (8 %
++   *    of the height), where the layer's own edge would otherwise show twice (the pause menu's board carries its panel's
++   *    frame in the same bitmap: the copy repeats the board's outer columns, so the panel reads wider, nothing stretched);
++   *    the draw's other triangles are drawn again in that strip, in place. Textured layers only from BC7 textures (the
++   *    menus' art); a loading screen's picture (BC1) is detail: it stays in the box. A flat layer abuts exactly (a translucent dim
++   *    must not double). The full-screen effect movies don't match: the Steam stub's fill_ui already widens them.
++   *  - UI side bars (only with DXVK_SEK_WIDE_UI=1, off by default): just before the game's composite (scene + UI target), the UI target's side bars are filled so
++   *    that full-screen effects reach the screen's edges (the low-life vignette, fades, menu backdrops, the loading
++   *    screen's black) but UI detail never does (shaders/d3d11_sek_wide_frag.frag): the edge strip of each side (16
++   *    columns just inside the box) is cut into bands of 16 rows; a row of a smooth band takes the box's edge colour,
++   *    a row of a rough band (menu borders, text, underlines crossing the edge) the colour interpolated between the
++   *    nearest smooth rows above and below. DXVK_SEK_WIDE_SMOOTH (default 10, in 1/255): the largest step between
++   *    neighbouring 4 x 4 block averages that still counts as smooth. A side with no smooth band takes
++   *    DXVK_SEK_WIDE_UI_ELSE=black (default) | scene (the live scene, as without this patch) | dim.
++   *  - Movies: the movie draw (a pixel shader sampling Bink's planes: at least two R8 textures, the luma one larger) is
++   *    zoomed about the target's centre by (W / H) / (16 / 9): full width, top and bottom cropped, no stretch.
++   * DXVK_SEK_WIDE=0 turns both off. DXVK_SEK_WIDE_LOG=1 logs candidate draws (movie test, composite) once each.
++   */
++  class D3D11SekWide {
++
++  public:
++
++    static bool enabled() {
++      static const bool s_on = env::getEnvVar("DXVK_SEK_WIDE") != "0";
++      return s_on;
++    }
++
++    static bool verbose() {
++      static const bool s_on = env::getEnvVar("DXVK_SEK_WIDE_LOG") == "1";
++      return s_on;
++    }
++
++    /// Backdrop extend (DXVK_SEK_WIDE_EXT, on unless 0)
++    static bool uiExtend() {
++      static const bool s_on = env::getEnvVar("DXVK_SEK_WIDE_EXT") != "0";
++      return s_on;
++    }
++
++    /// The UI side-bar fill (DXVK_SEK_WIDE_UI=1; off by default since 0.1.5: the Steam stub's fill_ui stretches the game's
++    /// full-screen effect movies themselves, and carrying the box's edge colour outwards read as a smear)
++    static bool uiFill() {
++      static const bool s_on = env::getEnvVar("DXVK_SEK_WIDE_UI") == "1";
++      return s_on;
++    }
++
++    /// Side bars whose edge strip is not smooth: 0 black, 1 the live scene, 2 black at the strip's mean coverage
++    static uint32_t uiElse() {
++      static const uint32_t s_v = [] {
++        std::string v = env::getEnvVar("DXVK_SEK_WIDE_UI_ELSE");
++        return v == "scene" ? 1u : v == "dim" ? 2u : 0u;
++      }();
++      return s_v;
++    }
++
++    /// The smoothness threshold (DXVK_SEK_WIDE_SMOOTH, in 1/255)
++    static float smoothThreshold() {
++      static const float s_v = [] {
++        std::string v = env::getEnvVar("DXVK_SEK_WIDE_SMOOTH");
++        return (v.empty() ? 10.0f : float(std::atof(v.c_str()))) / 255.0f;
++      }();
++      return s_v;
++    }
++
++    /// True if w x h is wider than 16:9 by more than 1 %
++    static bool isWide(uint32_t w, uint32_t h) {
++      return h && uint64_t(w) * 9u * 100u > uint64_t(h) * 16u * 101u;
++    }
++
++  };
++
++}
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 7e4e503..739d12b 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -70,6 +70,7 @@ d3d11_shaders = files([
+   'shaders/d3d11_video_blit_frag.frag',
+   'shaders/d3d11_video_blit_vert.vert',
+   'shaders/d3d11_scene_upscale_frag.frag',
++  'shaders/d3d11_sek_wide_frag.frag',
+ ])
+ 
+ d3d11_ld_args      = []
+diff --git a/src/d3d11/shaders/d3d11_sek_wide_frag.frag b/src/d3d11/shaders/d3d11_sek_wide_frag.frag
+new file mode 100755
+index 0000000..26b1423
+--- /dev/null
++++ b/src/d3d11/shaders/d3d11_sek_wide_frag.frag
+@@ -0,0 +1,149 @@
++#version 450
++
++#extension GL_EXT_samplerless_texture_functions : require
++
++// Wide screens, UI side bars (patches/dxvk/0011, Sekiro port). The game lays its UI out in a centred 16:9 box of the
++// UI target; this works out the side bars' colours, two columns wide (x 0 = left bar, x 1 = right bar), which are then
++// stretched over the bars. Only full-screen effects reach the bars (the low-life vignette, fades, menu backdrops, the
++// loading screen's black), never UI detail: the edge strip of each side (16 columns just inside the box) is cut into
++// bands of 16 rows, and a band is smooth when its 4 x 4 block averages differ by less than a threshold. A row of a smooth
++// band takes the colour of the box's edge around that row (4 columns, up to 8 rows above and below, within the rows
++// the band was tested on, so a faint thin line that passed the test fades to 1/17); a row of a rough band (menu borders, text, underlines crossing the
++// edge) takes the colour interpolated between the nearest smooth rows above and below it, so UI is never carried out
++// into a bar. A side with no smooth band at all takes the fallback (black, the live scene, or the strip's mean dimming).
++// The game's composite adds the UI's colour to the scene times the UI's alpha (screen = ui.rgb + scene * ui.a): alpha is
++// how much of the scene shows through, 1 where there is no UI. So black is (0, 0, 0, 0) and "no UI" is (0, 0, 0, 1).
++//   pass 0: one texel per side and band: r = 1 if the band is smooth, g = its mean alpha
++//   pass 1: one texel per side and row: the bar's colour in that row
++
++layout(std140, set = 0, binding = 0)
++uniform u_params_t {
++  ivec4 box;   // x0 (first column of the box), x1 (first column after it), height, number of bands
++  vec4  cfg;   // smoothness threshold, fallback (0 black, 1 live scene, 2 dim), pass, unused
++} u_params;
++
++layout(set = 0, binding = 1) uniform texture2D s_ui;
++layout(set = 0, binding = 2) uniform texture2D s_flags;
++
++layout(location = 0) in vec2 i_texcoord;
++layout(location = 0) out vec4 o_color;
++
++const int BLOCK = 4;   // block averages (4 x 4) absorb grain and dithering; the strip is 4 blocks (16 columns) wide
++const int BAND  = 16;  // rows per band; each band tests 6 block rows: its own 16 rows and 4 more above and below
++
++// Strip column i of a side (0 = one column inside the box's edge; the edge column itself may be partly covered)
++int stripX(int side, int i) {
++  return side == 0 ? u_params.box.x + 1 + i : u_params.box.y - 2 - i;
++}
++
++float maxc(vec4 v) {
++  return max(max(v.r, v.g), max(v.b, v.a));
++}
++
++// The edge colour around a row of smooth band k: 4 columns next to the box's edge, rows row-8 .. row+8 kept within the
++// rows band k was tested on (k * BAND - 4 .. k * BAND + BAND + 3), averaged: no row-to-row streaks across the bar
++vec4 edgeColour(int side, int row, int k) {
++  int h = u_params.box.z;
++  int y0 = max(max(row - 8, k * BAND - BLOCK), 0);
++  int y1 = min(min(row + 8, k * BAND + BAND + BLOCK - 1), h - 1);
++  vec4 s = vec4(0.0);
++
++  for (int y = y0; y <= y1; y++) {
++    for (int i = 0; i < 4; i++)
++      s += texelFetch(s_ui, ivec2(stripX(side, i), y), 0);
++  }
++
++  return s / float(4 * (y1 - y0 + 1));
++}
++
++bool bandSmooth(int side, int k) {
++  return texelFetch(s_flags, ivec2(side, k), 0).r > 0.5;
++}
++
++void main() {
++  ivec2 p = ivec2(gl_FragCoord.xy);
++  int side = p.x;
++  int h = u_params.box.z;
++  int nb = u_params.box.w;
++
++  if (u_params.cfg.z < 0.5) {
++    int y0 = p.y * BAND - BLOCK;
++    vec4 m[6][4];
++
++    for (int by = 0; by < 6; by++) {
++      for (int bx = 0; bx < 4; bx++) {
++        vec4 s = vec4(0.0);
++
++        for (int j = 0; j < BLOCK; j++) {
++          int y = clamp(y0 + by * BLOCK + j, 0, h - 1);
++
++          for (int i = 0; i < BLOCK; i++)
++            s += texelFetch(s_ui, ivec2(stripX(side, bx * BLOCK + i), y), 0);
++        }
++
++        m[by][bx] = s * (1.0 / float(BLOCK * BLOCK));
++      }
++    }
++
++    float d = 0.0;
++    float a = 0.0;
++
++    for (int by = 0; by < 6; by++) {
++      for (int bx = 0; bx < 4; bx++) {
++        if (bx < 3) d = max(d, maxc(abs(m[by][bx] - m[by][bx + 1])));
++        if (by < 5) d = max(d, maxc(abs(m[by][bx] - m[by + 1][bx])));
++        a += m[by][bx].a;
++      }
++    }
++
++    o_color = vec4(d < u_params.cfg.x ? 1.0 : 0.0, a * (1.0 / 24.0), 0.0, 1.0);
++    return;
++  }
++
++  int k0 = clamp(p.y / BAND, 0, nb - 1);
++
++  if (bandSmooth(side, k0)) {
++    o_color = edgeColour(side, p.y, k0);
++    return;
++  }
++
++  // A rough band: between the nearest smooth rows above and below (the last row of the smooth band above, the first
++  // row of the one below; both bands were tested 4 rows past their ends)
++  int ka = -1;
++  int kb = -1;
++
++  for (int k = k0 - 1; k >= 0; k--) {
++    if (bandSmooth(side, k)) { ka = k; break; }
++  }
++
++  for (int k = k0 + 1; k < nb; k++) {
++    if (bandSmooth(side, k)) { kb = k; break; }
++  }
++
++  if (ka >= 0 || kb >= 0) {
++    int ya = min(ka * BAND + BAND - 1, h - 1);
++    int yb = min(kb * BAND, h - 1);
++
++    if (ka < 0)
++      o_color = edgeColour(side, yb, kb);
++    else if (kb < 0)
++      o_color = edgeColour(side, ya, ka);
++    else
++      o_color = mix(edgeColour(side, ya, ka), edgeColour(side, yb, kb), float(p.y - ya) / float(max(yb - ya, 1)));
++    return;
++  }
++
++  // No smooth band on this side
++  if (u_params.cfg.y < 0.5) {
++    o_color = vec4(0.0);                                      // black
++  } else if (u_params.cfg.y < 1.5) {
++    o_color = vec4(0.0, 0.0, 0.0, 1.0);                       // no UI: the live scene
++  } else {
++    float a = 0.0;
++
++    for (int k = 0; k < nb; k++)
++      a += texelFetch(s_flags, ivec2(side, k), 0).g;
++
++    o_color = vec4(0.0, 0.0, 0.0, a / float(max(nb, 1)));     // the scene dimmed as much as the strip dims it
++  }
++}

@@ -1,0 +1,14 @@
+# our AOB patterns for sek_fix*.c. Format and rule as patterns.txt: <name> <feature> <bytes>, ?? = any byte, exactly one match.
+#
+# shv_ctor: GXCascadedShadowScene's constructor (rva 0x201fd0 in 1.06): lea rcx,[rbx+27F0h]; call <inner constructor>; mov [rbx+A84h],10.0f; mov [rbx+A88h],30.0f.
+#   +7: the call. The inner constructor (rva 0x202300) builds the render side's copy of the view and leaves its shadow block (view+3500h, 180h bytes) as it was.
+shv_ctor shadow_view 48 8D 8B F0 27 00 00 E8 ?? ?? ?? ?? C7 83 84 0A 00 00 00 00 20 41 C7 83 88 0A 00 00 00 00 F0 41
+# shv_pass: GXViewSpaceShadowVolumeImpl's render (rva 0x3947c0): (pass, context, target, view). Entry: mov r11,rsp; push rbp; push rbx (5 bytes, moved). Logging only.
+shv_pass shadow_log 4C 8B DC 55 53 56 41 54 41 56 41 57 49 8D AB 38 FB FF FF 48 81 EC 98 05 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 30 04 00 00 48 83 79 10 00 4D 8B F9
+# CSRapidReentryHelper (a singleton) holds references to the old map's files (two maps, helper+18h and +30h) while a load runs, so files both areas share are not read twice.
+# om_load: the load's step that makes the new map (rva 0xa6c2e0): lets go of what the new map does not need, or of everything, or of nothing. Entry: mov rax,rsp; push rsi; push rdi (5 bytes, moved).
+om_load old_map 48 8B C4 56 57 41 54 41 56 41 57 48 81 EC 30 01 00 00 48 C7 44 24 48 FE FF FF FF 48 89 58 10 48 89 68 18 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 20 01 00 00 48 8B F9 45 33 E4
+# om_clear: the helper lets go of everything (rva 0xaf31a0). Entry: mov [rsp+8],rbx (5 bytes, moved).
+om_clear old_map 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B 79 20 48 8B E9 48 8B 1F 48 3B DF 0F 84 9A 00 00 00
+# om_trim: the helper lets go of what is not in the new map's file list (rva 0xaf36e0). Entry: mov rax,rsp; push rdi; sub rsp,60h (8 bytes, moved). Logging only.
+om_trim oldmap_log 48 8B C4 57 48 83 EC 60 48 C7 40 B8 FE FF FF FF 48 89 58 08 48 89 68 18 48 89 70 20 48 8B DA 48 8B E9 48 85 D2 0F 84

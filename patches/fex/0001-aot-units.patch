@@ -1,0 +1,3832 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8286c14..0cdcc25 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -8,6 +8,7 @@ desc: Glues Frontend, OpDispatcher and IR Opts & Compilation, LookupCache, Dispa
+ $end_info$
+ */
+ 
++#include <FEXCore/Core/Aot.h>
+ #include <cstdint>
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+@@ -889,6 +890,21 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
++  if (FEXCore::Aot::Lookup && MaxInst != 1) {
++    if (const uintptr_t AotHost = FEXCore::Aot::Lookup(GuestRIP)) {
++      const uint64_t Page = GuestRIP & ~uint64_t(FEXCore::Utils::FEX_PAGE_SIZE - 1);
++      // Registered on its page like a JIT block (the page -> blocks map is what InvalidateRange walks): with the mapping alone, an
++      // invalidation of the range (SMC, a unit left to the JIT) cleared the threads' L1/L2 but the shared block list kept the stub,
++      // the next lookup found it there and links to it stayed (2026-12-13: a demoted unit entered 2.7 G times, the game hung).
++      const std::array<uint64_t, 1> Entry {GuestRIP};
++      if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, Page, FEXCore::Utils::FEX_PAGE_SIZE)) {
++        SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++      }
++      Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, std::span<const uint64_t>(&Page, 1), reinterpret_cast<void*>(AotHost));
++      return AotHost;
++    }
++  }
++
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+ 
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+@@ -994,6 +1010,11 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
+     // contain code, inform the frontend so it can setup SMC detection.
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
++    if (FEXCore::Aot::Compiled) {
++      for (const auto& Block : BlockInfo->Blocks) {
++        FEXCore::Aot::Compiled(Block.Entry, Block.Size);
++      }
++    }
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+     for (auto CodePage : BlockInfo->CodePages) {
+@@ -1204,3 +1225,10 @@ void ContextImpl::ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fe
+   Thread->FrontendDecoder->SetExternalBranches(ExternalBranches);
+ }
+ } // namespace FEXCore::Context
++
++namespace FEXCore::Aot {
++LookupFn Lookup {};
++CompiledFn Compiled {};
++uint64_t EnterAddress {};
++uint64_t NestedEnterAddress {};
++} // namespace FEXCore::Aot
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index b174dab..390ccd6 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -8,6 +8,7 @@
+ #include "Utils/MemberFunctionToPointer.h"
+ 
+ #include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Aot.h>
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Core/X86Enums.h>
+@@ -123,10 +124,25 @@ void Dispatcher::EmitDispatcher() {
+ 
+   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+ 
++  // Sekiro port: a native function returning to a unit that called it (CpuStateFrame::AotPending, rip and rsp both match).
++  // Checked before the call-ret stack: a JIT call-ret entry left from an earlier JIT run of the same call site has the same
++  // return address, and taking it would leave the unit's record and its lowered stack base behind (2026-12-12).
++  ARMEmitter::ForwardLabel l_NotAot;
++  ldr(TMP1, STATE_PTR(CpuStateFrame, AotPending));
++  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_NotAot);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1);
++  // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
++  sub(ARMEmitter::Size::i64Bit, TMP2, EC_CALL_CHECKER_PC_REG, TMP2);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_NotAot);
++  sub(ARMEmitter::Size::i64Bit, TMP3, StaticRegisters[X86State::REG_RSP], TMP3);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_NotAot);
++  ldr(TMP2, TMP1, 16);
++  br(TMP2);
++  (void)Bind(&l_NotAot);
++
+   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+   // using the call-ret stack to avoid unbalancing it.
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+-  // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+ 
+@@ -147,6 +163,24 @@ void Dispatcher::EmitDispatcher() {
+   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
+ 
+ #ifdef ARCHITECTURE_arm64ec
++  // Sekiro port: a guest return that reaches the loop (no call-ret match) at exactly the rip and rsp a unit waits for: a native
++  // call made from a unit, or a nested JIT run for a unit's call no unit covers (CpuStateFrame::AotPending, Aot.cpp). Without
++  // this the code after the call would run in the JIT and the unit's frame would stay behind until pruned.
++  {
++    ARMEmitter::ForwardLabel l_NoPending;
++    // RipReg is TMP3 here: only TMP1, TMP2 and TMP4 are free.
++    ldr(TMP1, STATE_PTR(CpuStateFrame, AotPending));
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_NoPending);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1);
++    sub(ARMEmitter::Size::i64Bit, TMP2, RipReg, TMP2);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_NoPending);
++    sub(ARMEmitter::Size::i64Bit, TMP4, StaticRegisters[X86State::REG_RSP], TMP4);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &l_NoPending);
++    ldr(TMP2, TMP1, 16);
++    br(TMP2);
++    (void)Bind(&l_NoPending);
++  }
++
+   // Clobbers TMP1/2
+   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
+   ARMEmitter::ForwardLabel l_NotECCode;
+@@ -249,6 +283,44 @@ void Dispatcher::EmitDispatcher() {
+     ret();
+   }
+ 
++  {
++    // Sekiro port: run an ahead-of-time recompiled unit (FEXCore/Core/Aot.h). Entered from a unit stub with x16 = the unit and
++    // the static registers live, like a compiled block. The unit is plain AAPCS64 code over CPUState: spill, call it on an aligned
++    // stack, fill, then continue at the RIP it left: through the call-ret stack when the JIT call that reached the unit pushed the
++    // matching entry (the common case: a call into a recompiled function returning to JIT code), else the dispatcher loop.
++    FEXCore::Aot::EnterAddress = GetCursorAddress<uint64_t>();
++    SpillStaticRegs(TMP1);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r19, ARMEmitter::Reg::rsp, 0);
++    and_(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r20, ARMEmitter::Reg::r19, ~uint64_t(15));
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r20, 0);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State));
++    blr(ARMEmitter::Reg::r16);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r19, 0);
++    FillStaticRegs();
++    ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
++    ARMEmitter::ForwardLabel l_AotNoCallRet;
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
++    sub(ARMEmitter::Size::i64Bit, TMP1, RipReg, TMP1);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_AotNoCallRet);
++    add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++    ret(TMP2);
++    (void)Bind(&l_AotNoCallRet);
++    (void)b(&LoopTop);
++  }
++
++  {
++    // Sekiro port: a nested JIT run for a unit's call that no unit covers (Aot.cpp NestedJitAsm). x0 = the CpuStateFrame, x1 = the
++    // guest return address, x2 = the host label to come back to. The call-ret entry {x1, x2} sends the callee's `ret` straight to
++    // the label (the loop-top check above catches a return that misses the call-ret stack).
++    FEXCore::Aot::NestedEnterAddress = GetCursorAddress<uint64_t>();
++    add(ARMEmitter::Size::i64Bit, STATE, ARMEmitter::Reg::r0, 0);
++    ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
++    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x1, ARMEmitter::XReg::x2, REG_CALLRET_SP, -16);
++    FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
++    FillStaticRegs();
++    (void)b(&LoopTop);
++  }
++
+   // Clobbers TMP1/2
+   auto EmitSignalGuardedRegion = [&](auto Body) {
+ #ifndef _WIN32
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 4cbf45c..57e5da8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -199,6 +199,24 @@ DEF_OP(ExitFunction) {
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++#ifdef ARCHITECTURE_arm64ec
++      // Sekiro port: a return to exactly the rip and rsp an AOT unit waits for (CpuStateFrame::AotPending: a nested JIT run or a
++      // native call made from a unit). Its call-ret entry can be gone (an x64 callback from native code returns to a native
++      // address and pops a foreign entry), and the L1 lookup below would then jump straight into a JIT block of the caller,
++      // past the dispatcher's check, leaving the unit parked with its registers (2026-12-12: stale records, then a corrupt r14).
++      ARMEmitter::ForwardLabel l_NoAot;
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, AotPending));
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_NoAot);
++      ldr(TMP2, TMP1, 0);
++      sub(TMP2, TMP2, RipReg.X());
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_NoAot);
++      ldr(TMP2, TMP1, 8);
++      sub(TMP2, TMP2, StaticRegisters[X86State::REG_RSP].X());
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_NoAot);
++      ldr(TMP2, TMP1, 16);
++      br(TMP2);
++      (void)Bind(&l_NoAot);
++#endif
+     }
+ 
+     // L1 Cache
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 7c64dd8..86bbc0b 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -427,6 +427,11 @@ struct CpuStateFrame {
+ 
+   InternalThreadState* Thread;
+ 
++  // Sekiro port (AOT units, Source/Windows/ARM64EC/Aot.cpp): the innermost pending native call made from a unit, or null:
++  // { guest return address, guest rsp after the return, host label, previous record }. The dispatcher's ARM64EC entry goes to
++  // the label when a native function returns to exactly that address and rsp.
++  uint64_t AotPending {};
++
+ #ifdef ARCHITECTURE_arm64ec
+   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
+   uint32_t SuspendDoorbell {};
+diff --git a/Source/Windows/ARM64EC/Aot.cpp b/Source/Windows/ARM64EC/Aot.cpp
+new file mode 100644
+index 0000000..60a71dc
+--- /dev/null
++++ b/Source/Windows/ARM64EC/Aot.cpp
+@@ -0,0 +1,3330 @@
++#include "bbr_func_hash.h"
++#include <algorithm>
++// SPDX-License-Identifier: MIT
++// Sekiro port: ahead-of-time recompiled units in FEX's ARM64EC emulator (our notes of the port).
++//
++// SEK_AOT_LIB=<Windows path of the unit library> (a bb-recomp --so output: an Android ELF over FEX's CPUState) is loaded by a
++// small ELF loader here (PT_LOAD segments, R_AARCH64_RELATIVE, and JUMP_SLOT/GLOB_DAT imports bound to the helpers below), for
++// the main executable only. CompileBlock then asks Lookup() before it decodes a block: an address where a unit starts gets a
++// 32-byte stub (x16 = the unit, then a branch to the dispatcher's FEXCore::Aot::EnterAddress), mapped like a compiled block.
++//
++// Spike semantics (first version): a unit's call or jump to an address no unit starts at returns to the dispatcher with the
++// guest state stored (the unit sees rip != its return address and unwinds outward, docs RECOMP_ABI.md "Control flow"), so the
++// JIT runs that code; traps, syscalls and unlowered ops go the same way (the JIT executes the instruction). Always correct; misses
++// cost the rest of the unit chain, which the next version removes (nested runs).
++// SEK_AOT_LOG=<Windows path>: a line per event (load, errors) and the counters at process exit.
++// SEK_AOT_STATUS=<Windows path> (ignored with SEK_AOT_LOG): the same event lines, without the counters (no slow paths).
++#include <FEXCore/Core/Aot.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CPUID.h>
++
++#include <windef.h>
++#include <winbase.h>
++#include <winternl.h>
++
++#include <atomic>
++#include <mutex>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include "Aot.h"
++
++extern "C" char** _environ;
++
++namespace FEX::Windows::Aot {
++void Report();
++namespace {
++using UnitFn = void (*)(FEXCore::Core::CPUState*);
++struct Unit {
++  uint64_t vaddr;
++  UnitFn fn;
++};
++
++FEXCore::Context::Context* Ctx {};
++uint64_t LibBase {}, LibSize {};
++uint32_t DemoteAfter = 64;               // SEK_AOT_FAULT_DEMOTE (lever 7 safety net, see DemoteUnit)
++std::atomic<uint64_t> StatDemoted {};
++uint64_t LoadTid {};  // the thread that loaded the library (the game's main thread)
++bool LibRwx {};  // the library was allocated RWX (EC attribute refused with RW): non-text segments get RW after loading
++uint64_t ImageBase {}, ImageSize {};
++const Unit* Units {};
++uint64_t UnitCount {};
++const uint64_t* UnitEnd {};
++const uint8_t* DirtyBytes {};  // bbr_dirty[]  // bbr_unit_end[i]: image-relative end of unit i's decoded code
++struct Func {
++  uint32_t start, end, first_unit, unit_count;
++};
++const Func* Funcs {};
++uint64_t FuncCount {};
++bool HasResume {};  // bbr_abi_flags bit 0: the units have resume entries (call-return blocks enterable with State._pad1 = 1)
++std::atomic<uintptr_t>* Stubs {};     // per unit, 0 until first use
++uint8_t* StubArena {};
++std::atomic<uint64_t> StubUsed {};
++constexpr uint64_t StubSize = 80, StubArenaSize = 32ull << 20;  // with SEK_AOT_LOG the stub counts its entries (+64)
++HANDLE LogFile = INVALID_HANDLE_VALUE;
++// Every unaligned-fault site, rewritten at each report (the app is force-stopped, so the exit report never runs):
++// SEK_AOT_SITES, default <SEK_AOT_LOG>.sites.
++char SitesPath[1024];
++// Memory-ABI entries per unit (SEK_AOT_LOG only; for reg-abi's profile of units that keep a memory entry): JIT and native
++// callbacks through the unit's stub (counted in the stub), the C++ dispatch / tail / unwound paths, resume runs. Every report
++// rewrites SEK_AOT_ENTRIES (default <SEK_AOT_LOG>.entries) with the top 2000 units.
++char EntriesPath[1024];
++std::atomic<uint32_t>* EntryDisp {};
++std::atomic<uint32_t>* EntryResume {};
++bool Trace {};  // SEK_AOT_TRACE=1: a line per stub and per resume
++// Counters and the miss histogram only with SEK_AOT_LOG: they are process-wide atomics, bumped on every dispatch, resume and
++// native call from every thread (~4 M/s at the standard view), so in a timed run they would cost cache-line traffic between cores.
++bool Stats {};
++#define STAT(X)  \
++  do {           \
++    if (Stats) { \
++      ++(X);     \
++    }            \
++  } while (0)
++
++std::atomic<uint64_t> StatResumeStubs {}, StatResumeRuns {}, StatResumeFail {};
++std::atomic<uint64_t> StatLookups {}, StatStubs {}, StatDispatchHit {}, StatDispatchMiss {}, StatTailHit {}, StatTailMiss {}, StatTraps {};
++
++void Log(const char* Fmt, ...) {
++  if (LogFile == INVALID_HANDLE_VALUE) {
++    return;
++  }
++  char Buf[512];
++  va_list Args;
++  va_start(Args, Fmt);
++  int N = vsnprintf(Buf, sizeof(Buf) - 1, Fmt, Args);
++  va_end(Args);
++  if (N < 0) {
++    return;
++  }
++  if (N > (int)sizeof(Buf) - 2) {
++    N = sizeof(Buf) - 2;
++  }
++  Buf[N++] = '\n';
++  DWORD W;
++  WriteFile(LogFile, Buf, N, &W, nullptr);
++}
++
++const char* GetEnv(const char* Name) {
++  const size_t L = strlen(Name);
++  for (char** E = _environ; E && *E; ++E) {
++    if (!strncmp(*E, Name, L) && (*E)[L] == '=') {
++      return *E + L + 1;
++    }
++  }
++  return nullptr;
++}
++
++HANDLE OpenW(const char* Path, bool Write) {
++  wchar_t W[1024];
++  size_t i = 0;
++  for (; Path[i] && i < 1023; ++i) {
++    W[i] = (unsigned char)Path[i];
++  }
++  W[i] = 0;
++  // The log is appended to: every process of the container that has SEK_AOT_LOG opens it (sek_app.sh start deletes it first).
++  return CreateFileW(W, Write ? FILE_APPEND_DATA : GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, Write ? OPEN_ALWAYS : OPEN_EXISTING,
++                     FILE_ATTRIBUTE_NORMAL, nullptr);
++}
++
++bool ReadAt(HANDLE F, uint64_t Off, void* Dst, uint64_t Size) {
++  auto* P = static_cast<uint8_t*>(Dst);
++  while (Size) {
++    const ULONG Chunk = Size > (64u << 20) ? (64u << 20) : (ULONG)Size;
++    IO_STATUS_BLOCK Io {};
++    LARGE_INTEGER Pos;
++    Pos.QuadPart = (LONGLONG)Off;
++    if (NtReadFile(F, nullptr, nullptr, nullptr, &Io, P, Chunk, &Pos, nullptr) || Io.Information != Chunk) {
++      return false;
++    }
++    P += Chunk;
++    Off += Chunk;
++    Size -= Chunk;
++  }
++  return true;
++}
++
++// Calls a unit as plain AAPCS64 code. A direct `br` so the ARM64EC indirect-call checker does not take the unit for x64 code.
++__attribute__((naked, noinline)) void CallUnit(FEXCore::Core::CPUState* /*x0*/, UnitFn /*x1*/) {
++  asm volatile("br x1");
++}
++
++const Unit* Find(uint64_t Vaddr) {
++  uint64_t Lo = 0, Hi = UnitCount;
++  while (Lo < Hi) {
++    const uint64_t Mid = (Lo + Hi) / 2;
++    if (Units[Mid].vaddr < Vaddr) {
++      Lo = Mid + 1;
++    } else {
++      Hi = Mid;
++    }
++  }
++  return Lo < UnitCount && Units[Lo].vaddr == Vaddr ? &Units[Lo] : nullptr;
++}
++
++// Miss histogram (SEK_AOT_LOG only): the guest addresses that leave the units most often.
++constexpr unsigned MissSlots = 4096;
++struct MissSlot {
++  std::atomic<uint64_t> Addr, Count;
++};
++MissSlot Misses[MissSlots];
++std::atomic<uint64_t> NoteCount {}, LastReportMs {};
++// ---- P2 profile dump (SEK_AOT_PROF=<path>): a counting library (rebuild-tool BBR_PROF_GEN=1) exports bbr_prof_range
++// {begin, end, seq}: 32-byte descriptors {u64 rva; u32 nblk; u32 nedge; u64* counts; u32* keys} (counts[0] = first-touch seq,
++// then nblk block entries, then nedge taken edges; keys = the guest rva of each block, then of each conditional jmp).
++// Written from a game thread on a dispatch miss once SEK_AOT_PROF_SECS (default 60) have passed since load, then at most every
++// 20 s, and at exit; files <path>.0 / <path>.1 alternate, each "SEKPROF1", the records of touched units
++// {u64 rva; u32 nblk; u32 nedge; u64 counts[1+nblk+nedge]; u32 keys[nblk+nedge]; pad to 8}, then the trailer
++// "SEKPEND1", u64 units written, u64 the global seq: a file without the trailer was cut short (the process was killed).
++struct ProfDesc {
++  uint64_t Rva;
++  uint32_t NBlk, NEdge;
++  const uint64_t* Counts;
++  const uint32_t* Keys;
++};
++struct ProfRangeT {
++  const ProfDesc* Begin;
++  const ProfDesc* End;
++  const uint64_t* Seq;
++};
++const ProfRangeT* Prof {};
++char ProfPath[1024];
++uint64_t ProfSecs = 60, ProfLoadMs {};
++std::atomic<uint64_t> ProfTick {}, ProfWrittenMs {}, ProfGen {};
++std::atomic<bool> ProfWriting {};
++uint64_t NowMs() {
++  uint64_t Ticks, Freq;
++  asm volatile("mrs %0, cntvct_el0" : "=r"(Ticks));
++  asm volatile("mrs %0, cntfrq_el0" : "=r"(Freq));
++  return Freq ? Ticks / (Freq / 1000 ? Freq / 1000 : 1) : 0;
++}
++void WriteProfFile() {
++  static uint8_t Buf[1 << 20];
++  size_t Used = 0;
++  const uint64_t Gen = ProfGen.fetch_add(1);
++  wchar_t W[1040];
++  size_t i = 0;
++  for (; ProfPath[i] && i < 1030; ++i) {
++    W[i] = (unsigned char)ProfPath[i];
++  }
++  W[i++] = L'.';
++  W[i++] = (Gen & 1) ? L'1' : L'0';
++  W[i] = 0;
++  HANDLE F = CreateFileW(W, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (F == INVALID_HANDLE_VALUE) {
++    Log("AOT: profile: cannot create %s.%d", ProfPath, (int)(Gen & 1));
++    return;
++  }
++  uint64_t Total = 0;
++  auto Flush = [&] {
++    DWORD Wr;
++    if (Used) {
++      WriteFile(F, Buf, (DWORD)Used, &Wr, nullptr);
++      Total += Used;
++      Used = 0;
++    }
++  };
++  auto Put = [&](const void* P, size_t N) {
++    const uint8_t* B = static_cast<const uint8_t*>(P);
++    while (N) {
++      if (Used == sizeof(Buf)) {
++        Flush();
++      }
++      const size_t K = std::min(N, sizeof(Buf) - Used);
++      memcpy(Buf + Used, B, K);
++      Used += K;
++      B += K;
++      N -= K;
++    }
++  };
++  Put("SEKPROF1", 8);
++  uint64_t Units = 0;
++  static const uint8_t Zero[8] {};
++  for (const ProfDesc* D = Prof->Begin; D < Prof->End; ++D) {
++    if (!D->Counts || D->Counts[0] == 0) {
++      continue;
++    }
++    const uint64_t N = (uint64_t)D->NBlk + D->NEdge;
++    Put(&D->Rva, 8);
++    Put(&D->NBlk, 4);
++    Put(&D->NEdge, 4);
++    Put(D->Counts, (1 + N) * 8);
++    Put(D->Keys, N * 4);
++    if (N & 1) {
++      Put(Zero, 4);
++    }
++    ++Units;
++  }
++  const uint64_t Seq = Prof->Seq ? *Prof->Seq : 0;
++  Put("SEKPEND1", 8);
++  Put(&Units, 8);
++  Put(&Seq, 8);
++  Flush();
++  CloseHandle(F);
++  Log("AOT: profile written: %s.%d, %llu units touched of %llu, seq %llu, %llu bytes", ProfPath, (int)(Gen & 1), (unsigned long long)Units,
++      (unsigned long long)(Prof->End - Prof->Begin), (unsigned long long)Seq, (unsigned long long)Total);
++}
++void ProfMaybeWrite(bool Force) {
++  if (!Prof) {
++    return;
++  }
++  const uint64_t Now = NowMs();
++  uint64_t Last = ProfWrittenMs.load();
++  if (!Force && (Now - ProfLoadMs < ProfSecs * 1000 || (Last && Now - Last < 20000))) {
++    return;
++  }
++  bool Idle = false;
++  if (ProfWrittenMs.compare_exchange_strong(Last, Now) && ProfWriting.compare_exchange_strong(Idle, true)) {
++    WriteProfFile();
++    ProfWriting.store(false);
++  }
++}
++void NoteMiss(uint64_t Addr, uint64_t Kind) {
++  if (Prof && (++ProfTick & 0xfffff) == 0) {
++    ProfMaybeWrite(false);
++  }
++  if (!Stats) {
++    return;
++  }
++  if ((++NoteCount & 0xffff) == 0) {
++    uint64_t Ticks, Freq;  // ms from the generic timer (no kernel32 here)
++    asm volatile("mrs %0, cntvct_el0" : "=r"(Ticks));
++    asm volatile("mrs %0, cntfrq_el0" : "=r"(Freq));
++    const uint64_t Now = Freq ? Ticks / (Freq / 1000 ? Freq / 1000 : 1) : 0;
++    uint64_t Last = LastReportMs.load();
++    if (Now - Last >= 10000 && LastReportMs.compare_exchange_strong(Last, Now)) {
++      Report();
++    }
++  }
++  const uint64_t Key = Addr | Kind << 62;
++  for (unsigned i = 0, h = (unsigned)((Key * 0x9E3779B97F4A7C15ull) >> 55); i < 16; ++i, h = (h + 1) % MissSlots) {
++    uint64_t Cur = Misses[h].Addr.load(std::memory_order_relaxed);
++    if (Cur == 0 && Misses[h].Addr.compare_exchange_strong(Cur, Key)) {
++      Cur = Key;
++    }
++    if (Cur == Key) {
++      Misses[h].Count.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++  }
++}
++
++// ---- direct calls from units to native (ARM64EC) code ----
++// The JIT's way (Dispatcher LoopTop -> ExitFunctionEC) with two changes so the unit frames on the emulator stack survive:
++// the CPU area's EmulatorStackBase is lowered to this frame for the call (a callback into x64 code enters the dispatcher, which
++// resets SP to that base, below us), and a record {guest return address, rsp after the return, label 1, previous} in this frame
++// becomes CpuStateFrame::AotPending, so the native function's return (entry thunk -> dispatch_ret -> DispatcherLoopTopEnterEC,
++// which checks the record when no call-ret entry matches) lands at label 1 with the x64 registers in the ARM64EC mapping and
++// SP = this frame. (A call-ret entry is not used: a JIT `ret` in a callback pops whatever is on top.) The real return address stays on the guest stack, so Windows unwinding sees
++// ordinary x64 frames. x0 = CPUState, x1 = native target, x2 = its entry thunk (entry thunks are shared per signature and
++// call the function in x9, with the x64 stack pointer after the return address pop in x4, as ExitFunctionEC passes them). Needs (rsp + 8) 16-aligned.
++using FEXCore::Core::CPUState;
++// The frame of a pending native call or nested run was overwritten before its return came back (its saved CPUState pointer
++// at sp + 168 no longer matches): its host registers and return address are gone. Logged, then the process ends.
++extern "C" void AotFrameClobbered(CPUState* S, uint64_t Record, uint64_t Seen) {
++  const auto* R = reinterpret_cast<const uint64_t*>(Record);
++  Log("AOT: FRAME CLOBBERED: record %#llx {rip %#llx rsp %#llx label %#llx prev %#llx}, saved state %#llx, guest rsp %#llx",
++      (unsigned long long)Record, (unsigned long long)R[0], (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[3],
++      (unsigned long long)Seen, (unsigned long long)S->gregs[4]);
++  Report();
++  NtTerminateProcess(NtCurrentProcess(), 0xAE);
++}
++// Read by the asm through a data symbol (ARM64EC renames function symbols: a direct reference would reach the x64 entry thunk).
++extern "C" void (*SekAotClobberFn)(CPUState*, uint64_t, uint64_t);
++void (*SekAotClobberFn)(CPUState*, uint64_t, uint64_t) = &AotFrameClobbered;
++
++// Nested JIT runs (x3 != 0, a unit's call that no unit and no native code covers) use the same frame and record: x3 = the
++// dispatcher's NestedEnterAddress, entered with x0 = the frame, x1 = the return address, x2 = label 1. It pushes the call-ret entry
++// {return address, label 1}, so the callee's JIT `ret` comes straight back; a return that misses the call-ret stack is caught by
++// the loop-top check (rip and rsp). At label 1 a return to the same address at another rsp (a deeper frame whose call-ret entry
++// was lost) is not ours: it goes back to the dispatcher loop and the record stays.
++__attribute__((naked, noinline)) void CallAotAsm(CPUState* /*x0*/, uint64_t /*x1*/, uint64_t /*x2*/, uint64_t /*x3*/) {
++  asm volatile(R"(
++  stp x29, x30, [sp, #-208]!
++  stp x19, x20, [sp, #16]
++  stp x21, x22, [sp, #32]
++  stp x23, x24, [sp, #48]
++  stp x25, x26, [sp, #64]
++  stp x27, x28, [sp, #80]
++  stp d8, d9, [sp, #96]
++  stp d10, d11, [sp, #112]
++  stp d12, d13, [sp, #128]
++  stp d14, d15, [sp, #144]
++  ldr x9, [x18, #0x1788]
++  ldr x10, [x9, #8]
++  stp x10, x0, [sp, #160]
++  mov x10, sp
++  str x10, [x9, #8]
++  ldr x10, [x0, %[g4]]
++  ldr x12, [x10]
++  add x11, x10, #8
++  adr x13, 1f
++  stp x12, x11, [sp, #176]
++  ldr x14, [x0, %[pending]]
++  stp x13, x14, [sp, #192]
++  add x15, sp, #176
++  str x15, [x0, %[pending]]
++  cbnz x3, 2f
++  strb wzr, [x9]
++  mov sp, x11
++  mov x30, x12
++  mov x16, x2
++  mov x17, x1
++  mov x9, x0
++  add x10, x9, %[xmm]
++  ld1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x10], #64
++  ld1 {v4.2d, v5.2d, v6.2d, v7.2d}, [x10], #64
++  ld1 {v8.2d, v9.2d, v10.2d, v11.2d}, [x10], #64
++  ld1 {v12.2d, v13.2d, v14.2d, v15.2d}, [x10]
++  ldp x8, x0, [x9, %[g0]]
++  ldp x1, x27, [x9, %[g2]]
++  ldr x29, [x9, %[g5]]
++  ldp x25, x26, [x9, %[g6]]
++  ldp x2, x3, [x9, %[g8]]
++  ldp x4, x5, [x9, %[g10]]
++  ldp x19, x20, [x9, %[g12]]
++  ldp x21, x22, [x9, %[g14]]
++  mrs x10, fpcr
++  tst x10, #6
++  b.eq 5f
++  and x10, x10, #~6
++  msr fpcr, x10
++5:
++  mov x9, x17
++  mov x4, sp
++  br x16
++2:
++  mov x1, x12
++  mov x2, x13
++  br x3
++1:
++  ldr x10, [x28, %[pending]]
++  ldp x11, x12, [x10]
++  cmp x23, x12
++  b.ne 3f
++  sub sp, x10, #176
++  ldr x13, [sp, #168]
++  cmp x13, x28
++  b.ne 4f
++  str x11, [x28, %[rip]]
++  stp x8, x0, [x28, %[g0]]
++  stp x1, x27, [x28, %[g2]]
++  stp x23, x29, [x28, %[g4]]
++  stp x25, x26, [x28, %[g6]]
++  stp x2, x3, [x28, %[g8]]
++  stp x4, x5, [x28, %[g10]]
++  stp x19, x20, [x28, %[g12]]
++  stp x21, x22, [x28, %[g14]]
++  str x17, [x28, %[callret]]
++  ldr x10, [sp, #200]
++  str x10, [x28, %[pending]]
++  add x10, x28, %[xmm]
++  st1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x10], #64
++  st1 {v4.2d, v5.2d, v6.2d, v7.2d}, [x10], #64
++  st1 {v8.2d, v9.2d, v10.2d, v11.2d}, [x10], #64
++  st1 {v12.2d, v13.2d, v14.2d, v15.2d}, [x10]
++  ldr x9, [x18, #0x1788]
++  ldr x10, [sp, #160]
++  str x10, [x9, #8]
++  ldp x19, x20, [sp, #16]
++  ldp x21, x22, [sp, #32]
++  ldp x23, x24, [sp, #48]
++  ldp x25, x26, [sp, #64]
++  ldp x27, x28, [sp, #80]
++  ldp d8, d9, [sp, #96]
++  ldp d10, d11, [sp, #112]
++  ldp d12, d13, [sp, #128]
++  ldp d14, d15, [sp, #144]
++  ldp x29, x30, [sp], #208
++  ret
++3:
++  str x11, [x28, %[rip]]
++  ldr x16, [x28, %[looptop]]
++  br x16
++4:
++  mov x0, x28
++  mov x1, x10
++  mov x2, x13
++  adrp x16, SekAotClobberFn
++  ldr x16, [x16, :lo12:SekAotClobberFn]
++  blr x16
++  brk #0
++  )" ::[callret] "i"(offsetof(CPUState, callret_sp)), [rip] "i"(offsetof(CPUState, rip)),
++               [g0] "i"(offsetof(CPUState, gregs) + 0 * 8), [g2] "i"(offsetof(CPUState, gregs) + 2 * 8), [g4] "i"(offsetof(CPUState, gregs) + 4 * 8),
++               [g5] "i"(offsetof(CPUState, gregs) + 5 * 8), [g6] "i"(offsetof(CPUState, gregs) + 6 * 8), [g8] "i"(offsetof(CPUState, gregs) + 8 * 8),
++               [g10] "i"(offsetof(CPUState, gregs) + 10 * 8), [g12] "i"(offsetof(CPUState, gregs) + 12 * 8),
++               [g14] "i"(offsetof(CPUState, gregs) + 14 * 8), [xmm] "i"(offsetof(CPUState, xmm.sse.data)),
++               [pending] "i"(offsetof(FEXCore::Core::CpuStateFrame, AotPending)),
++               [looptop] "i"(offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop))
++               : "memory");
++}
++void CallNativeAsm(CPUState* S, uint64_t Target, uint64_t Thunk) {
++  CallAotAsm(S, Target, Thunk, 0);
++}
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, State) == 0);
++
++std::atomic<uint64_t> StatNative {}, StatNativeFfs {}, StatNativeMisaligned {}, StatNativeEcReturn {}, StatNested {}, StatNestedLowStack {};
++std::atomic<uint64_t> StatStale {};
++
++// A pending native call (CpuStateFrame::AotPending, made by CallNativeAsm) whose call site the guest stack has already left is
++// stale: the native function did not come back through its label (the EC entry could not match its return, or it switched
++// stacks). Its record and the lowered EmulatorStackBase would stay behind, and every later callback entry would start lower, until
++// the emulator stack runs out (2026-12-12: the game exited ~30 s after the title). A record is live only while the guest runs
++// below its call site (callbacks run on the guest stack below the native function's frame), so a record whose call-time rsp is
++// below the current rsp is popped and the stack base it saved comes back; the code that made it carries on in the JIT, as after
++// any other unmatched return. Records hold {return rip, rsp after the return, label, previous} at CallNativeAsm's sp + 176, the
++// saved EmulatorStackBase at sp + 160.
++constexpr unsigned StaleSlots = 64;
++struct StaleSlot {
++  std::atomic<uint64_t> Rip, Count;
++} StaleSites[StaleSlots];
++void PruneStale(CPUState* S) {
++  auto* Frame = reinterpret_cast<FEXCore::Core::CpuStateFrame*>(S);
++  uint64_t R = Frame->AotPending, Base = 0;
++  unsigned N = 0;
++  while (R) {
++    const auto* Rec = reinterpret_cast<const uint64_t*>(R);
++    // Live while the guest runs at or below the call site: a tail jump at the call's own depth (rsp == call-time rsp, the
++    // callee's frame already popped) has not returned yet. Stale once rsp is above it (the return popped the address).
++    if (Rec[1] - 8 >= S->gregs[4]) {
++      break;
++    }
++    Base = *reinterpret_cast<const uint64_t*>(R - 16);
++    const uint64_t Rip = Rec[0];
++    for (unsigned i = 0, h = (Rip >> 2) % StaleSlots; i < StaleSlots; ++i, h = (h + 1) % StaleSlots) {
++      uint64_t Cur = StaleSites[h].Rip.load(std::memory_order_relaxed);
++      if (Cur == Rip || (Cur == 0 && StaleSites[h].Rip.compare_exchange_strong(Cur, Rip))) {
++        StaleSites[h].Count.fetch_add(1, std::memory_order_relaxed);
++        break;
++      }
++      if (Cur == Rip) {
++        StaleSites[h].Count.fetch_add(1, std::memory_order_relaxed);
++        break;
++      }
++    }
++    R = Rec[3];
++    ++N;
++  }
++  if (N) {
++    Frame->AotPending = R;
++    auto* CpuArea = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(NtCurrentTeb()) + 0x1788);  // ChpeV2CpuAreaInfo
++    *reinterpret_cast<uint64_t*>(CpuArea + 8) = Base;                                                    // EmulatorStackBase
++    StatStale += N;
++  }
++}
++bool NativeCalls = true;  // SEK_AOT_NATIVE=0 turns the direct native calls off (units unwind to the JIT instead)
++
++bool IsEc(uint64_t A) {
++  auto* Peb = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(NtCurrentTeb()) + 0x60);  // TEB->PEB
++  auto* Bitmap = *reinterpret_cast<const uint64_t* const*>(Peb + 0x368);
++  return (Bitmap[A >> 18] >> ((A >> 12) & 63)) & 1;
++}
++
++// The x64 fast-forward sequence an ARM64EC export starts with (mov rax,rsp; mov [rax+20h],rbx; push rbp; pop rbp; jmp native):
++// a call through it goes straight to the native code unless it was patched.
++// An export forwarded to another DLL ends in `jmp [rip+disp32]` instead (Wine's kernel32 -> kernelbase).
++uint64_t ThroughFfs(uint64_t A) {
++  static const uint8_t Ffs[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5D};
++  if (memcmp(reinterpret_cast<const void*>(A), Ffs, sizeof(Ffs))) {
++    return 0;
++  }
++  const auto* B = reinterpret_cast<const uint8_t*>(A + sizeof(Ffs));
++  int32_t Rel;
++  if (B[0] == 0xE9) {
++    memcpy(&Rel, B + 1, 4);
++    return A + 14 + Rel;
++  }
++  if (B[0] == 0xFF && B[1] == 0x25) {
++    memcpy(&Rel, B + 2, 4);
++    return *reinterpret_cast<const uint64_t*>(A + 15 + Rel);
++  }
++  return 0;
++}
++
++// Calls the native code at Target (an x64 call or jump to it: the return address is on the guest stack) and returns with the
++// state after its return (rip = the return address). False when it cannot (not native code, misaligned stack).
++std::atomic<uint64_t> StatRetOnly {}, StatForwarders {};
++
++// A call or jump to code that is only `ret` / `ret imm16` (MSVC's Control Flow Guard no-op check, empty stubs): done here.
++bool TryRetOnly(CPUState* S, uint64_t Target) {
++  const auto* B = reinterpret_cast<const uint8_t*>(Target);
++  uint64_t Pop;
++  if (B[0] == 0xC3) {
++    Pop = 0;
++  } else if (B[0] == 0xC2) {
++    Pop = B[1] | uint64_t(B[2]) << 8;
++  } else {
++    return false;
++  }
++  const uint64_t Rsp = S->gregs[4];
++  S->rip = *reinterpret_cast<const uint64_t*>(Rsp);
++  S->gregs[4] = Rsp + 8 + Pop;
++  STAT(StatRetOnly);
++  return true;
++}
++
++// Per-address caches in front of the dispatch helpers (2026-12-12: ~6 M unit dispatches and ~2.7 M native calls per second at
++// the standard view, each paying a binary search over 319 k units plus a hash probe, or the walk through forwarders and the
++// fast-forward sequence). Key = guest address, value = the unit (UnitSlots, below) or the native target (NativeCache; 1 = not native).
++// A reader checks the key again after reading the value; a writer clears the key first. Cleared whenever an address goes bad.
++// The reader's acquire loads are ldapr (RCpc), not the ldar (RCsc) the compiler emits for this target: an ldar waits until every
++// earlier stlr has drained, and the units (full TSO) store with stlr right up to the call (2026-12-12 profile: ~45 % of Usable's
++// samples sat on the instruction after its ldar).
++constexpr uint64_t AddrCacheSlots = 1 << 16;
++struct AddrSlot {
++  std::atomic<uint64_t> Key, Val;
++};
++AddrSlot NativeCache[AddrCacheSlots];
++inline AddrSlot& CacheSlot(AddrSlot* C, uint64_t K) {
++  return C[(K * 0x9E3779B97F4A7C15ull) >> 48];
++}
++inline uint64_t LoadAcquirePc(const std::atomic<uint64_t>& A) {
++  uint64_t V;
++  asm volatile(".arch_extension rcpc\n ldapr %0, [%1]" : "=r"(V) : "r"(&A) : "memory");
++  return V;
++}
++inline uint64_t CacheGet(AddrSlot* C, uint64_t K) {
++  AddrSlot& E = CacheSlot(C, K);
++  if (LoadAcquirePc(E.Key) != K) {
++    return 0;
++  }
++  const uint64_t V = LoadAcquirePc(E.Val);
++  return E.Key.load(std::memory_order_relaxed) == K ? V : 0;
++}
++// The unit cache: one word per slot, (rva + 1) << 32 | (unit index + 1), with NoUnit for "no usable unit here". A single
++// relaxed load reads key and value together, so it needs no ordering at all (the unit table never changes), and the table is
++// half the size (512 KiB).
++constexpr uint32_t NoUnit = 0xFFFFFFFFu;
++std::atomic<uint64_t> UnitSlots[AddrCacheSlots];
++inline void CachePut(AddrSlot* C, uint64_t K, uint64_t V) {
++  AddrSlot& E = CacheSlot(C, K);
++  E.Key.store(0, std::memory_order_relaxed);
++  E.Val.store(V, std::memory_order_release);
++  E.Key.store(K, std::memory_order_release);
++}
++
++void TryCallNativeResolve(uint64_t& Target);
++bool TryCallNativeAt(CPUState* S, uint64_t Target);
++
++// N2 (our notes, "N2 design"): leaf natives served here without the native-call boundary. 37 % of the units' native
++// calls (2026-12-12, ~38 k per frame) go to functions of a few instructions: Wine's RtlEnter/LeaveCriticalSection (uncontended),
++// TlsGetValue, Get/SetLastError. Their targets are found by export name (never by address) on the first native-call cache fill
++// after kernelbase is loaded and cached as small ids (2..15: no code address is that small; 1 = not native). Anything but the
++// fast path (contention, a waiter to wake, an expansion TLS slot) falls through to the real call. A self-test against Wine's own
++// functions runs first; if it fails, leaves stay off (logged). SEK_AOT_LEAF=0 turns them off.
++// Semantics are Wine's (LockCount -1 = free, 0 = held, n = n waiters or recursions), not Windows' bit-coded LockCount.
++extern "C" DWORD WINAPI RtlGetLastWin32Error(void);
++extern "C" void WINAPI RtlSetLastWin32Error(DWORD);
++enum : uint64_t {
++  LeafEnterCs = 2,
++  LeafLeaveCs,
++  LeafTlsGetValue,
++  LeafGetLastError,
++  LeafRtlGetLastError,
++  LeafSetLastError,
++  LeafRtlSetLastError,
++  LeafEnd
++};
++static_assert(LeafEnd <= 16, "leaf ids must stay below any code address");
++bool Leaves = false;  // N2 failed at the bench (2026-12-12: -0.6 fps): SEK_AOT_LEAF=1 turns the leaves on
++std::atomic<int> LeafState {};  // 0 not set up yet, 1 being set up, 2 on, 3 off
++uint64_t LeafAddr[16];
++std::atomic<uint64_t> StatLeaf[16], StatLeafSlow {};
++struct ThreadStat {
++  std::atomic<uint64_t> Tid, Dispatch, Tail, Native, Leaf;
++};
++constexpr unsigned ThreadSlots = 256;
++ThreadStat TStat[ThreadSlots];
++ThreadStat* MyThreadStat();
++// Per-thread counters only with SEK_AOT_TSTAT=1 (and the log): the probe on every dispatch and native call costs float_mix
++// 270 -> 455 ms with the log on (2026-12-13), which would make log-on bench runs incomparable with earlier ones.
++bool ThreadStats {};
++#define TSTAT(F)                            \
++  do {                                      \
++    if (Stats && ThreadStats) {             \
++      if (auto* T_ = MyThreadStat()) {      \
++        T_->F.fetch_add(1, std::memory_order_relaxed); \
++      }                                     \
++    }                                       \
++  } while (0)
++
++struct CritSec {  // RTL_CRITICAL_SECTION, same layout for x64 and ARM64EC
++  void* DebugInfo;
++  int32_t LockCount;
++  int32_t RecursionCount;
++  uint64_t OwningThread;
++  void* LockSemaphore;
++  uint64_t SpinCount;
++};
++static_assert(offsetof(CritSec, LockCount) == 8 && offsetof(CritSec, RecursionCount) == 12 && offsetof(CritSec, OwningThread) == 16,
++              "RTL_CRITICAL_SECTION layout");
++constexpr uint64_t TebTid = 0x48, TebLastError = 0x68, TebTlsSlots = 0x1480;  // TEB64: ClientId.UniqueThread, LastErrorValue, TlsSlots[64]
++inline uint8_t* TebPtr() {
++  return reinterpret_cast<uint8_t*>(NtCurrentTeb());
++}
++inline uint64_t CurrentTid() {
++  return *reinterpret_cast<const uint32_t*>(TebPtr() + TebTid);  // Wine: OwningThread = ULongToHandle(GetCurrentThreadId())
++}
++// = Wine's RtlTryEnterCriticalSection: nothing is written when it fails.
++bool LeafEnter(CritSec* C) {
++  const uint64_t Tid = CurrentTid();
++  int32_t Free = -1;
++  if (__atomic_compare_exchange_n(&C->LockCount, &Free, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++    C->OwningThread = Tid;
++    C->RecursionCount = 1;
++    return true;
++  }
++  if (__atomic_load_n(&C->OwningThread, __ATOMIC_RELAXED) == Tid) {
++    __atomic_add_fetch(&C->LockCount, 1, __ATOMIC_SEQ_CST);
++    C->RecursionCount++;
++    return true;
++  }
++  return false;
++}
++// Wine's order: RecursionCount and OwningThread are cleared before the release; a waiter (LockCount > 0 after us) needs the wake,
++// which is not exported: put the fields back and let the real call do it all.
++bool LeafLeave(CritSec* C) {
++  const int32_t Rec = C->RecursionCount;
++  if (Rec >= 2) {
++    C->RecursionCount = Rec - 1;
++    __atomic_sub_fetch(&C->LockCount, 1, __ATOMIC_SEQ_CST);
++    return true;
++  }
++  if (Rec != 1) {
++    return false;
++  }
++  const uint64_t Owner = C->OwningThread;
++  C->RecursionCount = 0;
++  C->OwningThread = 0;
++  int32_t Held = 0;
++  if (__atomic_compare_exchange_n(&C->LockCount, &Held, -1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++    return true;
++  }
++  C->OwningThread = Owner;
++  C->RecursionCount = 1;
++  return false;
++}
++// Runs leaf Id for the x64 call in S (rcx = first argument, the return address on the guest stack). False: make the real call.
++bool Leaf(CPUState* S, uint64_t Id) {
++  const uint64_t Rsp = S->gregs[4];
++  const uint64_t Ret = *reinterpret_cast<const uint64_t*>(Rsp);
++  if (Ret - ImageBase >= ImageSize && IsEc(Ret)) {
++    return false;  // a native return address: the real path refuses it too
++  }
++  uint8_t* Teb = TebPtr();
++  switch (Id) {
++  case LeafEnterCs:
++    if (!LeafEnter(reinterpret_cast<CritSec*>(S->gregs[1]))) {
++      return false;
++    }
++    S->gregs[0] = 0;
++    break;
++  case LeafLeaveCs:
++    if (!LeafLeave(reinterpret_cast<CritSec*>(S->gregs[1]))) {
++      return false;
++    }
++    S->gregs[0] = 0;
++    break;
++  case LeafTlsGetValue: {
++    const uint32_t Index = static_cast<uint32_t>(S->gregs[1]);
++    if (Index >= 64) {
++      return false;  // expansion slots: the real call
++    }
++    *reinterpret_cast<uint32_t*>(Teb + TebLastError) = 0;  // kernelbase's TlsGetValue sets ERROR_SUCCESS first
++    S->gregs[0] = reinterpret_cast<const uint64_t*>(Teb + TebTlsSlots)[Index];
++    break;
++  }
++  case LeafGetLastError:
++  case LeafRtlGetLastError:
++    S->gregs[0] = *reinterpret_cast<const uint32_t*>(Teb + TebLastError);
++    break;
++  case LeafSetLastError:
++  case LeafRtlSetLastError:
++    *reinterpret_cast<uint32_t*>(Teb + TebLastError) = static_cast<uint32_t>(S->gregs[1]);
++    break;
++  default:
++    return false;
++  }
++  S->rip = Ret;
++  S->gregs[4] = Rsp + 8;
++  STAT(StatLeaf[Id]);
++  TSTAT(Leaf);
++  return true;
++}
++// Our fast paths against Wine's own functions on a local section, and the TEB's LastErrorValue offset.
++bool LeafSelfTest() {
++  RTL_CRITICAL_SECTION Real;
++  RtlInitializeCriticalSection(&Real);
++  auto* C = reinterpret_cast<CritSec*>(&Real);
++  const uint64_t Tid = CurrentTid();
++  auto Is = [&](int32_t Lock, int32_t Rec, uint64_t Owner) {
++    return C->LockCount == Lock && C->RecursionCount == Rec && C->OwningThread == Owner;
++  };
++  bool Ok = Is(-1, 0, 0);
++  RtlEnterCriticalSection(&Real);
++  Ok = Ok && Is(0, 1, Tid);
++  Ok = Ok && LeafEnter(C) && Is(1, 2, Tid);  // our recursion on Wine's lock
++  RtlLeaveCriticalSection(&Real);
++  Ok = Ok && Is(0, 1, Tid);
++  Ok = Ok && LeafLeave(C) && Is(-1, 0, 0);  // our release
++  Ok = Ok && LeafEnter(C) && Is(0, 1, Tid);  // our acquire
++  RtlLeaveCriticalSection(&Real);
++  Ok = Ok && Is(-1, 0, 0);
++  RtlDeleteCriticalSection(&Real);
++  const DWORD Saved = RtlGetLastWin32Error();
++  RtlSetLastWin32Error(0x5EC1234);
++  Ok = Ok && *reinterpret_cast<const uint32_t*>(TebPtr() + TebLastError) == 0x5EC1234;
++  RtlSetLastWin32Error(Saved);
++  return Ok;
++}
++void SetupLeaves() {
++  int Expected = 0;
++  if (!LeafState.compare_exchange_strong(Expected, 1)) {
++    return;
++  }
++  const HMODULE Nt = GetModuleHandleW(L"ntdll.dll"), Kb = GetModuleHandleW(L"kernelbase.dll");
++  if (!Nt || !Kb) {
++    LeafState.store(0);  // kernelbase not loaded yet: again at a later cache fill
++    return;
++  }
++  const struct {
++    HMODULE M;
++    const char* Name;
++    uint64_t Id;
++  } Want[] = {{Nt, "RtlEnterCriticalSection", LeafEnterCs}, {Nt, "RtlLeaveCriticalSection", LeafLeaveCs},
++              {Kb, "TlsGetValue", LeafTlsGetValue},           {Kb, "GetLastError", LeafGetLastError},
++              {Nt, "RtlGetLastWin32Error", LeafRtlGetLastError}, {Kb, "SetLastError", LeafSetLastError},
++              {Nt, "RtlSetLastWin32Error", LeafRtlSetLastError}};
++  for (const auto& W : Want) {
++    uint64_t A = reinterpret_cast<uint64_t>(GetProcAddress(W.M, W.Name));
++    if (A) {
++      TryCallNativeResolve(A);
++    }
++    if (!A || !IsEc(A)) {
++      Log("AOT leaves off: %s not found as native code", W.Name);
++      LeafState.store(3);
++      return;
++    }
++    LeafAddr[W.Id] = A;
++  }
++  if (!LeafSelfTest()) {
++    Log("AOT leaves off: the self-test against Wine's critical section / TEB failed");
++    LeafState.store(3);
++    return;
++  }
++  Log("AOT leaves on: enter %#llx leave %#llx tls %#llx", (unsigned long long)LeafAddr[LeafEnterCs],
++      (unsigned long long)LeafAddr[LeafLeaveCs], (unsigned long long)LeafAddr[LeafTlsGetValue]);
++  LeafState.store(2, std::memory_order_release);
++}
++// The value to cache for native code at Target: its leaf id, else Target.
++uint64_t LeafIdFor(uint64_t Target) {
++  if (!Leaves) {
++    return Target;
++  }
++  if (LeafState.load(std::memory_order_acquire) == 0) {
++    SetupLeaves();
++  }
++  if (LeafState.load(std::memory_order_acquire) != 2) {
++    return Target;
++  }
++  for (uint64_t Id = LeafEnterCs; Id < LeafEnd; ++Id) {
++    if (LeafAddr[Id] == Target) {
++      return Id;
++    }
++  }
++  return Target;
++}
++bool TryCallNative(CPUState* S, uint64_t Target) {
++  if (!NativeCalls) {
++    return false;
++  }
++  const uint64_t Original = Target;
++  if (const uint64_t Known = CacheGet(NativeCache, Original)) {
++    if (Known == 1) {
++      return false;
++    }
++    if (Known < LeafEnd) {
++      if (Leaf(S, Known)) {
++        return true;
++      }
++      STAT(StatLeafSlow);
++      Target = LeafAddr[Known];
++    } else {
++      Target = Known;  // cached only when it was EC code: no second bitmap walk (TEB -> PEB -> bitmap) per call
++    }
++  } else {
++    TryCallNativeResolve(Target);
++    const bool Ec = IsEc(Target);
++    CachePut(NativeCache, Original, Ec ? LeafIdFor(Target) : 1);
++    if (!Ec) {
++      return false;
++    }
++  }
++  NoteMiss(Target, 0);  // SEK_AOT_LOG only: native targets in the hot-exit histogram (kind 0), and reports on time
++  return TryCallNativeAt(S, Target);
++}
++
++// Follows up to four steps of `jmp [rip+disp32]` forwarders (x64 export stubs) and fast-forward sequences to native code.
++void TryCallNativeResolve(uint64_t& Target) {
++  for (int i = 0; i < 4 && !IsEc(Target); ++i) {
++    const auto* B = reinterpret_cast<const uint8_t*>(Target);
++    const int Pre = B[0] == 0x48 ? 1 : 0;
++    if (B[Pre] == 0xFF && B[Pre + 1] == 0x25) {
++      int32_t Disp;
++      memcpy(&Disp, B + Pre + 2, 4);
++      Target = *reinterpret_cast<const uint64_t*>(Target + Pre + 6 + Disp);
++      STAT(StatForwarders);
++    } else if (const uint64_t T = ThroughFfs(Target)) {
++      Target = T;
++      STAT(StatNativeFfs);
++    } else {
++      break;
++    }
++  }
++}
++
++bool TryCallNativeAt(CPUState* S, uint64_t Target) {
++  // The return must come back through the dispatcher's EC entry: a native return address (a callback's tail jump to native code)
++  // would return straight to its native caller past this frame.
++  // (A return address inside the exe is x64 code: no bitmap walk for the usual case, a call from a unit.)
++  const uint64_t Ret = *reinterpret_cast<const uint64_t*>(S->gregs[4]);
++  if (Ret - ImageBase >= ImageSize && IsEc(Ret)) {
++    ++StatNativeEcReturn;
++    return false;
++  }
++  if ((S->gregs[4] + 8) & 15) {
++    ++StatNativeMisaligned;
++    return false;
++  }
++  int32_t Off;
++  memcpy(&Off, reinterpret_cast<const void*>(Target - 4), 4);
++  if ((uint32_t)Off == 0xD63F0200u) {
++    return false;  // a return into an exit thunk, not a function
++  }
++  STAT(StatNative);
++  TSTAT(Native);
++  if (Trace) {
++    Log("native %#llx thunk %#llx rsp %#llx ret %#llx", (unsigned long long)Target, (unsigned long long)(Target + (Off & ~3)),
++        (unsigned long long)S->gregs[4], (unsigned long long)*reinterpret_cast<uint64_t*>(S->gregs[4]));
++  }
++  if (reinterpret_cast<FEXCore::Core::CpuStateFrame*>(S)->AotPending) {
++    PruneStale(S);
++  }
++  CallNativeAsm(S, Target, Target + (Off & ~3));
++  if (Trace) {
++    Log("  back: rip %#llx rax %#llx rsp %#llx", (unsigned long long)S->rip, (unsigned long long)S->gregs[0], (unsigned long long)S->gregs[4]);
++  }
++  return true;
++}
++
++// A unit's call to guest code that no unit and no native code covers: run it on the JIT, nested, until it returns to the
++// address on top of the guest stack (RECOMP_ABI.md: bbr_dispatch runs a miss "until the guest returns"). Without it the unit chain
++// unwinds to the dispatcher and every level comes back through a resume stub (2026-12-12: ~2 resumes per miss, 631 M in 3 min).
++// SEK_AOT_NESTED=1 turns it on. Falls back to the unwind when less than 512 KB of emulator stack is left.
++bool NestedRuns = false;  // opt-in (SEK_AOT_NESTED=1): no gain measured yet, and it crashed with leaf targets that had no unit
++bool TryNested(CPUState* S) {
++  if (!NestedRuns || !FEXCore::Aot::NestedEnterAddress) {
++    return false;
++  }
++  auto* CpuArea = *reinterpret_cast<CHPE_V2_CPU_AREA_INFO**>(reinterpret_cast<uint8_t*>(NtCurrentTeb()) + 0x1788);
++  if (reinterpret_cast<uint64_t>(__builtin_frame_address(0)) - CpuArea->EmulatorStackLimit < (512u << 10)) {
++    STAT(StatNestedLowStack);
++    return false;
++  }
++  if (reinterpret_cast<FEXCore::Core::CpuStateFrame*>(S)->AotPending) {
++    PruneStale(S);
++  }
++  STAT(StatNested);
++  if (!Stats) {
++    CallAotAsm(S, 0, 0, FEXCore::Aot::NestedEnterAddress);
++    return true;
++  }
++  // With SEK_AOT_LOG: the callee must come back with the Windows x64 callee-saved registers (rbx rbp rsi rdi r12-r15) and rsp as
++  // they were; the unit keeps rbx, rbp, r12-r15 in its own registers across the call.
++  static constexpr int Saved[] = {3, 5, 6, 7, 12, 13, 14, 15};
++  uint64_t Before[8];
++  for (int i = 0; i < 8; ++i) {
++    Before[i] = S->gregs[Saved[i]];
++  }
++  const uint64_t Target = S->rip, Rsp = S->gregs[4], Ret = *reinterpret_cast<const uint64_t*>(Rsp);
++  CallAotAsm(S, 0, 0, FEXCore::Aot::NestedEnterAddress);
++  unsigned Diff = 0;
++  for (int i = 0; i < 8; ++i) {
++    Diff |= (Before[i] != S->gregs[Saved[i]]) << i;
++  }
++  if (Diff || S->gregs[4] != Rsp + 8 || S->rip != Ret) {
++    static std::atomic<uint64_t> Reported {};
++    if (++Reported <= 200) {
++      Log("AOT nested: target %#llx ret %#llx: changed%s%s%s%s%s%s%s%s%s%s (rsp %#llx -> %#llx, rip %#llx)", (unsigned long long)Target,
++          (unsigned long long)Ret, Diff & 1 ? " rbx" : "", Diff & 2 ? " rbp" : "", Diff & 4 ? " rsi" : "", Diff & 8 ? " rdi" : "",
++          Diff & 16 ? " r12" : "", Diff & 32 ? " r13" : "", Diff & 64 ? " r14" : "", Diff & 128 ? " r15" : "",
++          S->gregs[4] != Rsp + 8 ? " rsp" : "", S->rip != Ret ? " rip" : "", (unsigned long long)Rsp, (unsigned long long)S->gregs[4],
++          (unsigned long long)S->rip);
++    }
++  }
++  return true;
++}
++
++// ---- the helpers the units import (docs RECOMP_ABI.md "Helpers") ----
++using State = FEXCore::Core::CPUState;
++// A unit that may run for Rip: not switched off (dirty) and not left to the JIT (trap, failed resume).
++bool IsBad(uint64_t A);
++// No unit outside the exe image (DXVK, Wine, the native targets of every direct call: ~2.5 M/s at the standard view), and a
++// miss inside it is cached as 1, so neither pays the binary search over all units again (2026-12-12 profile: Usable's search
++// loop was a third of its samples). Which address has a usable unit only changes through MarkBad, which clears the cache.
++const Unit* Usable(uint64_t Rip) {
++  const uint64_t Rva = Rip - ImageBase;
++  if (Rva >= ImageSize) {
++    return nullptr;
++  }
++  std::atomic<uint64_t>& Slot = UnitSlots[(Rva * 0x9E3779B97F4A7C15ull) >> 48];
++  const uint64_t E = Slot.load(std::memory_order_relaxed);
++  if ((E >> 32) == Rva + 1) {
++    const uint32_t I = (uint32_t)E;
++    return I == NoUnit ? nullptr : &Units[I - 1];
++  }
++  const Unit* U = Find(Rva);
++  if (!U || (DirtyBytes && DirtyBytes[U - Units]) || IsBad(Rip)) {
++    Slot.store((Rva + 1) << 32 | NoUnit, std::memory_order_relaxed);
++    return nullptr;
++  }
++  Slot.store((Rva + 1) << 32 | (uint64_t)(U - Units + 1), std::memory_order_relaxed);
++  return U;
++}
++// N1b: per-thread counts (SEK_AOT_LOG only), to tell the main thread's share; keyed by the TEB tid, open addressing.
++ThreadStat* MyThreadStat() {
++  const uint64_t Tid = CurrentTid();
++  for (unsigned i = 0; i < ThreadSlots; ++i) {
++    auto& T = TStat[(Tid / 4 + i) % ThreadSlots];
++    uint64_t Have = T.Tid.load(std::memory_order_relaxed);
++    if (Have == Tid) {
++      return &T;
++    }
++    if (Have == 0 && T.Tid.compare_exchange_strong(Have, Tid)) {
++      return &T;
++    }
++    if (Have == Tid) {
++      return &T;
++    }
++  }
++  return nullptr;
++}
++std::atomic<uint64_t> StatDirtyEntry {};
++bool Census {};
++constexpr unsigned CensusSlots = 1u << 19;
++std::atomic<uint64_t> CensusKey[CensusSlots], CensusCount[CensusSlots];
++std::atomic<uint64_t> CensusFull {};
++void CensusNote(const State* S, uint64_t Target) {
++  const uint64_t Site = *reinterpret_cast<const uint64_t*>(S->gregs[4]) - ImageBase, Tgt = Target - ImageBase;
++  if (Site >= ImageSize || Tgt >= ImageSize) {
++    return;
++  }
++  const uint64_t Key = Site << 32 | Tgt;  // never 0: a site is a return address after a call
++  uint64_t H = Key * 0x9E3779B97F4A7C15ull;
++  for (unsigned i = 0; i < 64; ++i) {
++    const unsigned Slot = (unsigned)((H >> 40) + i) & (CensusSlots - 1);
++    uint64_t Have = CensusKey[Slot].load(std::memory_order_relaxed);
++    if (Have == 0 && CensusKey[Slot].compare_exchange_strong(Have, Key)) {
++      Have = Key;
++    }
++    if (Have == Key) {
++      CensusCount[Slot].fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++  }
++  ++CensusFull;
++}
++// Tail-jump sites (bbr_abi_flags bit 11, rebuild-tool BBR_TAIL_SITE=1): the body passes the indirect jmp's rva in x20 to
++// bbr_dispatch_tail_r. Keyed with bit 63 set, so a tail site never meets a call site with the same number (`call X; jmp [r]`).
++void CensusNoteTail(uint64_t SiteRva, uint64_t Target) {
++  const uint64_t Tgt = Target - ImageBase;
++  if (SiteRva >= ImageSize || Tgt >= ImageSize) {
++    return;
++  }
++  const uint64_t Key = 1ull << 63 | SiteRva << 32 | Tgt;
++  uint64_t H = Key * 0x9E3779B97F4A7C15ull;
++  for (unsigned i = 0; i < 64; ++i) {
++    const unsigned Slot = (unsigned)((H >> 40) + i) & (CensusSlots - 1);
++    uint64_t Have = CensusKey[Slot].load(std::memory_order_relaxed);
++    if (Have == 0 && CensusKey[Slot].compare_exchange_strong(Have, Key)) {
++      Have = Key;
++    }
++    if (Have == Key) {
++      CensusCount[Slot].fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++  }
++  ++CensusFull;
++}
++void CensusDump() {
++  uint64_t N = 0;
++  for (unsigned i = 0; i < CensusSlots; ++i) {
++    N += CensusKey[i].load() != 0;
++  }
++  Log("CENSUS # image_base %#llx dispatch_guard_hash none pairs %llu full %llu", (unsigned long long)ImageBase, (unsigned long long)N,
++      (unsigned long long)CensusFull.load());
++  for (unsigned i = 0; i < CensusSlots; ++i) {
++    if (const uint64_t K = CensusKey[i].load()) {
++      Log("CENSUS %s\t0\t0\t%llx\t%llx\t%llu", K >> 63 ? "T" : "P", (unsigned long long)((K >> 32) & 0x7fffffffu),
++          (unsigned long long)(K & 0xffffffffu), (unsigned long long)CensusCount[i].load());
++    }
++  }
++  Log("CENSUS end");
++}
++void bbr_dispatch(State* S, uint64_t Target) {
++  if (const Unit* U = Usable(Target)) {
++    STAT(StatDispatchHit);
++    TSTAT(Dispatch);
++    if (EntryDisp) {
++      EntryDisp[U - Units].fetch_add(1, std::memory_order_relaxed);
++    }
++    if (Census) {
++      CensusNote(S, Target);
++    }
++    CallUnit(S, U->fn);
++    return;
++  }
++  if (NativeCalls && TryRetOnly(S, Target)) {
++    return;
++  }
++  if (TryCallNative(S, Target)) {
++    return;
++  }
++  STAT(StatDispatchMiss);
++  NoteMiss(Target, 1);
++  TryNested(S);  // else rip == Target: the unit unwinds and the JIT runs it
++}
++void bbr_dispatch_tail(State* S) {
++  if (const Unit* U = Usable(S->rip)) {
++    STAT(StatTailHit);
++    TSTAT(Tail);
++    if (EntryDisp) {
++      EntryDisp[U - Units].fetch_add(1, std::memory_order_relaxed);
++    }
++    CallUnit(S, U->fn);
++    return;
++  }
++  if (NativeCalls && TryRetOnly(S, S->rip)) {
++    return;
++  }
++  if (TryCallNative(S, S->rip)) {
++    return;
++  }
++  STAT(StatTailMiss);
++  NoteMiss(S->rip, 2);
++}
++// SekRt.Tail with a census and a tail-site library: x1 = the jmp's rva (bbr_dispatch_tail_r passes x20 on).
++void bbr_dispatch_tail_census(State* S, uint64_t SiteRva) {
++  if (Usable(S->rip)) {
++    CensusNoteTail(SiteRva, S->rip);
++  }
++  bbr_dispatch_tail(S);
++}
++// A callee returned somewhere else than its return address (a miss unwinding, longjmp, an exception landing): run the unit
++// at rip from this frame if there is one (rebuild-tool jit_host.cpp Jit::unwound), else return and the callers unwind.
++// (No C++ thread_local in this DLL: its static TLS is not set up for the emulator's threads.)
++void bbr_unwound(State* S) {
++  if (const Unit* U = Usable(S->rip)) {
++    if (EntryDisp) {
++      EntryDisp[U - Units].fetch_add(1, std::memory_order_relaxed);
++    }
++    CallUnit(S, U->fn);
++  }
++}
++// With SEK_AOT_LOG: who enters dirty units, keyed by (unit vaddr, host return address = what the unit returns to, thread):
++// a demoted unit that keeps being entered shows here with its caller (a unit in the library, or JIT code / a stub outside it).
++constexpr unsigned DirtyHistSlots = 1 << 12;
++struct DirtyHistSlot {
++  std::atomic<uint64_t> Vaddr, Host, Tid, Count;
++};
++DirtyHistSlot DirtyHist[DirtyHistSlots];
++std::atomic<uint64_t> DirtyHistFull {};
++__attribute__((noinline)) void NoteDirtyEntry(uint64_t Vaddr, uint64_t Host, uint64_t GuestRet) {
++  const uint64_t Tid = CurrentTid();
++  const uint64_t K = Vaddr * 0x9E3779B97F4A7C15ull ^ Host * 0xC2B2AE3D27D4EB4Full ^ Tid;
++  for (unsigned i = 0, h = (unsigned)(K >> 52); i < 16; ++i, h = (h + 1) & (DirtyHistSlots - 1)) {
++    auto& E = DirtyHist[h];
++    uint64_t V = E.Vaddr.load(std::memory_order_relaxed);
++    if (V == 0) {
++      uint64_t Z = 0;
++      if (E.Vaddr.compare_exchange_strong(Z, Vaddr + 1)) {
++        E.Host.store(Host, std::memory_order_relaxed);
++        E.Tid.store(Tid << 32 | (GuestRet & 0xffffffffu), std::memory_order_relaxed);
++        V = Vaddr + 1;
++      } else {
++        V = Z;
++      }
++    }
++    if (V == Vaddr + 1 && E.Host.load(std::memory_order_relaxed) == Host && (E.Tid.load(std::memory_order_relaxed) >> 32) == Tid) {
++      E.Count.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++  }
++  DirtyHistFull.fetch_add(1, std::memory_order_relaxed);
++}
++void bbr_dirty_entry(State* S, uint64_t Vaddr) {
++  STAT(StatDirtyEntry);
++  if (Stats) {
++    NoteDirtyEntry(Vaddr, reinterpret_cast<uint64_t>(__builtin_return_address(0)), *reinterpret_cast<const uint64_t*>(S->gregs[4]));
++  }
++  S->rip = ImageBase + Vaddr;
++}
++void LeaveToJit(uint64_t Rip);
++void bbr_trap(State* S, uint64_t) {
++  // rip is the instruction (an op the lowering does not handle, or a guest trap): the JIT must execute it, so no stub may stay
++  // mapped there (the dispatcher would enter the unit again and loop).
++  if (++StatTraps <= 20 || Trace) {
++    Log("AOT: trap at %#llx: left to the JIT", (unsigned long long)S->rip);
++  }
++  LeaveToJit(S->rip);
++}
++void bbr_syscall(State*) {}
++struct CpuidPair {
++  uint64_t Lo, Hi;
++};
++CpuidPair bbr_cpuid(State*, uint64_t Leaf, uint64_t Subleaf) {
++  const auto R = Ctx->RunCPUIDFunction((uint32_t)Leaf, (uint32_t)Subleaf);
++  return {uint64_t(R.eax) | uint64_t(R.ebx) << 32, uint64_t(R.ecx) | uint64_t(R.edx) << 32};
++}
++uint64_t bbr_xgetbv(uint64_t Function) {
++  const auto R = Ctx->RunXCRFunction((uint32_t)Function);
++  return uint64_t(R.eax) | uint64_t(R.edx) << 32;
++}
++uint64_t bbr_rdtsc() {
++  uint64_t V;
++  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(V));
++  return V;
++}
++uint64_t bbr_processor_id() {
++  return 0;
++}
++// x86 MXCSR rounding (0 nearest, 1 down, 2 up, 3 zero) -> FPCR.RMode (0 nearest, 1 +inf, 2 -inf, 3 zero); FZ from FTZ/DAZ.
++uint64_t ReadFpcr() {
++  uint64_t V;
++  asm volatile("mrs %0, fpcr" : "=r"(V));
++  return V;
++}
++void WriteFpcr(uint64_t V) {
++  asm volatile("msr fpcr, %0" : : "r"(V));
++}
++uint64_t SwapRc(uint64_t Rc) {
++  return Rc == 1 ? 2 : Rc == 2 ? 1 : Rc;
++}
++void bbr_set_rounding(uint64_t Mode, uint64_t Mxcsr, uint64_t SetDaz) {
++  uint64_t F = ReadFpcr() & ~((3ull << 22) | (1ull << 24));
++  F |= SwapRc(Mode & 3) << 22;
++  if (SetDaz && (Mxcsr & ((1u << 15) | (1u << 6)))) {
++    F |= 1ull << 24;
++  }
++  WriteFpcr(F);
++}
++uint64_t bbr_get_rounding() {
++  return SwapRc((ReadFpcr() >> 22) & 3);
++}
++uint64_t bbr_push_rounding(uint64_t Mode) {
++  const uint64_t Old = ReadFpcr();
++  WriteFpcr((Old & ~(3ull << 22)) | SwapRc(Mode & 3) << 22);
++  return Old;
++}
++void bbr_pop_rounding(uint64_t Saved) {
++  WriteFpcr(Saved);
++}
++void* aot_memcpy(void* D, const void* S, size_t N) {
++  return memcpy(D, S, N);
++}
++void* aot_memset(void* D, int C, size_t N) {
++  return memset(D, C, N);
++}
++void* aot_memmove(void* D, const void* S, size_t N) {
++  return memmove(D, S, N);
++}
++double aot_sin(double X) {
++  return sin(X);
++}
++double aot_cos(double X) {
++  return cos(X);
++}
++double aot_tan(double X) {
++  return tan(X);
++}
++double aot_atan2(double Y, double X) {
++  return atan2(Y, X);
++}
++double aot_log2(double X) {
++  return log2(X);
++}
++double aot_exp2(double X) {
++  return exp2(X);
++}
++double aot_fmod(double X, double Y) {
++  return fmod(X, Y);
++}
++double aot_remainder(double X, double Y) {
++  return remainder(X, Y);
++}
++
++// ---- step 4: dispatch from register-convention bodies ----
++// Read by the asm through a data symbol (ARM64EC renames function symbols). Filled in Init when the library has bodies.
++struct SekRtT {
++  uint64_t ImageSize;                    // 0
++  std::atomic<uint64_t>* Slots;          // 8: UnitSlots
++  const int32_t* Ifn;                    // 16: bbr_unit_ifn, i32 PC-relative body per unit
++  uint64_t K;                            // 24: the slot hash multiplier
++  void (*Dispatch)(CPUState*, uint64_t); // 32: bbr_dispatch (slow path: units through their memory ABI, native calls, the JIT)
++  void (*Tail)(CPUState*);               // 40: bbr_dispatch_tail
++  void (*Unwound)(CPUState*);            // 48: bbr_unwound
++  uint64_t NativeFast;                   // 56: native calls straight from bbr_dispatch_r / _tail_r (SekNativeCall)
++  AddrSlot* NCache;                      // 64: NativeCache
++  void (*NativeCall)();                  // 72: SekNativeCall (ARM64EC renames function symbols: reached through data)
++  uint64_t IcFill;                       // 80: inline-cache slots are filled (needs LSE2: 16-byte single-copy atomic ldp / stp)
++};
++extern "C" SekRtT SekRt;
++SekRtT SekRt {0, UnitSlots, nullptr, 0x9E3779B97F4A7C15ull, nullptr, nullptr, nullptr, 0, NativeCache, nullptr, 0};
++static_assert(offsetof(SekRtT, Dispatch) == 32 && offsetof(SekRtT, Unwound) == 48 && offsetof(SekRtT, NativeFast) == 56 &&
++                offsetof(SekRtT, NCache) == 64 && offsetof(SekRtT, NativeCall) == 72 && offsetof(SekRtT, IcFill) == 80 && sizeof(AddrSlot) == 16,
++              "SekRt layout (asm)");
++std::atomic<uint64_t> StatRegSlow {};
++
++// Hit: rva = x23 - x21 in range, the unit slot holds (rva + 1, index + 1) -> br to the body (it returns to our caller). The slot
++// is only ever filled for usable units (not dirty, not bad), as for Usable. Miss: the memory protocol (store the guest set with
++// rip, call the C++ helper, load the set back). Only x16, x17, x24-x28 are used before the slow path.
++#define SEK_REG_HIT(SLOW)                    \
++  "adrp x16, SekRt\n"                         \
++  "add x16, x16, :lo12:SekRt\n"               \
++  "sub x17, x23, x21\n"                       \
++  "ldr x24, [x16]\n"                          \
++  "cmp x17, x24\n"                            \
++  "b.hs " SLOW "\n"                           \
++  "ldp x25, x26, [x16, #16]\n"                \
++  "mul x24, x17, x26\n"                       \
++  "lsr x24, x24, #48\n"                       \
++  "ldr x26, [x16, #8]\n"                      \
++  "ldr x26, [x26, x24, lsl #3]\n"             \
++  "add x27, x17, #1\n"                        \
++  "cmp x27, x26, lsr #32\n"                   \
++  "b.ne " SLOW "\n"                           \
++  "cmn w26, #1\n"                             \
++  "b.eq " SLOW "\n"                           \
++  "sub w26, w26, #1\n"                        \
++  "add x25, x25, x26, lsl #2\n"               \
++  "ldrsw x27, [x25]\n"                        \
++  "add x25, x25, x27\n"                       \
++  "br x25\n"
++// Inline-cache variant (bbr_abi_flags bit 10): the body passes its call site's slot in x20 (the rip argument, unused on entry),
++// 32 bytes {u64 guest target, u64 body, u32 rewrites, pad}, 16-aligned in the library's .bss; the site itself does
++// `ldp x16, x17, [slot]; cmp x16, x23; b.ne miss; blr x17` (one ldp: the pair must be read as one, since other threads rewrite the
++// slot). Same hit test as SEK_REG_HIT; on a unit hit the slot gets {x23, body} in one stp (single-copy atomic on a 16-aligned pair
++// with LSE2, so a racing reader sees the old pair or the new one, both valid), at most 8 times per slot, then the slot keeps its
++// last pair. Without LSE2 (SekRt.IcFill 0) slots are never filled: every site misses into the plain dispatch. Only clean units reach here (the unit slot is never filled for dirty or bad units), and a unit
++// demoted later has its body entry patched to its stub (DemoteUnit), so a cached body pointer stays safe. Natives and the JIT
++// never enter a slot.
++#define SEK_REG_HIT_IC(SLOW)                 \
++  "adrp x16, SekRt\n"                         \
++  "add x16, x16, :lo12:SekRt\n"               \
++  "sub x17, x23, x21\n"                       \
++  "ldr x26, [x16]\n"                          \
++  "cmp x17, x26\n"                            \
++  "b.hs " SLOW "\n"                           \
++  "ldp x25, x26, [x16, #16]\n"                \
++  "mul x27, x17, x26\n"                       \
++  "lsr x27, x27, #48\n"                       \
++  "ldr x26, [x16, #8]\n"                      \
++  "ldr x26, [x26, x27, lsl #3]\n"             \
++  "add x27, x17, #1\n"                        \
++  "cmp x27, x26, lsr #32\n"                   \
++  "b.ne " SLOW "\n"                           \
++  "cmn w26, #1\n"                             \
++  "b.eq " SLOW "\n"                           \
++  "sub w26, w26, #1\n"                        \
++  "add x25, x25, x26, lsl #2\n"               \
++  "ldrsw x27, [x25]\n"                        \
++  "add x25, x25, x27\n"                       \
++  "ldr x26, [x16, #80]\n"                     \
++  "cbz x26, 9f\n"                             \
++  "ldr w26, [x20, #16]\n"                     \
++  "cmp w26, #8\n"                             \
++  "b.hs 9f\n"                                 \
++  "add w26, w26, #1\n"                        \
++  "str w26, [x20, #16]\n"                     \
++  "stp x23, x25, [x20]\n"                     \
++  "9:\n"                                      \
++  "br x25\n"
++#define SEK_REG_STORE                         \
++  "stp x0, x1, [x22, %[g0]]\n"                \
++  "stp x2, x3, [x22, %[g2]]\n"                \
++  "stp x4, x5, [x22, %[g4]]\n"                \
++  "stp x6, x7, [x22, %[g6]]\n"                \
++  "stp x8, x9, [x22, %[g8]]\n"                \
++  "stp x10, x11, [x22, %[g10]]\n"             \
++  "stp x12, x13, [x22, %[g12]]\n"             \
++  "stp x14, x15, [x22, %[g14]]\n"             \
++  "add x16, x22, %[xmm]\n"                    \
++  "st1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x16], #64\n"     \
++  "st1 {v4.2d, v5.2d, v6.2d, v7.2d}, [x16], #64\n"     \
++  "st1 {v8.2d, v9.2d, v10.2d, v11.2d}, [x16], #64\n"   \
++  "st1 {v12.2d, v13.2d, v14.2d, v15.2d}, [x16]\n"
++// x21 and x22 are AAPCS64 callee-saved: still the image base and CPUState* after the C++ call.
++#define SEK_REG_LOAD                          \
++  "add x16, x22, %[xmm]\n"                    \
++  "ld1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x16], #64\n"     \
++  "ld1 {v4.2d, v5.2d, v6.2d, v7.2d}, [x16], #64\n"     \
++  "ld1 {v8.2d, v9.2d, v10.2d, v11.2d}, [x16], #64\n"   \
++  "ld1 {v12.2d, v13.2d, v14.2d, v15.2d}, [x16]\n"      \
++  "ldp x0, x1, [x22, %[g0]]\n"                \
++  "ldp x2, x3, [x22, %[g2]]\n"                \
++  "ldp x4, x5, [x22, %[g4]]\n"                \
++  "ldp x6, x7, [x22, %[g6]]\n"                \
++  "ldp x8, x9, [x22, %[g8]]\n"                \
++  "ldp x10, x11, [x22, %[g10]]\n"             \
++  "ldp x12, x13, [x22, %[g12]]\n"             \
++  "ldp x14, x15, [x22, %[g14]]\n"             \
++  "ldr x20, [x22, %[rip]]\n"
++#define SEK_REG_OPS                                                                                                           \
++  [rip] "i"(offsetof(CPUState, rip)), [g0] "i"(offsetof(CPUState, gregs) + 0 * 8), [g2] "i"(offsetof(CPUState, gregs) + 2 * 8), \
++    [g4] "i"(offsetof(CPUState, gregs) + 4 * 8), [g6] "i"(offsetof(CPUState, gregs) + 6 * 8),                                  \
++    [g8] "i"(offsetof(CPUState, gregs) + 8 * 8), [g10] "i"(offsetof(CPUState, gregs) + 10 * 8),                                \
++    [g12] "i"(offsetof(CPUState, gregs) + 12 * 8), [g14] "i"(offsetof(CPUState, gregs) + 14 * 8),                              \
++    [xmm] "i"(offsetof(CPUState, xmm.sse.data))
++
++// Native fast path (step 4): a target that NativeCache already knows as ARM64EC code is called from here, without the memory
++// protocol (store the guest set, C++ bbr_dispatch -> TryCallNative -> CallAotAsm loading it into the EC mapping, and back).
++// The checks are TryCallNative's and TryCallNativeAt's for the cached case, in the same order: not a ret-only target (TryRetOnly
++// runs first there), the return address inside the image, rsp + 8 16-aligned, not an exit-thunk return, and no pending native
++// call on this thread (PruneStale would have to run: the slow path does it). Anything else takes the slow path (SLOW).
++// x16, x17, x24-x27 only; on success: x26 = the native target, x27 = its entry thunk, x25 = the guest return address.
++#define SEK_REG_NATIVE(SLOW)                  \
++  "adrp x16, SekRt\n"                         \
++  "add x16, x16, :lo12:SekRt\n"               \
++  "ldr x24, [x16, #56]\n"                     \
++  "cbz x24, " SLOW "\n"                       \
++  "ldr x24, [x16, #64]\n"                     \
++  "ldr x25, [x16, #24]\n"                     \
++  "mul x25, x23, x25\n"                       \
++  "lsr x25, x25, #48\n"                       \
++  "add x24, x24, x25, lsl #4\n"               \
++  ".arch_extension rcpc\n"                    \
++  "ldapr x25, [x24]\n"                        \
++  "cmp x25, x23\n"                            \
++  "b.ne " SLOW "\n"                           \
++  "add x26, x24, #8\n"                        \
++  "ldapr x26, [x26]\n"                        \
++  "ldr x25, [x24]\n"                          \
++  "cmp x25, x23\n"                            \
++  "b.ne " SLOW "\n"                           \
++  "cmp x26, #0x10000\n"                       \
++  "b.lo " SLOW "\n"                           \
++  "ldrb w25, [x23]\n"                         \
++  "cmp w25, #0xc3\n"                          \
++  "b.eq " SLOW "\n"                           \
++  "cmp w25, #0xc2\n"                          \
++  "b.eq " SLOW "\n"                           \
++  "ldr x25, [x4]\n"                           \
++  "sub x27, x25, x21\n"                       \
++  "ldr x24, [x16]\n"                          \
++  "cmp x27, x24\n"                            \
++  "b.hs " SLOW "\n"                           \
++  "add x27, x4, #8\n"                         \
++  "tst x27, #15\n"                            \
++  "b.ne " SLOW "\n"                           \
++  "ldur w27, [x26, #-4]\n"                    \
++  "mov w24, #0x0200\n"                        \
++  "movk w24, #0xd63f, lsl #16\n"              \
++  "cmp w27, w24\n"                            \
++  "b.eq " SLOW "\n"                           \
++  "ldr x24, [x22, %[pending]]\n"              \
++  "cbnz x24, " SLOW "\n"                      \
++  "sxtw x27, w27\n"                           \
++  "and x27, x27, #~3\n"                       \
++  "add x27, x26, x27\n"                       \
++  "ldr x24, [x16, #72]\n"                     \
++  "br x24\n"
++#define SEK_NATIVE_OPS                                                                                                       \
++  [pending] "i"(offsetof(FEXCore::Core::CpuStateFrame, AotPending))
++
++// The call itself, CallAotAsm's protocol (same frame layout: saved EmulatorStackBase at sp + 160, the CPUState at sp + 168, the
++// record {return rip, rsp after the return, label, previous} at sp + 176, so PruneStale and the clobber check work unchanged),
++// with the guest set moved between the register convention (rax..r15 = x0..x15) and the EC mapping by register moves instead of
++// a CPUState round trip. Entered by `b` from bbr_dispatch_r / _tail_r with x30 = where the body continues (a call: the body; a
++// tail jump: the body's caller), x21 = image base, x22 = CPUState. Returns with the guest set in x0-x15 / v0-v15, x20 = rip.
++__attribute__((naked, noinline, used)) void SekNativeCall() {
++  asm volatile(R"(
++  stp x29, x30, [sp, #-208]!
++  stp x21, x22, [sp, #32]
++  ldr x16, [x18, #0x1788]
++  ldr x17, [x16, #8]
++  stp x17, x22, [sp, #160]
++  mov x17, sp
++  str x17, [x16, #8]
++  add x24, x4, #8
++  stp x25, x24, [sp, #176]
++  adr x17, 1f
++  ldr x28, [x22, %[pending]]
++  stp x17, x28, [sp, #192]
++  add x17, sp, #176
++  str x17, [x22, %[pending]]
++  strb wzr, [x16]
++  mrs x17, fpcr
++  tst x17, #6
++  b.eq 5f
++  and x17, x17, #~6
++  msr fpcr, x17
++5:
++  mov x16, x27
++  mov x17, x26
++  mov x28, x24
++  mov x30, x25
++  mov x27, x3
++  mov x3, x9
++  mov x29, x5
++  mov x5, x11
++  mov x25, x6
++  mov x26, x7
++  mov x19, x12
++  mov x20, x13
++  mov x21, x14
++  mov x22, x15
++  mov x24, x8
++  mov x8, x0
++  mov x0, x1
++  mov x1, x2
++  mov x2, x24
++  mov sp, x28
++  mov x9, x17
++  mov x4, sp
++  br x16
++1:
++  ldr x10, [x28, %[pending]]
++  ldp x11, x12, [x10]
++  cmp x23, x12
++  b.ne 3f
++  sub sp, x10, #176
++  ldr x13, [sp, #168]
++  cmp x13, x28
++  b.ne 4f
++  ldr x13, [sp, #200]
++  str x13, [x28, %[pending]]
++  str x17, [x28, %[callret]]
++  ldr x9, [x18, #0x1788]
++  ldr x13, [sp, #160]
++  str x13, [x9, #8]
++  mov x16, x11
++  mov x12, x19
++  mov x13, x20
++  mov x20, x16
++  mov x14, x21
++  mov x15, x22
++  mov x6, x25
++  mov x7, x26
++  mov x11, x5
++  mov x10, x4
++  mov x9, x3
++  mov x4, x23
++  mov x5, x29
++  mov x3, x27
++  mov x16, x2
++  mov x2, x1
++  mov x1, x0
++  mov x0, x8
++  mov x8, x16
++  ldp x21, x22, [sp, #32]
++  ldp x29, x30, [sp], #208
++  ret
++3:
++  str x11, [x28, %[rip]]
++  ldr x16, [x28, %[looptop]]
++  br x16
++4:
++  mov x0, x28
++  mov x1, x10
++  mov x2, x13
++  adrp x16, SekAotClobberFn
++  ldr x16, [x16, :lo12:SekAotClobberFn]
++  blr x16
++  brk #0
++  )" ::[callret] "i"(offsetof(CPUState, callret_sp)), [rip] "i"(offsetof(CPUState, rip)),
++               [pending] "i"(offsetof(FEXCore::Core::CpuStateFrame, AotPending)),
++               [looptop] "i"(offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop))
++               : "memory");
++}
++
++// Indirect call (bl from a body; the guest return address is already pushed).
++__attribute__((naked, noinline, aligned(64))) void bbr_dispatch_r() {
++  asm volatile(SEK_REG_HIT("1f")
++               "1:\n"
++               SEK_REG_NATIVE("2f")
++               "2:\n"
++               "stp x29, x30, [sp, #-16]!\n"
++               "mov x29, sp\n"
++               "str x23, [x22, %[rip]]\n"
++               SEK_REG_STORE
++               "mov x0, x22\n"
++               "mov x1, x23\n"
++               "adrp x16, SekRt\n"
++               "add x16, x16, :lo12:SekRt\n"
++               "ldr x16, [x16, #32]\n"
++               "blr x16\n"
++               SEK_REG_LOAD
++               "ldp x29, x30, [sp], #16\n"
++               "ret\n" ::SEK_REG_OPS, SEK_NATIVE_OPS : "memory");
++}
++// Tail jump (b from a body: x30 is the body's caller, so a hit's body returns there and so does the slow path).
++__attribute__((naked, noinline, aligned(64))) void bbr_dispatch_tail_r() {
++  asm volatile(SEK_REG_HIT("1f")
++               "1:\n"
++               SEK_REG_NATIVE("2f")
++               "2:\n"
++               "stp x29, x30, [sp, #-16]!\n"
++               "mov x29, sp\n"
++               "str x23, [x22, %[rip]]\n"
++               SEK_REG_STORE
++               "mov x0, x22\n"
++               "mov x1, x20\n"
++               "adrp x16, SekRt\n"
++               "add x16, x16, :lo12:SekRt\n"
++               "ldr x16, [x16, #40]\n"
++               "blr x16\n"
++               SEK_REG_LOAD
++               "ldp x29, x30, [sp], #16\n"
++               "ret\n" ::SEK_REG_OPS, SEK_NATIVE_OPS : "memory");
++}
++// The inline-cache entries (bit 10): a slot miss at a body's indirect call / tail jump, slot address in x20. Otherwise exactly
++// bbr_dispatch_r / bbr_dispatch_tail_r (the native fast path and the slow path do not touch the slot; x20 is free after the hit test).
++__attribute__((naked, noinline, aligned(64))) void bbr_dispatch_r_ic() {
++  asm volatile(SEK_REG_HIT_IC("1f")
++               "1:\n"
++               SEK_REG_NATIVE("2f")
++               "2:\n"
++               "stp x29, x30, [sp, #-16]!\n"
++               "mov x29, sp\n"
++               "str x23, [x22, %[rip]]\n"
++               SEK_REG_STORE
++               "mov x0, x22\n"
++               "mov x1, x23\n"
++               "adrp x16, SekRt\n"
++               "add x16, x16, :lo12:SekRt\n"
++               "ldr x16, [x16, #32]\n"
++               "blr x16\n"
++               SEK_REG_LOAD
++               "ldp x29, x30, [sp], #16\n"
++               "ret\n" ::SEK_REG_OPS, SEK_NATIVE_OPS : "memory");
++}
++__attribute__((naked, noinline, aligned(64))) void bbr_dispatch_tail_r_ic() {
++  asm volatile(SEK_REG_HIT_IC("1f")
++               "1:\n"
++               SEK_REG_NATIVE("2f")
++               "2:\n"
++               "stp x29, x30, [sp, #-16]!\n"
++               "mov x29, sp\n"
++               "str x23, [x22, %[rip]]\n"
++               SEK_REG_STORE
++               "mov x0, x22\n"
++               "mov x1, x20\n"
++               "adrp x16, SekRt\n"
++               "add x16, x16, :lo12:SekRt\n"
++               "ldr x16, [x16, #40]\n"
++               "blr x16\n"
++               SEK_REG_LOAD
++               "ldp x29, x30, [sp], #16\n"
++               "ret\n" ::SEK_REG_OPS, SEK_NATIVE_OPS : "memory");
++}
++// A callee returned somewhere else (rip in x20): the memory protocol's bbr_unwound with the set stored.
++__attribute__((naked, noinline)) void bbr_unwound_r() {
++  asm volatile("stp x29, x30, [sp, #-16]!\n"
++               "mov x29, sp\n"
++               "str x20, [x22, %[rip]]\n"
++               SEK_REG_STORE
++               "mov x0, x22\n"
++               "adrp x16, SekRt\n"
++               "add x16, x16, :lo12:SekRt\n"
++               "ldr x16, [x16, #48]\n"
++               "blr x16\n"
++               SEK_REG_LOAD
++               "ldp x29, x30, [sp], #16\n"
++               "ret\n" ::SEK_REG_OPS : "memory");
++}
++
++struct Import {
++  const char* Name;
++  void* Addr;
++};
++const Import Imports[] = {
++  {"bbr_dispatch", (void*)&bbr_dispatch},
++  {"bbr_dispatch_tail", (void*)&bbr_dispatch_tail},
++  {"bbr_unwound", (void*)&bbr_unwound},
++  {"bbr_dirty_entry", (void*)&bbr_dirty_entry},
++  {"bbr_dispatch_r", (void*)&bbr_dispatch_r},
++  {"bbr_dispatch_tail_r", (void*)&bbr_dispatch_tail_r},
++  {"bbr_dispatch_r_ic", (void*)&bbr_dispatch_r_ic},
++  {"bbr_dispatch_tail_r_ic", (void*)&bbr_dispatch_tail_r_ic},
++  {"bbr_unwound_r", (void*)&bbr_unwound_r},
++  {"bbr_trap", (void*)&bbr_trap},
++  {"bbr_syscall", (void*)&bbr_syscall},
++  {"bbr_cpuid", (void*)&bbr_cpuid},
++  {"bbr_xgetbv", (void*)&bbr_xgetbv},
++  {"bbr_rdtsc", (void*)&bbr_rdtsc},
++  {"bbr_processor_id", (void*)&bbr_processor_id},
++  {"bbr_set_rounding", (void*)&bbr_set_rounding},
++  {"bbr_get_rounding", (void*)&bbr_get_rounding},
++  {"bbr_push_rounding", (void*)&bbr_push_rounding},
++  {"bbr_pop_rounding", (void*)&bbr_pop_rounding},
++  {"memcpy", (void*)&aot_memcpy},
++  {"memset", (void*)&aot_memset},
++  {"memmove", (void*)&aot_memmove},
++  {"sin", (void*)&aot_sin},
++  {"cos", (void*)&aot_cos},
++  {"tan", (void*)&aot_tan},
++  {"atan2", (void*)&aot_atan2},
++  {"log2", (void*)&aot_log2},
++  {"exp2", (void*)&aot_exp2},
++  {"fmod", (void*)&aot_fmod},
++  {"remainder", (void*)&aot_remainder},
++};
++
++// ---- ELF loading ----
++struct Ehdr {
++  uint8_t ident[16];
++  uint16_t type, machine;
++  uint32_t version;
++  uint64_t entry, phoff, shoff;
++  uint32_t flags;
++  uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
++};
++struct Phdr {
++  uint32_t type, flags;
++  uint64_t offset, vaddr, paddr, filesz, memsz, align;
++};
++struct Shdr {
++  uint32_t name, type;
++  uint64_t flags, addr, offset, size;
++  uint32_t link, info;
++  uint64_t addralign, entsize;
++};
++struct Sym {
++  uint32_t name;
++  uint8_t info, other;
++  uint16_t shndx;
++  uint64_t value, size;
++};
++struct Rela {
++  uint64_t offset, info;
++  int64_t addend;
++};
++
++struct Loaded {
++  uint8_t* Base {};
++  const Sym* Syms {};
++  uint64_t SymCount {};
++  const char* Strs {};
++  const void* Lookup(const char* Name) const {
++    for (uint64_t i = 1; i < SymCount; ++i) {
++      if (Syms[i].shndx && !strcmp(Strs + Syms[i].name, Name)) {
++        return Base + Syms[i].value;
++      }
++    }
++    return nullptr;
++  }
++};
++
++bool LoadElf(const char* Path, Loaded& L) {
++  HANDLE F = OpenW(Path, false);
++  if (F == INVALID_HANDLE_VALUE) {
++    Log("AOT: cannot open %s", Path);
++    return false;
++  }
++  Ehdr E;
++  bool Ok = ReadAt(F, 0, &E, sizeof(E)) && !memcmp(E.ident, "\x7f" "ELF", 4) && E.machine == 183 && E.phentsize == sizeof(Phdr) &&
++            E.shentsize == sizeof(Shdr);
++  Phdr Ph[16];
++  Ok = Ok && E.phnum <= 16 && ReadAt(F, E.phoff, Ph, sizeof(Phdr) * E.phnum);
++  uint64_t Top = 0;
++  for (unsigned i = 0; Ok && i < E.phnum; ++i) {
++    if (Ph[i].type == 1 && Ph[i].vaddr + Ph[i].memsz > Top) {
++      Top = Ph[i].vaddr + Ph[i].memsz;
++    }
++  }
++  if (!Ok || !Top) {
++    Log("AOT: %s is not an aarch64 ELF library", Path);
++    CloseHandle(F);
++    return false;
++  }
++  Top = (Top + 0xffff) & ~uint64_t(0xffff);
++  LibSize = Top;
++  // The library is ARM64EC code to Wine (the PEB EC bitmap), as FEX's JIT buffers are (AllocatorHooks VirtualAlloc with
++  // Execute): an exception handled in a unit (lever 7's unaligned ordered accesses, emulated by HandleUnalignedAccess) resumes
++  // through NtContinueNative, which enters native code only at an EC address; elsewhere it starts the x64 emulator there.
++  MEM_EXTENDED_PARAMETER EcParam {};
++  EcParam.Type = MemExtendedParameterAttributeFlags;
++  EcParam.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
++  bool Rwx = false;
++  L.Base = static_cast<uint8_t*>(VirtualAlloc2(nullptr, nullptr, Top, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &EcParam, 1));
++  if (!L.Base) {
++    Rwx = true;
++    L.Base = static_cast<uint8_t*>(VirtualAlloc2(nullptr, nullptr, Top, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, &EcParam, 1));
++  }
++  if (!L.Base) {
++    Rwx = false;
++    L.Base = static_cast<uint8_t*>(VirtualAlloc(nullptr, Top, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++  }
++  LibRwx = Rwx;
++  if (!L.Base) {
++    Log("AOT: cannot reserve %llu MB", (unsigned long long)(Top >> 20));
++    CloseHandle(F);
++    return false;
++  }
++  for (unsigned i = 0; Ok && i < E.phnum; ++i) {
++    if (Ph[i].type == 1 && Ph[i].filesz) {
++      Ok = ReadAt(F, Ph[i].offset, L.Base + Ph[i].vaddr, Ph[i].filesz);
++    }
++  }
++  // .dynsym / .dynstr through the section headers (the file keeps them)
++  Shdr* Sh = static_cast<Shdr*>(malloc(sizeof(Shdr) * E.shnum));
++  Ok = Ok && Sh && ReadAt(F, E.shoff, Sh, sizeof(Shdr) * E.shnum);
++  CloseHandle(F);
++  if (!Ok) {
++    Log("AOT: read error in %s", Path);
++    free(Sh);
++    return false;
++  }
++  const Rela *Rel = nullptr, *Plt = nullptr;
++  uint64_t RelN = 0, PltN = 0;
++  for (unsigned i = 0; i < E.shnum; ++i) {
++    if (Sh[i].type == 11) {  // SHT_DYNSYM
++      L.Syms = reinterpret_cast<const Sym*>(L.Base + Sh[i].addr);
++      L.SymCount = Sh[i].size / sizeof(Sym);
++      L.Strs = reinterpret_cast<const char*>(L.Base + Sh[Sh[i].link].addr);
++    }
++  }
++  for (unsigned i = 0; i < E.phnum; ++i) {
++    if (Ph[i].type != 2) {  // PT_DYNAMIC
++      continue;
++    }
++    for (auto* D = reinterpret_cast<const uint64_t*>(L.Base + Ph[i].vaddr); D[0]; D += 2) {
++      switch (D[0]) {
++      case 7: Rel = reinterpret_cast<const Rela*>(L.Base + D[1]); break;
++      case 8: RelN = D[1] / sizeof(Rela); break;
++      case 23: Plt = reinterpret_cast<const Rela*>(L.Base + D[1]); break;
++      case 2: PltN = D[1] / sizeof(Rela); break;
++      }
++    }
++  }
++  free(Sh);
++  if (!L.Syms) {
++    Log("AOT: no .dynsym");
++    return false;
++  }
++  auto Apply = [&](const Rela* R, uint64_t N) {
++    for (uint64_t i = 0; i < N; ++i) {
++      const uint32_t Type = (uint32_t)R[i].info, SymI = (uint32_t)(R[i].info >> 32);
++      auto* Where = reinterpret_cast<uint64_t*>(L.Base + R[i].offset);
++      if (Type == 1027) {  // R_AARCH64_RELATIVE
++        *Where = reinterpret_cast<uint64_t>(L.Base) + R[i].addend;
++      } else if (Type == 1026 || Type == 1025 || Type == 257) {  // JUMP_SLOT, GLOB_DAT, ABS64
++        const Sym& S = L.Syms[SymI];
++        const void* Target = nullptr;
++        if (S.shndx) {
++          Target = L.Base + S.value;
++        } else {
++          const char* Name = L.Strs + S.name;
++          for (auto& I : Imports) {
++            if (!strcmp(I.Name, Name)) {
++              Target = I.Addr;
++            }
++          }
++          if (!Target) {
++            Log("AOT: unresolved import %s", Name);
++            return false;
++          }
++        }
++        *Where = reinterpret_cast<uint64_t>(Target) + (Type == 257 ? R[i].addend : 0);
++      } else if (Type) {
++        Log("AOT: unsupported relocation type %u", Type);
++        return false;
++      }
++    }
++    return true;
++  };
++  if (!Apply(Rel, RelN) || !Apply(Plt, PltN)) {
++    return false;
++  }
++  uint64_t TextAt = 0;
++  for (unsigned i = 0; i < E.phnum; ++i) {
++    if (Ph[i].type == 1 && (Ph[i].flags & 1)) {
++      DWORD Old;
++      const uint64_t A = Ph[i].vaddr & ~uint64_t(0xfff), Z = (Ph[i].vaddr + Ph[i].memsz + 0xfff) & ~uint64_t(0xfff);
++      VirtualProtect(L.Base + A, Z - A, PAGE_EXECUTE_READ, &Old);
++      FlushInstructionCache(GetCurrentProcess(), L.Base + A, Z - A);
++      TextAt = TextAt ? TextAt : reinterpret_cast<uint64_t>(L.Base + A);
++    } else if (Ph[i].type == 1 && LibRwx) {
++      DWORD Old;
++      const uint64_t A = Ph[i].vaddr & ~uint64_t(0xfff), Z = (Ph[i].vaddr + Ph[i].memsz + 0xfff) & ~uint64_t(0xfff);
++      VirtualProtect(L.Base + A, Z - A, PAGE_READWRITE, &Old);
++    }
++  }
++  Log("AOT: library text is %sARM64EC code to Wine (allocated %s)", TextAt && IsEc(TextAt) ? "" : "NOT ",
++      LibRwx ? "RWX + EC" : "RW (+ EC if the first call took it)");
++  return true;
++}
++
++const Func* FindFunc(uint64_t Rva) {
++  uint64_t Lo = 0, Hi = FuncCount;
++  while (Lo < Hi) {
++    const uint64_t Mid = (Lo + Hi) / 2;
++    if (Funcs[Mid].end <= Rva) {
++      Lo = Mid + 1;
++    } else {
++      Hi = Mid;
++    }
++  }
++  return Lo < FuncCount && Funcs[Lo].start <= Rva && Rva < Funcs[Lo].end ? &Funcs[Lo] : nullptr;
++}
++
++// x86-64 call encodings that end right before Rva (the guest code is mapped: the main image).
++bool FollowsCall(uint64_t Va) {
++  const auto* B = reinterpret_cast<const uint8_t*>(Va);
++  auto IsRex = [](uint8_t X) { return (X & 0xF0) == 0x40; };
++  if (B[-5] == 0xE8) {
++    return true;  // call rel32
++  }
++  if (B[-6] == 0xFF && B[-5] == 0x15) {
++    return true;  // call [rip+disp32]
++  }
++  if (B[-2] == 0xFF && (B[-1] & 0xF8) == 0xD0) {
++    return true;  // call reg
++  }
++  if (IsRex(B[-3]) && B[-2] == 0xFF && (B[-1] & 0xF8) == 0xD0) {
++    return true;
++  }
++  if (B[-3] == 0xFF && (B[-2] & 0xF8) == 0x50 && (B[-2] & 7) != 4) {
++    return true;  // call [reg+disp8]
++  }
++  if (B[-4] == 0xFF && B[-3] == 0x54) {
++    return true;  // call [reg+idx*s+disp8] (SIB)
++  }
++  if (B[-6] == 0xFF && (B[-5] & 0xF8) == 0x90 && (B[-5] & 7) != 4) {
++    return true;  // call [reg+disp32]
++  }
++  if (IsRex(B[-4]) && B[-3] == 0xFF && (B[-2] & 0xF8) == 0x50) {
++    return true;
++  }
++  if (B[-2] == 0xFF && (B[-1] & 0xF8) == 0x10 && (B[-1] & 7) != 4 && (B[-1] & 7) != 5) {
++    return true;  // call [reg]
++  }
++  return false;
++}
++
++// Addresses that got a resume stub but no unit resumes there (a computed call or jump into the middle of a function whose
++// preceding bytes look like a call): left to the JIT from then on.
++constexpr uint64_t BadSlots = 8192;
++std::atomic<uint64_t> Bad[BadSlots];
++bool IsBad(uint64_t A) {
++  for (uint64_t i = 0, h = (A * 0x9E3779B97F4A7C15ull) >> 51; i < 32; ++i, h = (h + 1) % BadSlots) {
++    const uint64_t V = Bad[h].load(std::memory_order_relaxed);
++    if (V == A) {
++      return true;
++    }
++    if (!V) {
++      return false;
++    }
++  }
++  return false;
++}
++void MarkBad(uint64_t A) {
++  for (uint64_t i = 0, h = (A * 0x9E3779B97F4A7C15ull) >> 51; i < 32; ++i, h = (h + 1) % BadSlots) {
++    uint64_t V = 0;
++    if (Bad[h].compare_exchange_strong(V, A) || V == A) {
++      break;
++    }
++  }
++  for (auto& Slot : UnitSlots) {
++    Slot.store(0, std::memory_order_relaxed);
++  }
++}
++
++// Which unit resumed a call-return address last time (the scan over a function's units runs once per site; obfuscated
++// functions have thousands of units).
++constexpr uint64_t ResumeSlots = 1 << 16;
++struct ResumeSlot {
++  std::atomic<uint64_t> Rip;
++  std::atomic<uint32_t> Unit;
++};
++ResumeSlot ResumeCache[ResumeSlots];
++std::atomic<uint64_t> StatResumeCached {}, StatResumeScanned {};
++ResumeSlot* ResumeSlotFor(uint64_t Rip, bool Insert) {
++  for (uint64_t i = 0, h = (Rip * 0x9E3779B97F4A7C15ull) >> 48; i < 64; ++i, h = (h + 1) % ResumeSlots) {
++    uint64_t V = ResumeCache[h].Rip.load(std::memory_order_acquire);
++    if (V == Rip) {
++      return &ResumeCache[h];
++    }
++    if (!V) {
++      if (!Insert) {
++        return nullptr;
++      }
++      if (ResumeCache[h].Rip.compare_exchange_strong(V, Rip) || V == Rip) {
++        return &ResumeCache[h];
++      }
++    }
++  }
++  return nullptr;
++}
++
++// Entered like a unit at a call-return address: tries the units of the function that holds it with the resume flag set
++// (RECOMP_ABI.md "Resume entries"); the one whose call-return block it is clears the flag and runs on from there.
++const int32_t* DStubTbl {};   // bbr_unit_dstub (bit 5), kept for runtime demotion
++const int32_t* RDStubTbl {};  // bbr_unit_rdstub (bits 5+8), kept for runtime demotion
++const int32_t* ResumeTbl {};  // bbr_unit_resume (bbr_abi_flags bit 6): i32 PC-relative <unit>_r per unit
++UnitFn ResumeFn(uint64_t I) {
++  return ResumeTbl ? reinterpret_cast<UnitFn>(reinterpret_cast<uintptr_t>(&ResumeTbl[I]) + ResumeTbl[I]) : Units[I].fn;
++}
++void ResumeRun(FEXCore::Core::CPUState* S) {
++  STAT(StatResumeRuns);
++  NoteMiss(S->rip, 3);
++  if (ResumeSlot* C = ResumeSlotFor(S->rip, false)) {
++    const uint32_t Ui = C->Unit.load(std::memory_order_relaxed);
++    if (Ui && !(DirtyBytes && DirtyBytes[Ui - 1])) {
++      const uint64_t Rip = S->rip;
++      S->_pad1 = 1;
++      if (EntryResume) {
++        EntryResume[Ui - 1].fetch_add(1, std::memory_order_relaxed);
++      }
++      CallUnit(S, ResumeFn(Ui - 1));
++      if (S->_pad1 == 0) {
++        STAT(StatResumeCached);
++        return;
++      }
++      S->rip = Rip;
++    }
++  }
++  STAT(StatResumeScanned);
++  if (Trace) {
++    Log("resume run rva %#llx rsp %#llx", (unsigned long long)(S->rip - ImageBase), (unsigned long long)S->gregs[4]);
++  }
++  const Func* F = FindFunc(S->rip - ImageBase);
++  for (uint32_t i = 0; F && i < F->unit_count; ++i) {
++    if (DirtyBytes && DirtyBytes[F->first_unit + i]) {
++      continue;  // a dirty unit's <unit>_r is not patched: it must not run
++    }
++    S->_pad1 = 1;
++    const uint64_t Rip = S->rip;
++    CallUnit(S, ResumeFn(F->first_unit + i));
++    if (S->_pad1 == 0) {
++      if (ResumeSlot* C = ResumeSlotFor(Rip, true)) {
++        C->Unit.store(F->first_unit + i + 1, std::memory_order_relaxed);
++      }
++      return;
++    }
++    S->rip = Rip;
++  }
++  S->_pad1 = 0;
++  ++StatResumeFail;
++  if (Trace || StatResumeFail.load() <= 20) {
++    Log("AOT: no unit resumes at %#llx: left to the JIT", (unsigned long long)S->rip);
++  }
++  LeaveToJit(S->rip);
++}
++
++// Drops any stub mapped at Rip; the dispatcher then looks the address up again and CompileBlock (Lookup says no) runs the JIT.
++void LeaveToJit(uint64_t Rip) {
++  if (IsBad(Rip)) {
++    return;
++  }
++  MarkBad(Rip);
++  InvalidateGuestCode(Rip, 1);  // also every thread's cached lookups (the code buffers alone left them entering the old entry)
++}
++
++// A block for the JIT's lookup cache. JIT blocks branch to each other directly without storing the guest RIP, so the stub stores
++// its own (ResumeRun needs it; x15/x16 are dynamic registers in FEX's ARM64EC mapping, dead at a block entry; x28 = STATE).
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.rip) == 0x18);
++// SEK_AOT_CALLERS=1 (with SEK_AOT_LOG): unit stubs enter through CallerProbe, which records (unit, guest return address) before
++// calling the unit, to tell what enters units through the JIT's stubs: x64 code the JIT runs (in the image: a function with or
++// without units) or native callbacks. Each report rewrites <SEK_AOT_LOG>.callers with the top 3000 pairs.
++bool CallerProbeOn {};
++constexpr unsigned CallerSlots = 1 << 16;
++struct CallerSlot {
++  std::atomic<uint64_t> Key, Count;  // Key = unit rva << 32 ^ ... : (unit index + 1) << 40 | (return address low 40 bits)
++};
++CallerSlot Callers[CallerSlots];
++std::atomic<uint64_t> CallersFull {};
++void CallerProbe(FEXCore::Core::CPUState* S) {
++  const Unit* U = Find(S->rip - ImageBase);
++  if (!U) {
++    return;  // cannot happen: the stub was made for a unit at rip
++  }
++  const uint64_t Ret = *reinterpret_cast<const uint64_t*>(S->gregs[4]);
++  const uint64_t Key = (uint64_t)(U - Units + 1) << 40 | (Ret & ((1ull << 40) - 1));
++  for (unsigned i = 0, h = (unsigned)((Key * 0x9E3779B97F4A7C15ull) >> 48); i < 32; ++i, h = (h + 1) & (CallerSlots - 1)) {
++    uint64_t Cur = Callers[h].Key.load(std::memory_order_relaxed);
++    if (Cur == 0 && Callers[h].Key.compare_exchange_strong(Cur, Key)) {
++      Cur = Key;
++    }
++    if (Cur == Key) {
++      Callers[h].Count.fetch_add(1, std::memory_order_relaxed);
++      U->fn(S);
++      return;
++    }
++  }
++  CallersFull.fetch_add(1, std::memory_order_relaxed);
++  U->fn(S);
++}
++
++uintptr_t MakeStub(uint64_t Target, uint64_t GuestRip) {
++  const uint64_t At = StubUsed.fetch_add(StubSize);
++  if (At + StubSize > StubArenaSize) {
++    return 0;
++  }
++  auto* P = reinterpret_cast<uint32_t*>(StubArena + At);
++  const bool Count = Stats;
++  P[0] = Count ? 0x10000210 : 0xD503201F;  // adr x16, #64  (the entry counter) | nop
++  P[1] = Count ? 0xD280002F : 0xD503201F;  // mov x15, #1 | nop
++  P[2] = Count ? 0xF82F021F : 0xD503201F;  // stadd x15, [x16] | nop
++  P[3] = 0x580000F0;  // ldr x16, [pc, #28]  (the guest RIP, +40)
++  P[4] = 0xF9000F90;  // str x16, [x28, #0x18]  (State.rip)
++  P[5] = 0x580000F0;  // ldr x16, [pc, #28]  (the unit, +48)
++  P[6] = 0x5800010F;  // ldr x15, [pc, #32]  (EnterAddress, +56)
++  P[7] = 0xD61F01E0;  // br  x15
++  P[8] = 0xD503201F;  // nop
++  P[9] = 0xD503201F;  // nop
++  reinterpret_cast<uint64_t*>(P)[5] = GuestRip;
++  reinterpret_cast<uint64_t*>(P)[6] = Target;
++  reinterpret_cast<uint64_t*>(P)[7] = FEXCore::Aot::EnterAddress;
++  reinterpret_cast<uint64_t*>(P)[8] = 0;  // entries (LSE stadd)
++  reinterpret_cast<uint64_t*>(P)[9] = 0;
++  FlushInstructionCache(GetCurrentProcess(), P, StubSize);
++  return reinterpret_cast<uintptr_t>(P);
++}
++
++// A unit whose code is only `jmp [rip+x]` (an import stub): left to the JIT, which reaches the import without the unit round trip.
++bool IsImportStub(uint64_t Va) {
++  const auto* B = reinterpret_cast<const uint8_t*>(Va);
++  return (B[0] == 0xFF && B[1] == 0x25) || (B[0] == 0x48 && B[1] == 0xFF && B[2] == 0x25);
++}
++
++uintptr_t Lookup(uint64_t GuestRIP) {
++  ++StatLookups;
++  const uint64_t Off = GuestRIP - ImageBase;
++  if (Off >= ImageSize) {
++    return 0;
++  }
++  const Unit* U = Find(Off);
++  if (!U) {
++    // A call-return address inside a recompiled function: resume in the unit that made the call. The lookup cache keeps the
++    // stub per address, so this runs once per return site.
++    const Func* F = HasResume ? FindFunc(Off) : nullptr;
++    if (!F || !FollowsCall(GuestRIP) || IsBad(GuestRIP)) {
++      return 0;
++    }
++    bool InUnit = false;
++    for (uint32_t i = 0; i < F->unit_count && !InUnit; ++i) {
++      const uint64_t Ui = F->first_unit + i;
++      InUnit = Units[Ui].vaddr < Off && Off < UnitEnd[Ui];
++    }
++    if (!InUnit) {
++      return 0;
++    }
++    ++StatResumeStubs;
++    if (Trace) {
++      Log("resume stub rva %#llx", (unsigned long long)Off);
++    }
++    return MakeStub(reinterpret_cast<uint64_t>(&ResumeRun), GuestRIP);
++  }
++  if (IsImportStub(GuestRIP) || IsBad(GuestRIP) || (DirtyBytes && DirtyBytes[U - Units])) {
++    return 0;
++  }
++  auto& Slot = Stubs[U - Units];
++  if (uintptr_t S = Slot.load(std::memory_order_acquire)) {
++    return S;
++  }
++  const uintptr_t Mine = MakeStub(CallerProbeOn ? reinterpret_cast<uint64_t>(&CallerProbe) : reinterpret_cast<uint64_t>(U->fn), GuestRIP);
++  if (!Mine) {
++    return 0;
++  }
++  uintptr_t Expected = 0;
++  if (!Slot.compare_exchange_strong(Expected, Mine)) {
++    return Expected;  // another thread made one first (ours is leaked, 32 bytes)
++  }
++  ++StatStubs;
++  if (Trace) {
++    Log("unit stub rva %#llx", (unsigned long long)Off);
++  }
++  return Mine;
++}
++} // namespace
++extern std::atomic<uint8_t>* UnitDemoted;  // defined below (lever 7 demotion)
++uint64_t UnitRvaAt(uint64_t Pc);
++
++// SEK_AOT_BLOCKS=<path>: every guest block in the main image the JIT compiles, as "rva size" lines (deduplicated by rva, largest
++// size kept), rewritten at most every 10 s from the compile path. For cold splitting: blocks never compiled never ran (FEX's
++// multiblock decoding also compiles some blocks past the executed ones, so the set is a superset of what ran).
++char BlocksPath[1024];
++uint64_t BlocksImage, BlocksImageSize;
++constexpr unsigned BlockSlots = 1u << 21;
++std::atomic<uint64_t>* BlockKeys {};  // rva + 1 << 0 | size << 40
++uint32_t* BlockSeq {};                // first-compile sequence number per slot (= first-execution order: temporal code layout)
++uint32_t* BlockTid {};                // the thread that compiled it first
++std::atomic<uint64_t> BlocksCount {}, BlocksFull {}, BlocksWrittenMs {};
++std::atomic<bool> BlocksWriting {};
++void WriteBlocksFile() {
++  static char Buf[1 << 16];
++  wchar_t W[1024];
++  size_t i = 0;
++  for (; BlocksPath[i] && i < 1023; ++i) {
++    W[i] = (unsigned char)BlocksPath[i];
++  }
++  W[i] = 0;
++  HANDLE F = CreateFileW(W, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (F == INVALID_HANDLE_VALUE) {
++    return;
++  }
++  DWORD Wr;
++  size_t L = snprintf(Buf, sizeof(Buf), "# JIT-compiled guest blocks in the main image: %llu (table full: %llu)\n# rva\tsize\tseq\ttid\n",
++                      (unsigned long long)BlocksCount.load(), (unsigned long long)BlocksFull.load());
++  for (unsigned k = 0; k < BlockSlots; ++k) {
++    const uint64_t K = BlockKeys[k].load(std::memory_order_relaxed);
++    if (!K) {
++      continue;
++    }
++    L += snprintf(Buf + L, sizeof(Buf) - L, "%#llx\t%llu\t%u\t%u\n", (unsigned long long)((K & ((1ull << 40) - 1)) - 1), (unsigned long long)(K >> 40),
++                  BlockSeq[k], BlockTid[k]);
++    if (L > sizeof(Buf) - 64) {
++      WriteFile(F, Buf, (DWORD)L, &Wr, nullptr);
++      L = 0;
++    }
++  }
++  WriteFile(F, Buf, (DWORD)L, &Wr, nullptr);
++  CloseHandle(F);
++}
++void NoteCompiled(uint64_t Entry, uint64_t Size) {
++  const uint64_t Rva = Entry - BlocksImage;
++  if (Rva >= BlocksImageSize || !Size) {
++    return;
++  }
++  const uint64_t Key = (Rva + 1) | std::min<uint64_t>(Size, 0xffffff) << 40;
++  for (unsigned i = 0, h = (unsigned)(((Rva + 1) * 0x9E3779B97F4A7C15ull) >> 43); i < 64; ++i, h = (h + 1) & (BlockSlots - 1)) {
++    uint64_t Cur = BlockKeys[h].load(std::memory_order_relaxed);
++    if (Cur == 0) {
++      if (BlockKeys[h].compare_exchange_strong(Cur, Key)) {
++        BlockSeq[h] = (uint32_t)BlocksCount.fetch_add(1, std::memory_order_relaxed);
++        uint64_t Tid;  // TEB (x18 in ARM64EC code) ClientId.UniqueThread at +0x48
++        asm volatile("ldr %0, [x18, #0x48]" : "=r"(Tid));
++        BlockTid[h] = (uint32_t)Tid;
++        break;
++      }
++    }
++    if ((Cur & ((1ull << 40) - 1)) == Rva + 1) {
++      while ((Cur >> 40) < (Key >> 40) && !BlockKeys[h].compare_exchange_weak(Cur, Key)) {
++      }
++      break;
++    }
++    if (i == 63) {
++      BlocksFull.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  uint64_t Ticks, Freq;
++  asm volatile("mrs %0, cntvct_el0" : "=r"(Ticks));
++  asm volatile("mrs %0, cntfrq_el0" : "=r"(Freq));
++  const uint64_t Now = Freq ? Ticks / (Freq / 1000 ? Freq / 1000 : 1) : 0;
++  uint64_t Last = BlocksWrittenMs.load();
++  bool Idle = false;
++  if (Now - Last >= 10000 && BlocksWrittenMs.compare_exchange_strong(Last, Now) && BlocksWriting.compare_exchange_strong(Idle, true)) {
++    WriteBlocksFile();
++    BlocksWriting.store(false);
++  }
++}
++
++extern bool CodeWrites;  // defined with NoteCodeChanged
++// Lever 10 (rebuild-tool 0018): bbr_inline_pair = u32 {caller body rva, callee body rva} x bbr_inline_pair_count. A callee's code
++// is copied into its callers, so whenever a callee's function gets a dirty unit (hash check, SEK_AOT_DIRTY, a guest code write),
++// every function that inlined it must go to the JIT too, or the stale copy keeps running. Function level (conservative): all
++// units of the caller's function; repeated until nothing changes (nested inlining).
++const uint32_t* InlinePairs {};
++uint8_t* LibDirty {};  // the library's own bbr_dirty bytes at load: only units dirtied after it count as changed callees
++uint64_t InlinePairN {};
++uint64_t DirtyInlineCallers(bool Runtime);
++void Init(FEXCore::Context::Context* CTX, uint64_t MainImageBase) {
++  if (const char* P = GetEnv("SEK_AOT_BLOCKS")) {
++    snprintf(BlocksPath, sizeof(BlocksPath), "%s", P);
++    const auto* Dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(MainImageBase);
++    const auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(MainImageBase + Dos->e_lfanew);
++    BlocksImage = MainImageBase;
++    BlocksImageSize = Nt->OptionalHeader.SizeOfImage;
++    BlockKeys = static_cast<std::atomic<uint64_t>*>(calloc(BlockSlots, sizeof(uint64_t)));
++    BlockSeq = static_cast<uint32_t*>(calloc(BlockSlots, sizeof(uint32_t)));
++    BlockTid = static_cast<uint32_t*>(calloc(BlockSlots, sizeof(uint32_t)));
++    if (BlockKeys && BlockSeq && BlockTid) {
++      FEXCore::Aot::Compiled = &NoteCompiled;
++    }
++  }
++  // an empty value (SEK_AOT_LOG= to switch the log off) counts as unset, so SEK_AOT_STATUS still applies
++  const char* LogPath = GetEnv("SEK_AOT_LOG");
++  const char* StatusPath = GetEnv("SEK_AOT_STATUS");
++  if (LogPath && *LogPath) {
++    LogFile = OpenW(LogPath, true);
++    Stats = LogFile != INVALID_HANDLE_VALUE;
++    snprintf(SitesPath, sizeof(SitesPath), "%s.sites", LogPath);
++    snprintf(EntriesPath, sizeof(EntriesPath), "%s.entries", LogPath);
++  } else if (StatusPath && *StatusPath) {
++    // The load lines only (library used / refused, units, the per-function hash pass, register bodies), no counters and no
++    // slow paths: Stats stays off, so the run is as fast as without a log (the APK's status file).
++    LogFile = OpenW(StatusPath, true);
++  }
++  if (const char* P = GetEnv("SEK_AOT_CALLERS")) {
++    CallerProbeOn = Stats && *P == '1';
++  }
++  if (const char* P = GetEnv("SEK_AOT_CODE_WRITES")) {
++    CodeWrites = *P != '0';
++  }
++  if (const char* P = GetEnv("SEK_AOT_FAULT_DEMOTE")) {
++    DemoteAfter = (uint32_t)strtoul(P, nullptr, 0);
++  }
++  if (const char* P = GetEnv("SEK_AOT_ENTRIES")) {
++    snprintf(EntriesPath, sizeof(EntriesPath), "%s", P);
++  }
++  if (const char* P = GetEnv("SEK_AOT_SITES")) {
++    snprintf(SitesPath, sizeof(SitesPath), "%s", P);
++  }
++  Trace = GetEnv("SEK_AOT_TRACE") != nullptr;
++  if (const char* N = GetEnv("SEK_AOT_NATIVE")) {
++    NativeCalls = N[0] != '0';
++  }
++  if (const char* N = GetEnv("SEK_AOT_LEAF")) {
++    Leaves = *N == '1';
++  }
++  if (const char* N = GetEnv("SEK_AOT_TSTAT")) {
++    ThreadStats = *N == '1';
++  }
++  if (const char* N = GetEnv("SEK_AOT_CENSUS")) {
++    Census = *N == '1';
++  }
++  if (const char* N = GetEnv("SEK_AOT_NESTED")) {
++    NestedRuns = N[0] != '0';
++  }
++  const char* Path = GetEnv("SEK_AOT_LIB");
++  if (!Path) {
++    return;
++  }
++  {
++    // Only the game's process: every process of the container inherits SEK_AOT_LIB, and the units are looked up by offset in
++    // the main image, so another exe (winhandler.exe, explorer.exe) would run the game's units over its own code.
++    // SEK_AOT_EXE=<file name> (default sekiro.exe, case ignored).
++    // (The image path from the PEB: this DLL may only use ntdll and FEX's own WinAPI layer, no kernel32.)
++    char Exe[260] = "?";
++    const auto* Peb = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(NtCurrentTeb()) + 0x60);       // TEB->PEB
++    const auto* Params = *reinterpret_cast<const uint8_t* const*>(Peb + 0x20);                                               // ->ProcessParameters
++    const UNICODE_STRING& Img = *reinterpret_cast<const UNICODE_STRING*>(Params + 0x60);                                    // ->ImagePathName
++    const size_t N = Img.Buffer ? (Img.Length / 2 < sizeof(Exe) - 1 ? Img.Length / 2 : sizeof(Exe) - 1) : 0;
++    for (size_t i = 0; i < N; ++i) {
++      Exe[i] = Img.Buffer[i] < 128 ? (char)Img.Buffer[i] : '_';
++    }
++    Exe[N ? N : 1] = 0;
++    const char* Base = Exe;
++    for (const char* C = Exe; *C; ++C) {
++      if (*C == '\\' || *C == '/') {
++        Base = C + 1;
++      }
++    }
++    const char* Want = GetEnv("SEK_AOT_EXE");
++    if (_stricmp(Base, Want && *Want ? Want : "sekiro.exe")) {
++      return;
++    }
++    Log("AOT: process %s", Exe);
++  }
++  Ctx = CTX;
++  Loaded L;
++  if (!LoadElf(Path, L)) {
++    Log("AOT: %s not used", Path);
++    return;
++  }
++  auto* Abi = static_cast<const uint32_t*>(L.Lookup("bbr_abi_version"));  // u32 (rebuild-tool compile.cpp)
++  auto* U = static_cast<const Unit*>(L.Lookup("bbr_units"));
++  auto* Count = static_cast<const uint64_t*>(L.Lookup("bbr_unit_count"));
++  auto* BasePtr = const_cast<uint64_t*>(static_cast<const uint64_t*>(L.Lookup("bbr_image_base")));
++  if (!Abi || !U || !Count || !BasePtr || (*Abi != 2 && *Abi != 3)) {
++    Log("AOT: %s lacks the unit table or has ABI %llu (want 2 or 3): not used", Path, Abi ? (unsigned long long)*Abi : 0ull);
++    return;
++  }
++  auto* Dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(MainImageBase);
++  auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(MainImageBase + Dos->e_lfanew);
++  ImageBase = MainImageBase;
++  ImageSize = Nt->OptionalHeader.SizeOfImage;
++  if (auto* Fixed = static_cast<const uint64_t*>(L.Lookup("bbr_fixed_image_base")); Fixed && *Fixed && *Fixed != ImageBase) {
++    Log("AOT: %s was built for the image at %#llx, the image is at %#llx: not used", Path, (unsigned long long)*Fixed,
++        (unsigned long long)ImageBase);
++    return;
++  }
++  *BasePtr = ImageBase;
++  Units = U;
++  UnitCount = *Count;
++  UnitEnd = static_cast<const uint64_t*>(L.Lookup("bbr_unit_end"));
++  DirtyBytes = static_cast<const uint8_t*>(L.Lookup("bbr_dirty"));
++  if (DirtyBytes && L.Lookup("bbr_inline_pair") && (LibDirty = static_cast<uint8_t*>(malloc(*Count)))) {
++    memcpy(LibDirty, DirtyBytes, *Count);
++  }
++  Funcs = static_cast<const Func*>(L.Lookup("bbr_funcs"));
++  auto* FCount = static_cast<const uint64_t*>(L.Lookup("bbr_func_count"));
++  auto* Flags = static_cast<const uint64_t*>(L.Lookup("bbr_abi_flags"));
++  if (const char* P = GetEnv("SEK_AOT_PROF")) {
++    Prof = static_cast<const ProfRangeT*>(L.Lookup("bbr_prof_range"));
++    if (Prof && Prof->Begin && Prof->End >= Prof->Begin) {
++      snprintf(ProfPath, sizeof(ProfPath), "%s", P);
++      if (const char* T = GetEnv("SEK_AOT_PROF_SECS")) {
++        ProfSecs = strtoull(T, nullptr, 10);
++      }
++      ProfLoadMs = NowMs();
++      Log("AOT: profile counters on: %llu units, dump to %s.0 / .1 after %llu s, then every 20 s and at exit",
++          (unsigned long long)(Prof->End - Prof->Begin), ProfPath, (unsigned long long)ProfSecs);
++    } else {
++      Prof = nullptr;
++      Log("AOT: SEK_AOT_PROF set but %s exports no bbr_prof_range: no profile", Path);
++    }
++  }
++  // Known bbr_abi_flags bits (rebuild-tool 0013): 0 resume entries, 1 dirty test in units, 2 variants, 3 hooks, 4 granular
++  // entries, 5 entry patch (bbr_unit_dstub), 6 resume symbols (bbr_unit_resume), 7 fixed image base, 8 register bodies
++  // (bbr_unit_ifn, + bbr_unit_rdstub with 5), 9 bodies import bbr_dispatch_r / _tail_r / bbr_unwound_r, 10 bodies keep per-site inline caches (import bbr_dispatch_r_ic /
++  // _tail_r_ic; needs 9), 11 tail sites pass the jmp's rva in x20 to bbr_dispatch_tail_r (census keys). Anything else: refused.
++  if (Flags && (*Flags & ~0xFFFull)) {
++    Log("AOT: %s has bbr_abi_flags %#llx with bits this runtime does not know: not used", Path, (unsigned long long)*Flags);
++    return;
++  }
++  FuncCount = FCount ? *FCount : 0;
++  HasResume = Flags && (*Flags & 1) && Funcs && UnitEnd && FuncCount;
++  // SEK_AOT_DIRTY=<rva>[,<rva>...] (hex): the functions holding these addresses run on the JIT (their units' bbr_dirty bytes are
++  // set: every entry, direct calls between units included, hands the address back).
++  if (const char* D = GetEnv("SEK_AOT_DIRTY")) {
++    auto* Dirty = const_cast<uint8_t*>(DirtyBytes);
++    while (Dirty && *D) {
++      char* End;
++      const uint64_t Rva = strtoull(D, &End, 16);
++      if (End == D) {
++        break;
++      }
++      if (*End == '-') {
++        // a range lo-hi: every unit whose entry lies in [lo, hi)
++        char* End2;
++        const uint64_t Hi = strtoull(End + 1, &End2, 16);
++        uint64_t N = 0;
++        for (uint64_t i = 0; i < UnitCount; ++i) {
++          if (Units[i].vaddr >= Rva && Units[i].vaddr < Hi) {
++            Dirty[i] = 1;
++            ++N;
++          }
++        }
++        Log("AOT: %llu units in %#llx-%#llx left to the JIT", (unsigned long long)N, (unsigned long long)Rva, (unsigned long long)Hi);
++        End = End2;
++      } else if (const Func* F = FindFunc(Rva)) {
++        for (uint32_t i = 0; i < F->unit_count; ++i) {
++          Dirty[F->first_unit + i] = 1;
++        }
++        Log("AOT: function %#x-%#x (%u units) left to the JIT", F->start, F->end, F->unit_count);
++      } else {
++        Log("AOT: SEK_AOT_DIRTY %#llx is in no function", (unsigned long long)Rva);
++      }
++      D = *End == ',' ? End + 1 : End;
++    }
++  }
++  // Per-function validity (rebuild-tool 0017; tools/aot/bbr_func_hash.h, the library side's reference, included verbatim): every
++  // function's guest bytes in the mapped image (plus its extra ranges: code decoded past its end, jump tables read at lift) are
++  // hashed and compared with bbr_func_hash[]; a changed function (another exe build, a patch, a mod) has its units marked dirty,
++  // so it runs on the JIT and never crashes. One pass at load (~40 MB of code). A library without the table loads as before.
++  // SEK_AOT_NOHASH=1 skips the check (A-B of its cost only).
++  if (const char* NoHash = GetEnv("SEK_AOT_NOHASH"); NoHash && *NoHash == '1') {
++    Log("AOT: function hashes not checked (SEK_AOT_NOHASH=1)");
++  } else if (auto* HashId = static_cast<const uint64_t*>(L.Lookup("bbr_hash_id")); !HashId || !L.Lookup("bbr_func_hash")) {
++    Log("AOT: no function hashes (older library): not checked");
++  } else if (*HashId != BBRH1_ID) {
++    Log("AOT: function hash id %llu is unknown to this runtime: not checked", (unsigned long long)*HashId);
++  } else {
++    static_assert(sizeof(Func) == sizeof(bbr_func_entry), "bbr_funcs layout");
++    auto* FHash = static_cast<const uint64_t*>(L.Lookup("bbr_func_hash"));
++    auto* Xr = static_cast<const uint32_t*>(L.Lookup("bbr_func_xrange"));
++    auto* XrN = static_cast<const uint64_t*>(L.Lookup("bbr_func_xrange_count"));
++    const uint64_t NX = Xr && XrN ? *XrN : 0;
++    bool Fits = Funcs && FuncCount && DirtyBytes;
++    for (uint64_t i = 0; Fits && i < FuncCount; ++i) {
++      Fits = Funcs[i].end <= ImageSize && Funcs[i].start <= Funcs[i].end && Funcs[i].first_unit + uint64_t(Funcs[i].unit_count) <= UnitCount;
++    }
++    for (uint64_t x = 0; Fits && x < NX; ++x) {
++      Fits = Xr[3 * x] < FuncCount && uint64_t(Xr[3 * x + 1]) + Xr[3 * x + 2] <= ImageSize;
++    }
++    if (!Fits) {
++      Log("AOT: %s: function table or hash ranges outside the image (%llu functions, %llu ranges): not used", Path,
++          (unsigned long long)FuncCount, (unsigned long long)NX);
++      return;
++    }
++    auto* Dirty = const_cast<uint8_t*>(DirtyBytes);
++    uint8_t* Before = static_cast<uint8_t*>(malloc(UnitCount));
++    if (Before) {
++      memcpy(Before, Dirty, UnitCount);
++    }
++    const uint64_t T0 = NowMs();
++    size_t UnitsDirtied = 0;
++    const size_t Changed = bbr_func_hash_check(reinterpret_cast<const uint8_t*>(ImageBase), reinterpret_cast<const bbr_func_entry*>(Funcs),
++                                               FuncCount, FHash, Xr, NX, Dirty, &UnitsDirtied);
++    Log("AOT: functions %llu: matched %llu, changed %llu (JIT, %llu units), hash pass %llu ms", (unsigned long long)FuncCount,
++        (unsigned long long)(FuncCount - Changed), (unsigned long long)Changed, (unsigned long long)UnitsDirtied,
++        (unsigned long long)(NowMs() - T0));
++    for (uint64_t i = 0, Shown = 0; Before && Changed && i < FuncCount && Shown < 16; ++i) {
++      const Func& F = Funcs[i];
++      if (F.unit_count && Dirty[F.first_unit] && !Before[F.first_unit]) {
++        Log("AOT: changed function %#x-%#x (%u units)", F.start, F.end, F.unit_count);
++        ++Shown;
++      }
++    }
++    free(Before);
++  }
++  InlinePairs = static_cast<const uint32_t*>(L.Lookup("bbr_inline_pair"));
++  if (auto* PN = static_cast<const uint64_t*>(L.Lookup("bbr_inline_pair_count")); InlinePairs && PN) {
++    InlinePairN = *PN;
++    const uint64_t N = DirtyInlineCallers(false);
++    Log("AOT: %llu inline pairs; %llu caller units left to the JIT with their dirty callees", (unsigned long long)InlinePairN,
++        (unsigned long long)N);
++  } else {
++    InlinePairs = nullptr;
++  }
++  if (Flags && (*Flags & (256 | 512))) {
++    // bit 8: register bodies (bbr_unit_ifn; bbr_unit_rdstub with the entry patch, bit 5); bit 9: the library calls
++    // bbr_dispatch_r / bbr_dispatch_tail_r / bbr_unwound_r (needs the bodies). Bodies have no dirty test: a dirty unit's body
++    // must be patched, so a library with dirty units and no bbr_unit_rdstub is refused.
++    auto* Ifn = static_cast<const int32_t*>(L.Lookup("bbr_unit_ifn"));
++    auto* RDStub = static_cast<const int32_t*>(L.Lookup("bbr_unit_rdstub"));
++    uint64_t AnyDirty = 0;
++    for (uint64_t i = 0; DirtyBytes && i < UnitCount && !AnyDirty; ++i) {
++      AnyDirty = DirtyBytes[i];
++    }
++    if (!Ifn || !DirtyBytes || (AnyDirty && !RDStub)) {
++      Log("AOT: %s: register-body library without bbr_unit_ifn, or dirty units and no bbr_unit_rdstub: not used", Path);
++      return;
++    }
++    // Dirty units: a body's first instruction becomes `b bbr_r_<rva>_d` (body-to-body calls never pass bbr_<rva>; LLVM never
++    // branches to a function's entry block, so the first instruction can go).
++    uint64_t N = 0;
++    for (uint64_t i = 0; RDStub && i < UnitCount; ++i) {
++      if (!DirtyBytes[i]) {
++        continue;
++      }
++      auto* At = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(&Ifn[i]) + Ifn[i]);
++      const int64_t D = (reinterpret_cast<const uint8_t*>(&RDStub[i]) + RDStub[i]) - At;
++      if ((D & 3) || D < -(int64_t(1) << 27) || D >= (int64_t(1) << 27)) {
++        Log("AOT: register dirty stub of unit %#llx is out of branch range: not used", (unsigned long long)Units[i].vaddr);
++        return;
++      }
++      DWORD Old;
++      VirtualProtect(At, 4, PAGE_EXECUTE_READWRITE, &Old);
++      *reinterpret_cast<uint32_t*>(At) = 0x14000000u | (uint32_t(D >> 2) & 0x03ffffffu);
++      VirtualProtect(At, 4, Old, &Old);
++      FlushInstructionCache(GetCurrentProcess(), At, 4);
++      ++N;
++    }
++    SekRt.Ifn = Ifn;
++    RDStubTbl = RDStub;
++    // SEK_AOT_CENSUS=1: every register-body dispatch takes the slow path (a zero image size fails the asm hit test and the
++    // native fast path's return-address check), so bbr_dispatch counts each (site, target) pair on every thread.
++    SekRt.ImageSize = Census ? 0 : ImageSize;
++    SekRt.Dispatch = &bbr_dispatch;
++    SekRt.Tail = Census && (*Flags & 2048) ? reinterpret_cast<void (*)(CPUState*)>(&bbr_dispatch_tail_census) : &bbr_dispatch_tail;
++    if (Census) {
++      Log("AOT: census on: register dispatch through the slow path; tail sites %s", (*Flags & 2048) ? "counted" : "not in this library");
++    }
++    SekRt.Unwound = &bbr_unwound;
++    // Native fast path: off with SEK_AOT_LOG (the slow path counts natives and names them in the hot-exit list) and with
++    // SEK_AOT_NATIVE_FAST=0.
++    const char* NF = GetEnv("SEK_AOT_NATIVE_FAST");
++    SekRt.NativeCall = &SekNativeCall;
++    SekRt.NativeFast = NativeCalls && !Stats && !(NF && *NF == '0');
++    Log("AOT: register bodies on (%llu dirty bodies patched), native fast path %s", (unsigned long long)N, SekRt.NativeFast ? "on" : "off");
++    if (*Flags & 1024) {
++      // Inline caches: slots are filled only with LSE2 (ID_AA64MMFR2_EL1.AT, bits 35:32: aligned 16-byte ldp / stp are single-copy
++      // atomic). The kernel emulates the ID register read at EL0. SEK_AOT_IC=0: never fill (every site misses into the dispatch).
++      uint64_t Mmfr2;
++      asm volatile("mrs %0, ID_AA64MMFR2_EL1" : "=r"(Mmfr2));
++      const char* Ic = GetEnv("SEK_AOT_IC");
++      SekRt.IcFill = ((Mmfr2 >> 32) & 0xF) != 0 && !(Ic && *Ic == '0');
++      Log("AOT: inline caches %s (LSE2 %s)", SekRt.IcFill ? "on" : "off", ((Mmfr2 >> 32) & 0xF) ? "yes" : "no");
++    }
++  }
++  if (Flags && (*Flags & 64)) {
++    ResumeTbl = static_cast<const int32_t*>(L.Lookup("bbr_unit_resume"));
++    if (!ResumeTbl) {
++      Log("AOT: %s: resume-symbol library without bbr_unit_resume: not used", Path);
++      return;
++    }
++  }
++  // Entry patch (bbr_abi_flags bit 5): the units have no dirty test; a dirty unit's first instruction becomes `b <unit>_d`
++  // (bbr_unit_dstub, i32 PC-relative per unit; the stub calls bbr_dirty_entry). A dirty unit never runs its own code in this
++  // session and nothing enters a unit body other than at its entry, so whatever the first instruction was can go.
++  if (Flags && (*Flags & 32)) {
++    auto* DStub = static_cast<const int32_t*>(L.Lookup("bbr_unit_dstub"));
++    if (!DStub || !DirtyBytes) {
++      Log("AOT: %s: entry-patch library without bbr_unit_dstub: not used", Path);
++      return;
++    }
++    uint64_t N = 0;
++    for (uint64_t i = 0; i < UnitCount; ++i) {
++      if (!DirtyBytes[i]) {
++        continue;
++      }
++      auto* At = reinterpret_cast<uint8_t*>(Units[i].fn);
++      const int64_t D = (reinterpret_cast<const uint8_t*>(&DStub[i]) + DStub[i]) - At;
++      if ((D & 3) || D < -(int64_t(1) << 27) || D >= (int64_t(1) << 27)) {
++        Log("AOT: dirty stub of unit %#llx is out of branch range: not used", (unsigned long long)Units[i].vaddr);
++        return;
++      }
++      DWORD Old;
++      VirtualProtect(At, 4, PAGE_EXECUTE_READWRITE, &Old);
++      *reinterpret_cast<uint32_t*>(At) = 0x14000000u | (uint32_t(D >> 2) & 0x03ffffffu);  // b <unit>_d
++      VirtualProtect(At, 4, Old, &Old);
++      FlushInstructionCache(GetCurrentProcess(), At, 4);
++      ++N;
++    }
++    DStubTbl = DStub;
++    Log("AOT: %llu dirty units: entry patched", (unsigned long long)N);
++  }
++  Log("AOT: ABI %u, flags %#llx, fixed base %s", *Abi, Flags ? (unsigned long long)*Flags : 0ull,
++      L.Lookup("bbr_fixed_image_base") && *static_cast<const uint64_t*>(L.Lookup("bbr_fixed_image_base")) ? "yes" : "no");
++  Stubs = static_cast<std::atomic<uintptr_t>*>(calloc(UnitCount, sizeof(uintptr_t)));
++  if (Stats) {
++    EntryDisp = static_cast<std::atomic<uint32_t>*>(calloc(UnitCount, sizeof(uint32_t)));
++    EntryResume = static_cast<std::atomic<uint32_t>*>(calloc(UnitCount, sizeof(uint32_t)));
++    if (!EntryDisp || !EntryResume) {
++      EntryDisp = EntryResume = nullptr;
++    }
++  }
++  StubArena = static_cast<uint8_t*>(VirtualAlloc(nullptr, StubArenaSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
++  if (!Stubs || !StubArena || !FEXCore::Aot::EnterAddress) {
++    Log("AOT: no memory for stubs, or the dispatcher has no AOT entry: not used");
++    return;
++  }
++  LibBase = reinterpret_cast<uint64_t>(L.Base);
++  LoadTid = CurrentTid();
++  FEXCore::Aot::Lookup = &Lookup;
++  Log("AOT: resume entries %s", HasResume ? "on" : "off");
++  Log("AOT: %s: %llu units at %p for the image at %#llx (%llu MB)", Path, (unsigned long long)UnitCount, L.Base,
++      (unsigned long long)ImageBase, (unsigned long long)(ImageSize >> 20));
++}
++
++void PruneStaleAfterContext(void* Frame) {
++  auto* F = static_cast<FEXCore::Core::CpuStateFrame*>(Frame);
++  if (F && F->AotPending) {
++    PruneStale(&F->State);
++  }
++}
++
++bool AtExit {};
++void DescribeNative(uint64_t A, char* Out, size_t N);
++void ReportUnalignedSites(unsigned Max);
++void WriteSitesFile();
++void WriteEntriesFile();
++void WriteCallersFile();
++void ReportAtExit() {
++  AtExit = true;
++  ProfMaybeWrite(true);
++  Report();
++}
++void Report() {
++  // the counters exist only with SEK_AOT_LOG (Stats); SEK_AOT_STATUS writes the load and event lines only
++  if (!FEXCore::Aot::Lookup || !Stats) {
++    return;
++  }
++  {
++    uint64_t Ticks, Freq;
++    asm volatile("mrs %0, cntvct_el0" : "=r"(Ticks));
++    asm volatile("mrs %0, cntfrq_el0" : "=r"(Freq));
++    static uint64_t PrevMs;
++    const uint64_t Ms = Freq ? Ticks / (Freq / 1000 ? Freq / 1000 : 1) : 0;
++    Log("AOT report at %llu ms (+%llu ms since the last)", (unsigned long long)Ms, (unsigned long long)(PrevMs ? Ms - PrevMs : 0));
++    PrevMs = Ms;
++  }
++  Log("AOT ret-only targets %llu, forwarders followed %llu", (unsigned long long)StatRetOnly.load(), (unsigned long long)StatForwarders.load());
++  Log("AOT native calls: %llu (%llu through the FFS), not taken: misaligned %llu, native return address %llu", (unsigned long long)StatNative.load(),
++      (unsigned long long)StatNativeFfs.load(), (unsigned long long)StatNativeMisaligned.load(), (unsigned long long)StatNativeEcReturn.load());
++  Log("AOT stale native-call records popped: %llu", (unsigned long long)StatStale.load());
++  Log("AOT leaves (state %d): enter %llu leave %llu tls %llu getlast %llu/%llu setlast %llu/%llu, real calls %llu", LeafState.load(),
++      (unsigned long long)StatLeaf[LeafEnterCs].load(), (unsigned long long)StatLeaf[LeafLeaveCs].load(),
++      (unsigned long long)StatLeaf[LeafTlsGetValue].load(), (unsigned long long)StatLeaf[LeafGetLastError].load(),
++      (unsigned long long)StatLeaf[LeafRtlGetLastError].load(), (unsigned long long)StatLeaf[LeafSetLastError].load(),
++      (unsigned long long)StatLeaf[LeafRtlSetLastError].load(), (unsigned long long)StatLeafSlow.load());
++  {
++    uint64_t DirtyNow = 0;
++    for (uint64_t i = 0; DirtyBytes && i < UnitCount; ++i) {
++      DirtyNow += DirtyBytes[i] != 0;
++    }
++    Log("AOT dirty: units marked now %llu, dirty entries %llu", (unsigned long long)DirtyNow, (unsigned long long)StatDirtyEntry.load());
++    {
++      // top 12 dirty-entry keys (cumulative): unit, demoted?, what it returns to (host pc: library unit or outside), thread
++      unsigned Best[12];
++      uint64_t BestN[12];
++      unsigned Have = 0;
++      for (unsigned i = 0; i < DirtyHistSlots; ++i) {
++        const uint64_t N = DirtyHist[i].Count.load(std::memory_order_relaxed);
++        if (!N || (Have == 12 && N <= BestN[11])) {
++          continue;
++        }
++        unsigned k = Have < 12 ? Have++ : 11;
++        while (k && BestN[k - 1] < N) {
++          Best[k] = Best[k - 1];
++          BestN[k] = BestN[k - 1];
++          --k;
++        }
++        Best[k] = i;
++        BestN[k] = N;
++      }
++      for (unsigned k = 0; k < Have; ++k) {
++        const auto& E = DirtyHist[Best[k]];
++        const uint64_t V = E.Vaddr.load() - 1, H = E.Host.load(), T = E.Tid.load();
++        const Unit* U = Find(V);
++        const bool Dem = U && UnitDemoted && UnitDemoted[U - Units].load();
++        const uint64_t HostRva = UnitRvaAt(H);
++        Log("  dirty entry: unit %#llx%s x%llu, returns to host %#llx (%s%#llx), guest [rsp] lo %#llx, tid %llu", (unsigned long long)V,
++            Dem ? " (demoted)" : "", (unsigned long long)BestN[k], (unsigned long long)H,
++            HostRva != ~0ull ? "library unit rva " : "outside the library: ", (unsigned long long)(HostRva != ~0ull ? HostRva : H),
++            (unsigned long long)(T & 0xffffffffu), (unsigned long long)(T >> 32));
++      }
++      if (DirtyHistFull.load()) {
++        Log("  dirty entry histogram full: %llu not counted", (unsigned long long)DirtyHistFull.load());
++      }
++    }
++    bool Shown[ThreadSlots] = {};
++    for (int Round = 0; Round < 4; ++Round) {
++      unsigned Best = ThreadSlots;
++      for (unsigned i = 0; i < ThreadSlots; ++i) {
++        if (!Shown[i] && TStat[i].Tid.load() && (Best == ThreadSlots || TStat[i].Dispatch.load() + TStat[i].Tail.load() >
++                                                                           TStat[Best].Dispatch.load() + TStat[Best].Tail.load())) {
++          Best = i;
++        }
++      }
++      if (Best == ThreadSlots) {
++        break;
++      }
++      Shown[Best] = true;
++      auto& T = TStat[Best];
++      Log("AOT thread %#llx: dispatch %llu tail %llu native %llu leaves %llu", (unsigned long long)T.Tid.load(),
++          (unsigned long long)T.Dispatch.load(), (unsigned long long)T.Tail.load(), (unsigned long long)T.Native.load(),
++          (unsigned long long)T.Leaf.load());
++    }
++  }
++  {
++    static unsigned Reports;
++    if (Census && Stats && ++Reports % 6 == 0) {
++      CensusDump();
++    }
++  }
++  {
++    extern std::atomic<uint64_t> StatUnalignedFaults;
++    static uint64_t PrevUnal;
++    const uint64_t U = StatUnalignedFaults.load(std::memory_order_relaxed);
++    Log("AOT unaligned faults: %llu (+%llu since the last report)", (unsigned long long)U, (unsigned long long)(U - PrevUnal));
++    extern std::atomic<uint64_t> StatGuestInvalidations;  // Module.cpp: InvalidateGuestCode calls (demotions + bbr_trap LeaveToJit)
++    Log("AOT full guest-code invalidations (all threads): %llu", (unsigned long long)StatGuestInvalidations.load());
++    extern std::atomic<uint64_t> StatCodeChanges;
++    Log("AOT guest code writes seen: %llu (units left to the JIT by demotion or writes: %llu)", (unsigned long long)StatCodeChanges.load(), (unsigned long long)StatDemoted.load());
++    PrevUnal = U;
++    if (U) {
++      Log("AOT unaligned demotions: %llu (after %u faults per unit)", (unsigned long long)StatDemoted.load(), DemoteAfter);
++      ReportUnalignedSites(AtExit ? ~0u : 64u);
++      WriteSitesFile();
++    }
++  }
++  WriteEntriesFile();
++  WriteCallersFile();
++  Log("AOT nested JIT runs: %llu (not taken, low stack: %llu)", (unsigned long long)StatNested.load(), (unsigned long long)StatNestedLowStack.load());
++  for (auto& Site : StaleSites) {
++    if (Site.Count.load()) {
++      Log("  stale return %#llx (rva %#llx) x%llu", (unsigned long long)Site.Rip.load(), (unsigned long long)(Site.Rip.load() - ImageBase),
++          (unsigned long long)Site.Count.load());
++    }
++  }
++  Log("AOT resume: stubs %llu, runs %llu (cached %llu, scanned %llu), failed %llu", (unsigned long long)StatResumeStubs.load(),
++      (unsigned long long)StatResumeRuns.load(), (unsigned long long)StatResumeCached.load(), (unsigned long long)StatResumeScanned.load(),
++      (unsigned long long)StatResumeFail.load());
++  Log("AOT stats: lookups %llu, stubs %llu, dispatch hit %llu miss %llu, tail hit %llu miss %llu, traps %llu", (unsigned long long)StatLookups.load(),
++      (unsigned long long)StatStubs.load(), (unsigned long long)StatDispatchHit.load(), (unsigned long long)StatDispatchMiss.load(),
++      (unsigned long long)StatTailHit.load(), (unsigned long long)StatTailMiss.load(), (unsigned long long)StatTraps.load());
++  Log("  hot exits since the last report (kind, address, count):");
++  for (int Round = 0; Round < 40; ++Round) {
++    unsigned Best = MissSlots;
++    for (unsigned i = 0; i < MissSlots; ++i) {
++      if (Misses[i].Count.load() && (Best == MissSlots || Misses[i].Count.load() > Misses[Best].Count.load())) {
++        Best = i;
++      }
++    }
++    if (Best == MissSlots) {
++      break;
++    }
++    const uint64_t K = Misses[Best].Addr.load();
++    const uint64_t A = K & ((1ull << 62) - 1);
++    char Name[160];
++    Name[0] = 0;
++    if ((K >> 62) == 0 && Round < 16) {
++      DescribeNative(A, Name, sizeof(Name));
++    }
++    Log("  %s %#llx (rva %#llx) x%llu %s", (K >> 62) == 1 ? "miss call" : (K >> 62) == 2 ? "miss jump" : (K >> 62) == 0 ? "native" : "resume", (unsigned long long)A, (unsigned long long)(A - ImageBase),
++        (unsigned long long)Misses[Best].Count.load(), Name);
++    Misses[Best].Count.store(0);
++  }
++  for (auto& M : Misses) {  // free every slot: the next interval records its own hot keys
++    M.Addr.store(0);
++    M.Count.store(0);
++  }
++}
++} // namespace FEX::Windows::Aot
++
++namespace FEX::Windows::Aot {
++bool IsAotCode(uint64_t Pc) {
++  return LibBase && Pc - LibBase < LibSize;
++}
++
++std::atomic<uint64_t> StatUnalignedFaults {};
++// Per-site histogram of the emulated unaligned ordered accesses (lever 7 hybrid: the sites that fault in the game get their
++// alignment test back). Key = fault pc - LibBase + 1; cumulative over the run; MainCount = faults on the thread that loaded the
++// library (the game's main thread).
++constexpr unsigned UnalSlots = 4096;
++struct UnalSlot {
++  std::atomic<uint64_t> Off, Count, MainCount;
++};
++UnalSlot UnalSites[UnalSlots];
++std::atomic<uint64_t> UnalOverflow {};
++// Lever 7 safety net: a unit that keeps faulting on unaligned ordered accesses (a site the hybrid list missed) is demoted to
++// the JIT after SEK_AOT_FAULT_DEMOTE faults (default 64, 0 = off), the way a load-time dirty unit is: bbr_dirty byte, entry
++// patch (bit 5: bbr_<rva> -> b <unit>_d; bits 5+8: body -> b bbr_r_<rva>_d), the dispatch cache slot cleared, the JIT's
++// lookup for its address invalidated. The invocation that is running finishes natively (each fault still emulated).
++std::atomic<uint16_t>* UnitFaults {};
++std::atomic<uint8_t>* UnitDemoted {};
++std::atomic<bool> UnitFaultsBusy {};
++uint64_t UnitIndexAt(uint64_t Pc);
++// Runtime patch of a live entry: architecturally safe only over a NOP (other cores may be executing it), so anything else is
++// left alone (older libraries; rebuild-tool emits patchable-function-entry NOPs under --entry-patch from 0016 on). Without the
++// patch the unit stays reachable only by direct body-to-body calls; the dispatch paths see the dirty byte.
++bool PatchBranch(uint8_t* At, const int32_t* Tbl, uint64_t I) {
++  const int64_t D = (reinterpret_cast<const uint8_t*>(&Tbl[I]) + Tbl[I]) - At;
++  if ((D & 3) || D < -(int64_t(1) << 27) || D >= (int64_t(1) << 27) ||
++      reinterpret_cast<const std::atomic<uint32_t>*>(At)->load(std::memory_order_relaxed) != 0xD503201Fu) {
++    return false;
++  }
++  DWORD Old;
++  VirtualProtect(At, 4, PAGE_EXECUTE_READWRITE, &Old);
++  reinterpret_cast<std::atomic<uint32_t>*>(At)->store(0x14000000u | (uint32_t(D >> 2) & 0x03ffffffu), std::memory_order_release);
++  VirtualProtect(At, 4, Old, &Old);
++  FlushInstructionCache(GetCurrentProcess(), At, 4);
++  return true;
++}
++void EnsureDemoteArrays();
++void DemoteUnit(uint64_t I, unsigned Faults, bool Invalidate = true) {
++  if (!DirtyBytes) {
++    return;
++  }
++  EnsureDemoteArrays();
++  if (!UnitDemoted) {
++    return;
++  }
++  const bool First = UnitDemoted[I].exchange(1) == 0;
++  const_cast<volatile uint8_t*>(DirtyBytes)[I] = 1;
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++  if (First) {
++    const char* Entry = "-";
++    const char* Body = "-";
++    if (DStubTbl) {
++      Entry = PatchBranch(reinterpret_cast<uint8_t*>(Units[I].fn), DStubTbl, I) ? "patched" : "not patched (no nop)";
++    }
++    if (RDStubTbl && SekRt.Ifn) {
++      Body = PatchBranch(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(&SekRt.Ifn[I]) + SekRt.Ifn[I]), RDStubTbl, I) ? "patched"
++                                                                                                                            : "not patched (no nop)";
++    }
++    StatDemoted.fetch_add(1, std::memory_order_relaxed);
++    if (Faults) {
++      Log("AOT: unit rva %#llx demoted after %u unaligned faults (entry %s, body %s)", (unsigned long long)Units[I].vaddr, Faults, Entry, Body);
++    } else {
++      Log("AOT: unit rva %#llx left to the JIT: its guest code was written (entry %s, body %s)", (unsigned long long)Units[I].vaddr, Entry, Body);
++    }
++  }
++  // The dispatch cache may still hold the unit as usable (also redone every DemoteAfter faults, in case a thread re-cached it
++  // between its dirty check and our store).
++  const uint64_t Rva = Units[I].vaddr;
++  std::atomic<uint64_t>& Slot = UnitSlots[(Rva * 0x9E3779B97F4A7C15ull) >> 48];
++  if ((Slot.load(std::memory_order_relaxed) >> 32) == Rva + 1) {
++    Slot.store((Rva + 1) << 32 | NoUnit, std::memory_order_relaxed);
++  }
++  if (First && Invalidate) {
++    // Every thread's cached lookup too: with the code buffers alone, the dispatcher kept entering the unit's old stub, its dirty
++    // test sent it back, and the thread looped (2026-12-13, so_w64_trap: 8.7 G dirty entries, the game hung).
++    InvalidateGuestCode(ImageBase + Rva, 1);
++  }
++}
++void WriteSitesFile();
++std::atomic<uint64_t> SitesWrittenMs {};
++std::atomic<bool> SitesWriting {};
++void EnsureDemoteArrays() {
++  if (UnitFaults || !UnitCount) {
++    return;
++  }
++  bool Expected = false;
++  if (UnitFaultsBusy.compare_exchange_strong(Expected, true)) {
++    auto* D = static_cast<std::atomic<uint8_t>*>(calloc(UnitCount, 1));
++    auto* F = static_cast<std::atomic<uint16_t>*>(calloc(UnitCount, sizeof(uint16_t)));
++    if (D && F) {
++      UnitDemoted = D;
++      std::atomic_thread_fence(std::memory_order_release);
++      UnitFaults = F;
++    }
++  }
++}
++std::atomic<uint64_t> StatCodeChanges {};
++bool CodeWrites = true;  // SEK_AOT_CODE_WRITES=0: guest code writes leave the units as they are (the old behaviour)
++void NoteCodeChanged(uint64_t Address, uint64_t Size) {
++  if (!CodeWrites || !DirtyBytes || !Units || !UnitEnd || !Size) {
++    return;
++  }
++  const uint64_t Lo = Address - ImageBase;
++  if (Lo >= ImageSize) {
++    return;
++  }
++  const uint64_t Hi = std::min<uint64_t>(Lo + Size, ImageSize);
++  if (Hi - Lo > (1u << 20)) {
++    Log("AOT: code write of %llu bytes at rva %#llx: too large to mark units, ignored", (unsigned long long)(Hi - Lo), (unsigned long long)Lo);
++    return;
++  }
++  if (StatCodeChanges.fetch_add(1, std::memory_order_relaxed) < 32) {
++    Log("AOT: code change notice at rva %#llx, %llu bytes", (unsigned long long)Lo, (unsigned long long)(Hi - Lo));
++  }
++  // Every function touching the range (probed every 16 bytes and at the last byte), then its units that overlap the range.
++  const Func* Last = nullptr;
++  bool Demoted = false;
++  for (uint64_t Off = Lo;; Off = std::min(Off + 16, Hi - 1)) {
++    if (const Func* F = FindFunc(Off); F && F != Last) {
++      Last = F;
++      for (uint32_t i = 0; i < F->unit_count; ++i) {
++        const uint64_t Ui = F->first_unit + i;
++        if (Units[Ui].vaddr < Hi && UnitEnd[Ui] > Lo && !DirtyBytes[Ui]) {
++          DemoteUnit(Ui, 0, false);
++          Demoted = true;
++        }
++      }
++    }
++    if (Off >= Hi - 1) {
++      break;
++    }
++  }
++  if (Demoted && InlinePairs) {
++    if (const uint64_t N = DirtyInlineCallers(true)) {
++      Log("AOT: code write at rva %#llx: %llu units of functions that inlined it left to the JIT", (unsigned long long)Lo, (unsigned long long)N);
++    }
++  }
++}
++uint64_t DirtyInlineCallers(bool Runtime) {
++  if (!InlinePairs || !InlinePairN || !DirtyBytes || !Funcs || !FuncCount) {
++    return 0;
++  }
++  auto AnyDirty = [](const Func* F) {
++    for (uint32_t i = 0; i < F->unit_count; ++i) {
++      const uint64_t U = F->first_unit + i;
++      if (DirtyBytes[U] && !(LibDirty && LibDirty[U])) {
++        return true;
++      }
++    }
++    return false;
++  };
++  uint64_t N = 0;
++  for (int Pass = 0; Pass < 16; ++Pass) {
++    uint64_t Now = 0;
++    for (uint64_t p = 0; p < InlinePairN; ++p) {
++      const Func* Callee = FindFunc(InlinePairs[2 * p + 1]);
++      const Func* Caller = FindFunc(InlinePairs[2 * p]);
++      if (!Callee || !Caller || Caller == Callee || !AnyDirty(Callee)) {
++        continue;
++      }
++      for (uint32_t i = 0; i < Caller->unit_count; ++i) {
++        const uint64_t Ui = Caller->first_unit + i;
++        if (Ui < UnitCount && !DirtyBytes[Ui]) {
++          if (Runtime) {
++            DemoteUnit(Ui, 0, false);
++          } else {
++            const_cast<uint8_t*>(DirtyBytes)[Ui] = 1;
++          }
++          ++Now;
++        }
++      }
++    }
++    N += Now;
++    if (!Now) {
++      break;
++    }
++  }
++  return N;
++}
++void NoteUnalignedFault(uint64_t Pc) {
++  if (DemoteAfter && DirtyBytes) {
++    EnsureDemoteArrays();
++    if (UnitFaults) {
++      const uint64_t I = UnitIndexAt(Pc);
++      if (I != ~0ull) {
++        const unsigned C = UnitFaults[I].fetch_add(1, std::memory_order_relaxed) + 1u;
++        if (C >= DemoteAfter && (C - DemoteAfter) % DemoteAfter == 0) {
++          DemoteUnit(I, C);
++        }
++      }
++    }
++  }
++  const uint64_t N = StatUnalignedFaults.fetch_add(1, std::memory_order_relaxed) + 1;
++  const uint64_t Key = Pc - LibBase + 1;
++  const bool Main = CurrentTid() == LoadTid;
++  bool Placed = false;
++  for (unsigned i = 0, h = (unsigned)((Key * 0x9E3779B97F4A7C15ull) >> 52); i < 64; ++i, h = (h + 1) % UnalSlots) {
++    uint64_t Cur = UnalSites[h].Off.load(std::memory_order_relaxed);
++    if (Cur == 0 && UnalSites[h].Off.compare_exchange_strong(Cur, Key)) {
++      Cur = Key;
++    }
++    if (Cur == Key) {
++      UnalSites[h].Count.fetch_add(1, std::memory_order_relaxed);
++      if (Main) {
++        UnalSites[h].MainCount.fetch_add(1, std::memory_order_relaxed);
++      }
++      Placed = true;
++      break;
++    }
++  }
++  if (!Placed) {
++    UnalOverflow.fetch_add(1, std::memory_order_relaxed);
++  }
++  if (N <= 20 || Trace) {
++    Log("AOT: unaligned ordered access at lib+%#llx (fault %llu)", (unsigned long long)(Pc - LibBase), (unsigned long long)N);
++  }
++  // SEK_AOT_SITES without SEK_AOT_LOG: the site file (its header has the total) at the first fault and then at most every 10 s,
++  // so a log-off run reports its fault count without the log-on costs (no faults: no file).
++  if (!Stats && SitesPath[0] && (N == 1 || (N & 255) == 0)) {
++    uint64_t Ticks, Freq;
++    asm volatile("mrs %0, cntvct_el0" : "=r"(Ticks));
++    asm volatile("mrs %0, cntfrq_el0" : "=r"(Freq));
++    const uint64_t Now = Freq ? Ticks / (Freq / 1000 ? Freq / 1000 : 1) : 0;
++    uint64_t Last = SitesWrittenMs.load();
++    bool Idle = false;
++    if ((N == 1 || Now - Last >= 10000) && SitesWrittenMs.compare_exchange_strong(Last, Now) &&
++        SitesWriting.compare_exchange_strong(Idle, true)) {
++      WriteSitesFile();
++      SitesWriting.store(false);
++    }
++  }
++}
++
++// The guest rva of the unit holding lib offset Off (highest entry address not above it), 0 if none.
++// Code address -> unit: every entry point a unit has in the library (the memory entry bbr_<rva>, the register body
++// bbr_r_<rva> with bit 8, the resume copy <rva>_r with bit 6), sorted once on first use; a pc maps to the closest entry
++// point not above it. (Bodies and thin entries live in different sections, so the memory entries alone misattribute body pcs.)
++struct FnUnit {
++  uint64_t Fn, Unit;
++};
++FnUnit* UnitIndex {};
++uint64_t UnitIndexN {};
++std::atomic<bool> UnitIndexBusy {};
++uint64_t UnitIndexAt(uint64_t Pc) {  // ~0 if none
++  if (!UnitIndex && UnitCount) {
++    bool Expected = false;
++    if (UnitIndexBusy.compare_exchange_strong(Expected, true)) {
++      const uint64_t Max = UnitCount * 3;
++      auto* Ix = static_cast<FnUnit*>(VirtualAlloc(nullptr, Max * sizeof(FnUnit), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++      if (Ix) {
++        uint64_t N = 0;
++        for (uint64_t i = 0; i < UnitCount; ++i) {
++          Ix[N++] = {reinterpret_cast<uint64_t>(Units[i].fn), i};
++          if (SekRt.Ifn) {
++            Ix[N++] = {reinterpret_cast<uint64_t>(&SekRt.Ifn[i]) + SekRt.Ifn[i], i};
++          }
++          if (ResumeTbl) {
++            Ix[N++] = {reinterpret_cast<uint64_t>(&ResumeTbl[i]) + ResumeTbl[i], i};
++          }
++        }
++        std::sort(Ix, Ix + N, [](const FnUnit& A, const FnUnit& B) { return A.Fn < B.Fn; });
++        UnitIndexN = N;
++        std::atomic_thread_fence(std::memory_order_release);
++        UnitIndex = Ix;
++      }
++    } else {
++      while (!UnitIndex) {  // another thread is sorting (once, ~0.1 s)
++        YieldProcessor();
++      }
++    }
++  }
++  if (!UnitIndex) {
++    return ~0ull;
++  }
++  uint64_t Lo = 0, Hi = UnitIndexN;  // first entry with Fn > Pc
++  while (Lo < Hi) {
++    const uint64_t M = (Lo + Hi) / 2;
++    if (UnitIndex[M].Fn <= Pc) {
++      Lo = M + 1;
++    } else {
++      Hi = M;
++    }
++  }
++  return Lo ? UnitIndex[Lo - 1].Unit : ~0ull;
++}
++uint64_t UnitRvaAt(uint64_t Pc) {
++  const uint64_t I = UnitIndexAt(Pc);
++  if (I != ~0ull) {
++    return Units[I].vaddr;
++  }
++  uint64_t BestFn = 0, BestVaddr = 0;
++  for (uint64_t i = 0; i < UnitCount; ++i) {
++    const uint64_t Fn = reinterpret_cast<uint64_t>(Units[i].fn);
++    if (Fn <= Pc && Fn > BestFn) {
++      BestFn = Fn;
++      BestVaddr = Units[i].vaddr;
++    }
++  }
++  return BestVaddr;
++}
++// Top (unit, caller) pairs into <EntriesPath minus .entries>.callers: unit rva, return address, where it is (image: rva and
++// whether a unit covers it; else native EC / other), count. Cumulative.
++void WriteCallersFile() {
++  if (!CallerProbeOn || !EntriesPath[0]) {
++    return;
++  }
++  constexpr unsigned Top = 3000;
++  static uint32_t Best[Top];
++  static uint64_t BestN[Top];
++  static char Buf[Top * 96 + 256];
++  unsigned Have = 0;
++  for (unsigned i = 0; i < CallerSlots; ++i) {
++    const uint64_t N = Callers[i].Count.load(std::memory_order_relaxed);
++    if (!N || (Have == Top && N <= BestN[Top - 1])) {
++      continue;
++    }
++    unsigned k = Have < Top ? Have++ : Top - 1;
++    while (k && BestN[k - 1] < N) {
++      Best[k] = Best[k - 1];
++      BestN[k] = BestN[k - 1];
++      --k;
++    }
++    Best[k] = i;
++    BestN[k] = N;
++  }
++  size_t L = snprintf(Buf, sizeof(Buf), "# stub entries by caller (cumulative), full %llu\n# unit rva\treturn address\twhere\tcount\n",
++                      (unsigned long long)CallersFull.load());
++  for (unsigned k = 0; k < Have && L + 96 < sizeof(Buf); ++k) {
++    const uint64_t Key = Callers[Best[k]].Key.load();
++    const uint64_t Ui = (Key >> 40) - 1, RetLo = Key & ((1ull << 40) - 1);
++    const uint64_t Ret = RetLo | (ImageBase & ~((1ull << 40) - 1));  // the image sits below 2^40: low bits suffice for it
++    char Where[64];
++    if (Ret - ImageBase < ImageSize) {
++      snprintf(Where, sizeof(Where), "image rva %#llx %s", (unsigned long long)(Ret - ImageBase),
++               FindFunc(Ret - ImageBase) ? "(function with units)" : "(no units)");
++    } else {
++      snprintf(Where, sizeof(Where), "outside the image (%s)", IsEc(RetLo) ? "native EC" : "other");
++    }
++    L += snprintf(Buf + L, sizeof(Buf) - L, "%#llx\t%#llx\t%s\t%llu\n", (unsigned long long)Units[Ui].vaddr, (unsigned long long)RetLo, Where,
++                  (unsigned long long)BestN[k]);
++  }
++  char Path[1100];
++  snprintf(Path, sizeof(Path), "%s", EntriesPath);
++  if (char* Dot = strstr(Path, ".entries")) {
++    strcpy(Dot, ".callers");
++  } else {
++    strncat(Path, ".callers", sizeof(Path) - strlen(Path) - 1);
++  }
++  wchar_t W[1100];
++  size_t i = 0;
++  for (; Path[i] && i < 1099; ++i) {
++    W[i] = (unsigned char)Path[i];
++  }
++  W[i] = 0;
++  HANDLE F = CreateFileW(W, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (F != INVALID_HANDLE_VALUE) {
++    DWORD Wr;
++    WriteFile(F, Buf, (DWORD)L, &Wr, nullptr);
++    CloseHandle(F);
++  }
++}
++
++// Top memory-entry units into EntriesPath (overwritten each report), cumulative.
++void WriteEntriesFile() {
++  if (!EntriesPath[0] || !EntryDisp || !UnitCount) {
++    return;
++  }
++  constexpr unsigned Top = 2000;
++  static uint32_t Best[Top];
++  static uint64_t BestN[Top];
++  static char Buf[Top * 80 + 512];
++  unsigned Have = 0;
++  uint64_t SumStub = 0, SumDisp = 0, SumRes = 0;
++  auto StubCount = [](uint64_t i) -> uint64_t {
++    const uintptr_t St = Stubs[i].load(std::memory_order_relaxed);
++    return St ? reinterpret_cast<const std::atomic<uint64_t>*>(St + 64)->load(std::memory_order_relaxed) : 0;
++  };
++  for (uint64_t i = 0; i < UnitCount; ++i) {
++    const uint64_t A = StubCount(i), B = EntryDisp[i].load(std::memory_order_relaxed), C = EntryResume[i].load(std::memory_order_relaxed);
++    SumStub += A;
++    SumDisp += B;
++    SumRes += C;
++    const uint64_t N = A + B + C;
++    if (!N || (Have == Top && N <= BestN[Top - 1])) {
++      continue;
++    }
++    unsigned k = Have < Top ? Have++ : Top - 1;  // insertion into the sorted top list
++    while (k && BestN[k - 1] < N) {
++      Best[k] = Best[k - 1];
++      BestN[k] = BestN[k - 1];
++      --k;
++    }
++    Best[k] = (uint32_t)i;
++    BestN[k] = N;
++  }
++  Log("AOT memory entries (cumulative): stub %llu, dispatch/tail/unwound %llu, resume %llu", (unsigned long long)SumStub,
++      (unsigned long long)SumDisp, (unsigned long long)SumRes);
++  size_t L = snprintf(Buf, sizeof(Buf),
++                      "# memory-ABI entries per unit, cumulative: stub %llu, dispatch/tail/unwound %llu, resume %llu\n# unit rva\ttotal\tstub (JIT, callbacks)\tdispatch/tail/unwound\tresume\n",
++                      (unsigned long long)SumStub, (unsigned long long)SumDisp, (unsigned long long)SumRes);
++  for (unsigned k = 0; k < Have && L + 80 < sizeof(Buf); ++k) {
++    const uint64_t i = Best[k];
++    L += snprintf(Buf + L, sizeof(Buf) - L, "%#llx\t%llu\t%llu\t%llu\t%llu\n", (unsigned long long)Units[i].vaddr, (unsigned long long)BestN[k],
++                  (unsigned long long)StubCount(i), (unsigned long long)EntryDisp[i].load(), (unsigned long long)EntryResume[i].load());
++  }
++  wchar_t W[1024];
++  size_t i = 0;
++  for (; EntriesPath[i] && i < 1023; ++i) {
++    W[i] = (unsigned char)EntriesPath[i];
++  }
++  W[i] = 0;
++  HANDLE F = CreateFileW(W, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (F != INVALID_HANDLE_VALUE) {
++    DWORD Wr;
++    WriteFile(F, Buf, (DWORD)L, &Wr, nullptr);
++    CloseHandle(F);
++  }
++}
++
++// "dll!Export+0xoff" for a native code address (the report's hot exits; the system DLLs are relocated, so an address alone says
++// nothing): RtlPcToFileHeader for the module, its export directory for the name and the nearest export not above the address.
++void DescribeNative(uint64_t A, char* Out, size_t N) {
++  Out[0] = 0;
++  void* Base = nullptr;
++  if (!RtlPcToFileHeader(reinterpret_cast<void*>(A), &Base) || !Base) {
++    return;
++  }
++  const auto* B = static_cast<const uint8_t*>(Base);
++  const auto* Dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(B);
++  const auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(B + Dos->e_lfanew);
++  const auto& Dir = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
++  if (!Dir.VirtualAddress) {
++    snprintf(Out, N, "?+%#llx", (unsigned long long)(A - reinterpret_cast<uint64_t>(Base)));
++    return;
++  }
++  const auto* E = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(B + Dir.VirtualAddress);
++  const auto* Fns = reinterpret_cast<const uint32_t*>(B + E->AddressOfFunctions);
++  const auto* Names = reinterpret_cast<const uint32_t*>(B + E->AddressOfNames);
++  const auto* Ords = reinterpret_cast<const uint16_t*>(B + E->AddressOfNameOrdinals);
++  const uint64_t Off = A - reinterpret_cast<uint64_t>(Base);
++  const char* Best = nullptr;
++  uint64_t BestRva = 0;
++  // ARM64EC exports point at x64 fast-forward thunks (.hexpthk); the native code is where the thunk jumps (ThroughFfs).
++  for (uint32_t i = 0; i < E->NumberOfNames; ++i) {
++    uint32_t Rva = Fns[Ords[i]];
++    if (Rva >= Dir.VirtualAddress && Rva < Dir.VirtualAddress + Dir.Size) {
++      continue;  // forwarder
++    }
++    if (const uint64_t T = ThroughFfs(reinterpret_cast<uint64_t>(B) + Rva)) {
++      if (T - reinterpret_cast<uint64_t>(B) < Nt->OptionalHeader.SizeOfImage) {
++        Rva = (uint32_t)(T - reinterpret_cast<uint64_t>(B));
++      }
++    }
++    if (Rva <= Off && Rva >= BestRva) {
++      BestRva = Rva;
++      Best = reinterpret_cast<const char*>(B + Names[i]);
++    }
++  }
++  snprintf(Out, N, "%s!%s+%#llx", reinterpret_cast<const char*>(B + E->Name), Best ? Best : "?", (unsigned long long)(Off - BestRva));
++}
++
++// All nonzero sites, highest count first, into SitesPath (overwritten).
++void WriteSitesFile() {
++  if (!SitesPath[0]) {
++    return;
++  }
++  static uint32_t Order[UnalSlots];
++  static char Buf[UnalSlots * 96 + 256];
++  unsigned N = 0;
++  for (unsigned i = 0; i < UnalSlots; ++i) {
++    if (UnalSites[i].Count.load(std::memory_order_relaxed)) {
++      Order[N++] = i;
++    }
++  }
++  std::sort(Order, Order + N, [](uint32_t A, uint32_t B) { return UnalSites[A].Count.load() > UnalSites[B].Count.load(); });
++  extern std::atomic<uint64_t> StatUnalignedFaults;
++  size_t L = snprintf(Buf, sizeof(Buf), "# unaligned faults %llu, sites %u, overflowed faults %llu\n# lib offset\tunit rva\tcount\tmain thread\tdemoted\n",
++                      (unsigned long long)StatUnalignedFaults.load(), N, (unsigned long long)UnalOverflow.load());
++  for (unsigned k = 0; k < N && L + 96 < sizeof(Buf); ++k) {
++    const auto& S = UnalSites[Order[k]];
++    const uint64_t Off = S.Off.load() - 1;
++    const uint64_t Ui = UnitIndexAt(LibBase + Off);
++    const unsigned Dem = (Ui != ~0ull && UnitDemoted) ? UnitDemoted[Ui].load() : 0;
++    L += snprintf(Buf + L, sizeof(Buf) - L, "%#llx\t%#llx\t%llu\t%llu\t%u\n", (unsigned long long)Off,
++                  (unsigned long long)(Ui != ~0ull ? Units[Ui].vaddr : 0), (unsigned long long)S.Count.load(),
++                  (unsigned long long)S.MainCount.load(), Dem);
++  }
++  wchar_t W[1024];
++  size_t i = 0;
++  for (; SitesPath[i] && i < 1023; ++i) {
++    W[i] = (unsigned char)SitesPath[i];
++  }
++  W[i] = 0;
++  HANDLE F = CreateFileW(W, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (F != INVALID_HANDLE_VALUE) {
++    DWORD Wr;
++    WriteFile(F, Buf, (DWORD)L, &Wr, nullptr);
++    CloseHandle(F);
++  }
++}
++
++// Cumulative counts, highest first; Max sites (all with ~0u). Faults on the loading (main) thread in brackets.
++void ReportUnalignedSites(unsigned Max) {
++  static bool Taken[UnalSlots];
++  for (bool& T : Taken) {
++    T = false;
++  }
++  unsigned Sites = 0;
++  for (auto& S : UnalSites) {
++    Sites += S.Count.load(std::memory_order_relaxed) != 0;
++  }
++  Log("AOT unaligned sites: %u (overflowed faults %llu), %s:", Sites, (unsigned long long)UnalOverflow.load(),
++      Max == ~0u ? "all" : "top 64");
++  for (unsigned Round = 0; Round < Max && Round < Sites; ++Round) {
++    unsigned Best = UnalSlots;
++    for (unsigned i = 0; i < UnalSlots; ++i) {
++      if (!Taken[i] && UnalSites[i].Count.load(std::memory_order_relaxed) &&
++          (Best == UnalSlots || UnalSites[i].Count.load(std::memory_order_relaxed) > UnalSites[Best].Count.load(std::memory_order_relaxed))) {
++        Best = i;
++      }
++    }
++    if (Best == UnalSlots) {
++      break;
++    }
++    Taken[Best] = true;
++    const uint64_t Off = UnalSites[Best].Off.load() - 1;
++    Log("AOT unaligned site lib+%#llx unit rva %#llx: %llu (main thread %llu)", (unsigned long long)Off,
++        (unsigned long long)UnitRvaAt(LibBase + Off), (unsigned long long)UnalSites[Best].Count.load(),
++        (unsigned long long)UnalSites[Best].MainCount.load());
++  }
++}
++
++void FatalUnitException(uint32_t Code, uint64_t FaultAddress, uint64_t Pc, const uint64_t* X, uint64_t Sp) {
++  // The unit holding Pc: the one with the highest entry address not above it.
++  uint64_t BestFn = 0, BestVaddr = 0;
++  for (uint64_t i = 0; i < UnitCount; ++i) {
++    const uint64_t Fn = reinterpret_cast<uint64_t>(Units[i].fn);
++    if (Fn <= Pc && Fn > BestFn) {
++      BestFn = Fn;
++      BestVaddr = Units[i].vaddr;
++    }
++  }
++  Log("AOT: exception %#x in unit code at lib+%#llx (unit rva %#llx, +%#llx), fault address %#llx, sp %#llx", Code,
++      (unsigned long long)(Pc - LibBase), (unsigned long long)BestVaddr, (unsigned long long)(Pc - BestFn), (unsigned long long)FaultAddress,
++      (unsigned long long)Sp);
++  for (int i = 0; i < 30; i += 3) {
++    Log("  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx", i, (unsigned long long)X[i], i + 1, (unsigned long long)X[i + 1], i + 2,
++        (unsigned long long)X[i + 2]);
++  }
++  Report();
++  NtTerminateProcess(NtCurrentProcess(), 0xAF);
++  __builtin_unreachable();
++}
++} // namespace FEX::Windows::Aot
+diff --git a/Source/Windows/ARM64EC/Aot.h b/Source/Windows/ARM64EC/Aot.h
+new file mode 100644
+index 0000000..44a7c5b
+--- /dev/null
++++ b/Source/Windows/ARM64EC/Aot.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++// Sekiro port: recompiled units for the main executable (Aot.cpp).
++#pragma once
++#include <cstdint>
++
++namespace FEXCore::Context {
++class Context;
++}
++
++namespace FEX::Windows::Aot {
++// Loads SEK_AOT_LIB (when set) for the image at MainImageBase and installs FEXCore::Aot::Lookup. After InitCore.
++void Init(FEXCore::Context::Context* CTX, uint64_t MainImageBase);
++// Writes the counters to SEK_AOT_LOG.
++void Report();
++// Report() at process exit: also lists every unaligned-fault site, not only the top 64.
++void ReportAtExit();
++// After a context restore into x64 code (BeginSimulation: NtContinue after an exception, a longjmp unwind): drop the native-call
++// records the new guest rsp has left, so the emulator stack base they lowered comes back before SP is taken from it.
++void PruneStaleAfterContext(void* Frame);
++// An ordered access in a unit that faulted on misalignment and that FEXCore's HandleUnalignedAccess emulated (lever 7:
++// --tso-unaligned=trap libraries have no alignment tests; LSE2 makes only 16-byte-crossing accesses fault). Always counted.
++void NoteUnalignedFault(uint64_t Pc);
++// Guest code at [Address, Address + Size) was written (FlushInstructionCache / NotifyMemoryDirty, exact range): every unit
++// overlapping it in the main image goes to the JIT for the rest of the session (dirty byte + entry patch, as a demotion), so
++// a patch by pattern to game code is seen in AOT mode too. The caller invalidates the range afterwards.
++void NoteCodeChanged(uint64_t Address, uint64_t Size);
++// Defined in Module.cpp: the frontend's full invalidation of guest code at [Address, Address + Size) (page-aligned): the code
++// buffers and every thread's cached lookups (InvalidationTracker::InvalidateAlignedInterval under ThreadCreationMutex), so no
++// thread enters a unit's stub there again. Falls back to the code buffers alone without a tracker.
++void InvalidateGuestCode(uint64_t Address, uint64_t Size);
++// True when Pc lies in the loaded unit library.
++bool IsAotCode(uint64_t Pc);
++// A fault inside unit code (not handled yet: units keep guest registers in host registers): logs where and ends the process.
++[[noreturn]] void FatalUnitException(uint32_t Code, uint64_t FaultAddress, uint64_t Pc, const uint64_t* X, uint64_t Sp);
++} // namespace FEX::Windows::Aot
+diff --git a/Source/Windows/ARM64EC/CMakeLists.txt b/Source/Windows/ARM64EC/CMakeLists.txt
+index 0c9a57a..8d3b10f 100644
+--- a/Source/Windows/ARM64EC/CMakeLists.txt
++++ b/Source/Windows/ARM64EC/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ add_library(arm64ecfex SHARED
+   Module.cpp
++  Aot.cpp
+   Module.S
+   libarm64ecfex.def
+   $<TARGET_OBJECTS:FEXCore_object>)
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 4a59cf6..e72a32e 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -47,6 +47,8 @@ BeginSimulation:
+   ldr x0, [x17, #0x18] // ChpeV2CpuAreaInfo->ContextAmd64
+   bl "#SyncThreadContext"
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
++  ldr x16, [x17, #0x8] // EmulatorStackBase again: SyncThreadContext may have restored it (AOT stale native-call records)
++  mov sp, x16
+   ldr x16, [x17, #0x48] // ChpeV2CpuAreaInfo->EmulatorData[3] - DispatcherLoopTopEnterECFillSRA
+   mov x11, #0 // Zero ENTRY_FILL_SRA_SINGLE_INST_REG to avoid single step
+   br x16 // DispatcherLoopTopEnterECFillSRA(SingleInst:x10, CPUArea:x17)
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 7b04692..d3ad868 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -29,6 +29,7 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ 
+ #include "Windows/Common/Allocator.h"
++#include "Aot.h"
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+ #include "Windows/Common/FEXUnixLib.h"
+ #include "Common/CallRetStack.h"
+@@ -577,6 +578,7 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+   Exception::LoadStateFromECContext(Thread, *Context);
++  FEX::Windows::Aot::PruneStaleAfterContext(Thread->CurrentFrame);
+ }
+ 
+ NTSTATUS ProcessInit() {
+@@ -629,6 +631,7 @@ NTSTATUS ProcessInit() {
+   HandleImageMap(NtDllBase);
+ 
+   CPUFeatures.emplace(*CTX);
++  FEX::Windows::Aot::Init(CTX.get(), reinterpret_cast<uint64_t>(MainModule));
+ 
+   X64ReturnInstr = ::VirtualAlloc(nullptr, FEXCore::Utils::FEX_PAGE_SIZE, MEM_COMMIT | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE);
+   InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(X64ReturnInstr), FEXCore::Utils::FEX_PAGE_SIZE,
+@@ -654,7 +657,25 @@ NTSTATUS ProcessInit() {
+   return STATUS_SUCCESS;
+ }
+ 
+-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
++namespace FEX::Windows::Aot {
++std::atomic<uint64_t> StatGuestInvalidations {};
++void InvalidateGuestCode(uint64_t Address, uint64_t Size) {
++  StatGuestInvalidations.fetch_add(1, std::memory_order_relaxed);
++  std::scoped_lock Lock(::ThreadCreationMutex);
++  if (::InvalidationTracker) {
++    ::InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
++  } else {
++    std::scoped_lock CodeLock(::CTX->GetCodeInvalidationMutex());
++    ::CTX->InvalidateCodeBuffersCodeRange(Address, Size);
++  }
++}
++} // namespace FEX::Windows::Aot
++
++void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
++  if (!After) {
++    FEX::Windows::Aot::ReportAtExit();
++  }
++}
+ 
+ class ScopedCallbackDisable {
+ private:
+@@ -721,11 +742,20 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   }
+ 
+   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
++  const uint64_t FaultPc = NativeContext->Pc;
+   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
++    if (!IsJIT && FEX::Windows::Aot::IsAotCode(FaultPc)) {
++      FEX::Windows::Aot::NoteUnalignedFault(FaultPc);
++    }
+     LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
+     return true;
+   }
+ 
++  if (!IsJIT && FEX::Windows::Aot::IsAotCode(NativeContext->Pc)) {
++    FEX::Windows::Aot::FatalUnitException(Exception->ExceptionCode, Exception->ExceptionInformation[1], NativeContext->Pc, NativeContext->X,
++                                          NativeContext->Sp);
++  }
++
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
+     LogMan::Msg::DFmt("Passing through exception");
+     return false;
+@@ -827,6 +857,11 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     ThreadCreationMutex.lock();
+   } else {
+     if (!Status) {
++      // A range of the game's code made writable (the Steam stub's pattern patches: VirtualProtect RWX, write, restore,
++      // FlushInstructionCache, which does not reach the BTCpu64 hooks from x64 code): its AOT units are left to the JIT.
++      if (NewProt & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) {
++        FEX::Windows::Aot::NoteCodeChanged(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++      }
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+     }
+     ThreadCreationMutex.unlock();
+@@ -869,6 +904,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEX::Windows::Aot::NoteCodeChanged(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -878,6 +914,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEX::Windows::Aot::NoteCodeChanged(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -887,6 +924,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEX::Windows::Aot::NoteCodeChanged(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -948,7 +986,7 @@ NTSTATUS ThreadInit() {
+   FEX::Windows::InitCRTThread();
+   const auto CPUArea = GetCPUArea();
+ 
+-  static constexpr size_t EmulatorStackSize = 0x40000;
++  static constexpr size_t EmulatorStackSize = 0x400000;  // Sekiro port: AOT units and nested JIT runs share it (was 0x40000)
+   const uint64_t EmulatorStack =
+     reinterpret_cast<uint64_t>(::VirtualAlloc(nullptr, EmulatorStackSize, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE));
+   CPUArea.EmulatorStackLimit() = EmulatorStack;
+diff --git a/Source/Windows/ARM64EC/bbr_func_hash.h b/Source/Windows/ARM64EC/bbr_func_hash.h
+new file mode 100755
+index 0000000..dbb0c23
+--- /dev/null
++++ b/Source/Windows/ARM64EC/bbr_func_hash.h
+@@ -0,0 +1,62 @@
++/* Per-function validity of an AOT library (rebuild-tool patch 0017; our notes, "Per-function validity").
++ * The library (built by the tool on the player's phone, or on a PC) exports, beside bbr_funcs / bbr_func_count / bbr_dirty / bbr_units:
++ *   uint64_t bbr_hash_id;                 1 = bbrh1 (below). Another value: do not check (log it), or refuse the library.
++ *   uint64_t bbr_func_hash[bbr_func_count];  bbrh1 of function i's guest bytes as the library saw them at build time
++ *   uint32_t bbr_func_xrange[3 * n];      {function index, image rva, bytes}: more ranges of function i, sorted by function index, in hash order
++ *                                         (code its units decoded past the function end; the jump tables its lift read in .rdata)
++ *   uint64_t bbr_func_xrange_count;       n
++ * Function i's hash = bbrh1 over [bbr_funcs[i].start, bbr_funcs[i].end) of the mapped image, then each of its xranges in order (each range fed on
++ * its own, the total length in the final mix). A function whose hash differs from bbr_func_hash[i] was changed (another exe build, a patch, a mod,
++ * code decrypted at run time): mark every unit of it dirty (bbr_dirty[first .. first + count)), so it runs on the JIT.
++ * Absent symbols (an older library): no check; log "no function hashes".
++ *
++ * This header is the reference for the runtime (Aot.cpp): plain C99, no allocation. The tool's copy is src/sek_hash.h (C++, same code). */
++#ifndef BBR_FUNC_HASH_H
++#define BBR_FUNC_HASH_H
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#define BBRH1_SEED 0x53454b49524f4831ull /* "SEKIROH1" */
++#define BBRH1_ID 1u
++
++static inline uint64_t bbrh1_mix(uint64_t h, uint64_t w) {
++  h ^= w * 0x87c37b91114253d5ull;
++  h = (h << 31) | (h >> 33);
++  return h * 0x9e3779b97f4a7c15ull + 0x52dce729ull;
++}
++/* one range: 8-byte little-endian words; the last 1-7 bytes as one word (bytes low first, zeros above, the count in the top byte) */
++static inline uint64_t bbrh1_update(uint64_t h, const uint8_t* p, size_t n) {
++  for (; n >= 8; p += 8, n -= 8) { uint64_t w; memcpy(&w, p, 8); h = bbrh1_mix(h, w); }
++  if (n) { uint64_t w = 0; memcpy(&w, p, n); h = bbrh1_mix(h, w | (uint64_t)n << 56); }
++  return h;
++}
++static inline uint64_t bbrh1_finish(uint64_t h, uint64_t total) {
++  h ^= total; h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 33;
++  return h;
++}
++
++/* The library's bbr_funcs entry (start, end, first unit, unit count; image rvas). */
++struct bbr_func_entry { uint32_t start, end, first_unit, unit_count; };
++
++/* Checks every function of the library against the mapped image at `image` (the exe's base; rvas are offsets from it) and marks the units of
++ * the changed ones dirty. Returns the number of changed functions; *units_dirtied gets the units marked. One pass over ~40 MB of code. */
++static inline size_t bbr_func_hash_check(const uint8_t* image, const struct bbr_func_entry* funcs, uint64_t func_count, const uint64_t* func_hash,
++                                         const uint32_t* xr, uint64_t xr_count, uint8_t* dirty, size_t* units_dirtied) {
++  size_t changed = 0, units = 0, x = 0;
++  for (uint64_t i = 0; i < func_count; ++i) {
++    const struct bbr_func_entry* f = &funcs[i];
++    uint64_t total = f->end > f->start ? f->end - f->start : 0;
++    uint64_t h = bbrh1_update(BBRH1_SEED, image + f->start, (size_t)total);
++    while (x < xr_count && xr[3 * x] < i) ++x;
++    for (; x < xr_count && xr[3 * x] == i; ++x) { h = bbrh1_update(h, image + xr[3 * x + 1], xr[3 * x + 2]); total += xr[3 * x + 2]; }
++    if (bbrh1_finish(h, total) != func_hash[i]) {
++      ++changed;
++      for (uint32_t u = 0; u < f->unit_count; ++u) dirty[f->first_unit + u] = 1;
++      units += f->unit_count;
++    }
++  }
++  if (units_dirtied) *units_dirtied = units;
++  return changed;
++}
++#endif
+diff --git a/FEXCore/include/FEXCore/Core/Aot.h b/FEXCore/include/FEXCore/Core/Aot.h
+new file mode 100644
+index 0000000..0c1d0fa
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Core/Aot.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++// Sekiro port: ahead-of-time recompiled units (bb-recomp, our notes of the port) inside FEX.
++// The frontend (ARM64EC module) loads the unit library and sets Lookup; CompileBlock asks it before decoding a block, and maps
++// the host address it returns (a stub that enters the unit through EnterAddress) like a compiled block.
++#pragma once
++#include <cstdint>
++
++namespace FEXCore::Aot {
++// Returns the host code to run for GuestRIP (a stub: x16 = unit, then a branch to EnterAddress), or 0 when no unit starts there.
++using LookupFn = uintptr_t (*)(uint64_t GuestRIP);
++extern LookupFn Lookup;
++// Set by the frontend with SEK_AOT_BLOCKS: called with every guest block the JIT compiles (entry, size in bytes), so a JIT-mode
++// run can dump the executed-code set (cold splitting's profile).
++using CompiledFn = void (*)(uint64_t Entry, uint64_t Size);
++extern CompiledFn Compiled;
++
++// The dispatcher's routine that runs a unit: entered with x16 = the unit (void (*)(CPUState*)) and the static registers live;
++// spills them, calls the unit with x0 = CPUState*, fills them and continues at the guest RIP the unit left (through the
++// call-ret stack when its top matches, else the dispatcher loop). Set when the dispatcher is emitted.
++extern uint64_t EnterAddress;
++
++// The dispatcher's entry for a nested JIT run (a unit's call that no unit covers): x0 = CpuStateFrame*, x1 = the guest return
++// address, x2 = a host label. Pushes the call-ret entry {x1, x2}, fills the static registers and enters the loop at State.rip.
++extern uint64_t NestedEnterAddress;
++} // namespace FEXCore::Aot

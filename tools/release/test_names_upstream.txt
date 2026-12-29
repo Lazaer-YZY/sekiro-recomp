@@ -1,0 +1,33 @@
+# test_ names inside the APK's dex that come from upstream Winlator and its libraries (AndroidX, Material, jsoncpp), not keys of
+# ours; taken from an earlier release on 2026-12-25. A name may be added here only after reading where it comes from.
+test_action_chip
+test_checkbox_android_button_tint
+test_checkbox_app_button_tint
+test_chip_zero_corner_radius
+test_correctness
+test_custom_background
+test_design_checkbox
+test_design_radiobutton
+test_level_drawable
+test_mtrl_calendar_day
+test_mtrl_calendar_day_cornerSize
+test_mtrl_calendar_day_selected
+test_navigation_bar_active_item_max_width
+test_navigation_bar_active_item_min_width
+test_navigation_bar_active_text_size
+test_navigation_bar_elevation
+test_navigation_bar_height
+test_navigation_bar_icon_size
+test_navigation_bar_item_layout
+test_navigation_bar_item_max_width
+test_navigation_bar_item_min_width
+test_navigation_bar_label_padding
+test_navigation_bar_shadow_height
+test_navigation_bar_text_size
+test_radiobutton_android_button_tint
+test_radiobutton_app_button_tint
+test_reflow_chipgroup
+test_toolbar
+test_toolbar_custom_background
+test_toolbar_elevation
+test_toolbar_surface

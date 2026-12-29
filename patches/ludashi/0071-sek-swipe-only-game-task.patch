@@ -1,0 +1,52 @@
+Sekiro port, 2026-12-25: swiping away a task of ours that is not the game's (a page on the lower screen
+in a task of its own) no longer ends the game. SekGameService records the root activity of the game's task when the game starts;
+with nothing recorded, every removal ends the game as before.
+
+--- a/app/src/main/java/com/sekirorecomp/app/SekGameService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+@@ -28,7 +28,33 @@
+     private static final java.util.concurrent.atomic.AtomicInteger users = new java.util.concurrent.atomic.AtomicInteger();
+     static volatile boolean requested;
+ 
+-    public static void start(Context c) { users.incrementAndGet(); requested = true; send(c); }
++    public static void start(Context c) { users.incrementAndGet(); requested = true; noteGameTask(c); send(c); }
++
++    /** Patch 0071 (2026-12-25, for our page on the lower screen): the root activity of the game's task, so that removing
++     *  another task of ours (a page in a task of its own) does not end the game. Empty or unreadable: every removal ends it, as before. */
++    private static final java.util.Set<String> gameRoots = java.util.concurrent.ConcurrentHashMap.newKeySet();
++
++    private static void noteGameTask(Context c) {
++        if (!(c instanceof android.app.Activity)) return;
++        try {
++            int task = ((android.app.Activity) c).getTaskId();
++            android.app.ActivityManager am = (android.app.ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
++            for (android.app.ActivityManager.AppTask t : am.getAppTasks()) {
++                android.app.ActivityManager.RecentTaskInfo i = t.getTaskInfo();
++                int id = Build.VERSION.SDK_INT >= 29 ? i.taskId : i.id;
++                if (id == task && i.baseIntent != null && i.baseIntent.getComponent() != null) {
++                    gameRoots.add(i.baseIntent.getComponent().flattenToString());
++                    SekLog.i("game service: the game's task " + task + " starts at " + i.baseIntent.getComponent().flattenToShortString());
++                }
++            }
++        } catch (RuntimeException e) { SekLog.w("game service: the game's task not read (" + e + "): every swipe ends the game"); }
++    }
++
++    /** True when the removed task is not the game's (its root differs from every game task's root seen). */
++    static boolean otherTask(Intent rootIntent) {
++        if (gameRoots.isEmpty() || rootIntent == null || rootIntent.getComponent() == null) return false;
++        return !gameRoots.contains(rootIntent.getComponent().flattenToString());
++    }
+ 
+     public static void stop(Context c) {
+         int left = users.decrementAndGet();
+@@ -71,6 +97,10 @@
+ 
+     /** Swiped away from the recent apps: end the game and the app, as before this service existed. */
+     @Override public void onTaskRemoved(Intent rootIntent) {
++        if (otherTask(rootIntent)) {   // 0071: another task of ours (not the game's) was removed: the game goes on
++            SekLog.i("game service: a task of ours without the game was removed (" + rootIntent.getComponent().flattenToShortString() + "): the game goes on");
++            return;
++        }
+         SekLog.i("game service: the app was swiped away: ending the game");
+         // 0064: with a recompile in this process, the game's processes are ended one by one (endPausedWine): the "wine or exe"
+         // list also holds the recompiler (its command line names the exe), which must keep running

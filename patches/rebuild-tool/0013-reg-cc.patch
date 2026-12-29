@@ -1,0 +1,1654 @@
+diff -ruN a/src/asmtest.cpp b/src/asmtest.cpp
+--- a/src/asmtest.cpp
++++ b/src/asmtest.cpp
+@@ -396,6 +396,134 @@
+ // pointer as undefined behaviour unless the function has `null_pointer_is_valid`; without it the block (and the call-return block before it) is
+ // deleted, the rip check after the call folds to "returned elsewhere" and a normal return becomes an unwind: the unit returns at the call-return
+ // address and the game stops with a missing entry. Each case must run the callee, return into the unit, and fault at the access (SIGSEGV).
++// Dirty units under register bodies (Sekiro port patch 0013; the so_regcc hang of 2026-12-13): A calls C, C calls B, B is dirty. B must be
++// entered through bbr_dirty_entry before any of its code runs, also when C's body calls B's body directly: by the dirty test, or with
++// --entry-diet by the runtime's entry patch (here: a jmp written over the first bytes of bbr_<B> and, with --reg-cc, of bbr_r_<B>, to their
++// _d stubs). First run: B clean, the code runs (rax 5, hlt). Second run: B dirty.
++//     @0 call C ; @5 hlt ; ... @0x10 C: call B ; @0x15 ret ; ... @0x20 B: mov eax, 5 ; @0x25 ret
++static bool patchJmp(void* from, void* to) {
++  const uintptr_t pg = (uintptr_t)from & ~(uintptr_t)(PageSz - 1);
++  if (mprotect((void*)pg, PageSz * 2, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return false;
++  const int64_t rel = (int64_t)((uintptr_t)to - ((uintptr_t)from + 5));
++  if (rel != (int32_t)rel) return false;
++  uint8_t j[5] = {0xe9}; int32_t r32 = (int32_t)rel; memcpy(j + 1, &r32, 4);
++  memcpy(from, j, 5);
++  return true;
++}
++std::string runDirtyBodyTest(int opt) {
++  static uint8_t code[0x30];
++  memset(code, 0xcc, sizeof code);
++  const uint8_t a[] = {0xe8, 0x0b, 0, 0, 0, 0xf4}, c[] = {0xe8, 0x0b, 0, 0, 0, 0xc3}, b[] = {0xb8, 5, 0, 0, 0, 0xc3};
++  memcpy(code, a, sizeof a); memcpy(code + 0x10, c, sizeof c); memcpy(code + 0x20, b, sizeof b);
++  constexpr uint64_t A = CodeBase, Cu = CodeBase + 0x10, Bu = CodeBase + 0x20;
++  for (int dirty = 0; dirty < 2; ++dirty) {
++    mapFixed(0xe8000000 - PageSz, PageSz * 2);
++    mapFixed(CodeBase, PageSz);
++    memcpy((void*)CodeBase, code, sizeof code);
++    static ElfImage img; img.base = 0;
++    LiftOptions lo; lo.gapUnits = false; lo.multiblock = true;
++    TargetSpec ts; ts.aarch64 = false; ts.opt = opt;
++    Jit jit(img, lo, ts);
++    g_jit = &jit;
++    jit.rangeEnd = [](uint64_t t) -> uint64_t { return t == A ? A + 6 : t == Cu ? Cu + 6 : t == Bu ? Bu + 6 : 0; };
++    if (dirty) jit.dirtyUnits.insert(Bu);
++    if (!jit.err.empty()) return "FAIL jit init: " + jit.err;
++    alignas(64) static CPUState st;
++    static CPUState::gdt_segment gdt[32];
++    new (&st) CPUState();
++    st.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_GDT] = gdt;
++    st.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_LDT] = gdt;
++    st.cs_idx = CPUState::DEFAULT_USER_CS << 3;
++    auto* cs = CPUState::GetSegmentFromIndex(st, st.cs_idx);
++    CPUState::SetGDTBase(cs, 0); CPUState::SetGDTLimit(cs, 0xFFFFFu); cs->L = 1; cs->D = 0;
++    st.gregs[4] = 0xe8000000;
++    st.rip = A;
++    // (callees first: without register bodies the calls go through the dispatcher, and the patch below needs B compiled)
++    for (uint64_t u : {Bu, Cu, A}) if (!jit.known.count(u) && !jit.compile(u, u + 6)) return "FAIL compile " + hex(u) + ": " + jit.err + jit.liftFailure;
++    Jit::Fn entry = jit.find(A);
++    if (!entry) return "FAIL no entry";
++    if (dirty && jit.entryPatch) {
++      // the runtime's load-time patch of a dirty unit (bbr_unit_dstub, and bbr_unit_rdstub for its body)
++      const std::string bn = unitName(Bu - jit.liftBase);
++      std::vector<std::pair<std::string, std::string>> pp = {{bn, bn + kDirtyStubSuffix}};
++      if (jit.regCC) pp.push_back({unitNameWith("bbr_r_", Bu - jit.liftBase), unitNameWith("bbr_r_", Bu - jit.liftBase) + kDirtyStubSuffix});
++      for (auto& [f, t] : pp) {
++        void* pf = jit.lookupSym(f); void* pt = jit.lookupSym(t);
++        if (!pf || !pt) return "FAIL no " + (pf ? t : f);
++        if (!patchJmp(pf, pt)) return "FAIL cannot patch " + f;
++      }
++    }
++    struct sigaction sa {}; sa.sa_handler = jitOnSignal; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_NODEFER | SA_ONSTACK;
++    static char altstack[1 << 16];
++    stack_t ss {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack; sigaltstack(&ss, nullptr);
++    for (int sg : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigaction(sg, &sa, nullptr);
++    alarm(20);
++    g_haltKind = 0; g_trapArg = 0; g_dirtyEscape = true;
++    if (sigsetjmp(g_halt, 1) == 0) {
++      entry(&st);
++      for (;;) Jit::dispatch(&st, st.rip);
++    }
++    alarm(0); g_dirtyEscape = false;
++    if (!dirty && (g_haltKind != 1 || st.gregs[0] != 5)) return "FAIL clean run: halt kind " + std::to_string(g_haltKind) + " rax " + std::to_string(st.gregs[0]);
++    if (dirty && (g_haltKind != 6 || g_trapArg != Bu)) return "FAIL the dirty unit was not entered through bbr_dirty_entry: halt kind " + std::to_string(g_haltKind) + " arg " + hex(g_trapArg) + " rax " + std::to_string(st.gregs[0]);
++    if (dirty && st.gregs[0] == 5) return "FAIL the dirty unit's code ran (rax 5)";
++  }
++  return "PASS";
++}
++
++// A trap inside a body (Sekiro port patch 0013; our rule: every exit from a body to the runtime writes the exact guest rip and all
++// live registers to CPUState first). A calls C; C does register work, then int3 (bbr_trap, Break). The state the runtime sees at the trap must be
++// the memory-unit run's: rip, rbx, rcx, rsp, xmm1. Reference run: this Jit without register bodies; then the options given.
++//     @0 call C ; @5 hlt ; ... @0x10 C: mov ebx, 7 ; lea rcx, [rcx+3] ; movq xmm1, rcx ; int3 ; ret
++std::string runBodyTrapTest(int opt) {
++  static uint8_t code[0x30];
++  memset(code, 0xcc, sizeof code);
++  const uint8_t a[] = {0xe8, 0x0b, 0, 0, 0, 0xf4}, c[] = {0xbb, 7, 0, 0, 0,  0x48, 0x8d, 0x49, 3,  0x66, 0x48, 0x0f, 0x6e, 0xc9,  0xcc,  0xc3};
++  memcpy(code, a, sizeof a); memcpy(code + 0x10, c, sizeof c);
++  constexpr uint64_t A = CodeBase, Cu = CodeBase + 0x10;
++  struct Seen { int kind; uint64_t arg, rip, rbx, rcx, rsp, x1; } ref {}, got {};
++  for (int pass = 0; pass < 2; ++pass) {
++    mapFixed(0xe8000000 - PageSz, PageSz * 2);
++    mapFixed(CodeBase, PageSz);
++    memcpy((void*)CodeBase, code, sizeof code);
++    static ElfImage img; img.base = 0;
++    LiftOptions lo; lo.gapUnits = false; lo.multiblock = true;
++    TargetSpec ts; ts.aarch64 = false; ts.opt = opt;
++    Jit jit(img, lo, ts);
++    g_jit = &jit;
++    if (pass == 0) { jit.regAbi = jit.regCC = jit.regDispatch = jit.pinCS = false; jit.entryPatch = jit.resumeSymbol = false; }
++    jit.rangeEnd = [](uint64_t t) -> uint64_t { return t == A ? A + 6 : t == Cu ? Cu + 16 : 0; };
++    if (!jit.err.empty()) return "FAIL jit init: " + jit.err;
++    alignas(64) static CPUState st;
++    static CPUState::gdt_segment gdt[32];
++    new (&st) CPUState();
++    st.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_GDT] = gdt;
++    st.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_LDT] = gdt;
++    st.cs_idx = CPUState::DEFAULT_USER_CS << 3;
++    auto* cs = CPUState::GetSegmentFromIndex(st, st.cs_idx);
++    CPUState::SetGDTBase(cs, 0); CPUState::SetGDTLimit(cs, 0xFFFFFu); cs->L = 1; cs->D = 0;
++    st.gregs[4] = 0xe8000000; st.gregs[1] = 0x100; st.rip = A;
++    for (uint64_t u : {Cu, A}) if (!jit.known.count(u) && !jit.compile(u, u == A ? A + 6 : Cu + 16)) return "FAIL compile " + hex(u) + ": " + jit.err + jit.liftFailure;
++    Jit::Fn entry = jit.find(A);
++    if (!entry) return "FAIL no entry";
++    struct sigaction sa {}; sa.sa_handler = jitOnSignal; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_NODEFER | SA_ONSTACK;
++    static char altstack[1 << 16];
++    stack_t ss {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack; sigaltstack(&ss, nullptr);
++    for (int sg : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigaction(sg, &sa, nullptr);
++    alarm(20);
++    g_haltKind = 0; g_trapArg = 0;
++    if (sigsetjmp(g_halt, 1) == 0) { entry(&st); for (;;) Jit::dispatch(&st, st.rip); }
++    alarm(0);
++    Seen& v = pass ? got : ref;
++    v = {g_haltKind, g_trapArg, st.rip, st.gregs[3], st.gregs[1], st.gregs[4], st.xmm.sse.data[1][0]};
++  }
++  if (ref.kind != 2 || ref.rbx != 7 || ref.rcx != 0x103 || ref.x1 != 0x103) return "FAIL reference run: halt kind " + std::to_string(ref.kind) + " rbx " + hex(ref.rbx);
++  auto d = [](const char* n, uint64_t a, uint64_t b) { return a == b ? std::string() : std::string(" ") + n + " " + hex(b) + " (memory units: " + hex(a) + ")"; };
++  std::string e = d("halt kind", ref.kind, got.kind) + d("trap", ref.arg, got.arg) + d("rip", ref.rip, got.rip) + d("rbx", ref.rbx, got.rbx) +
++                  d("rcx", ref.rcx, got.rcx) + d("rsp", ref.rsp, got.rsp) + d("xmm1", ref.x1, got.x1);
++  return e.empty() ? "PASS" : "FAIL state at the trap differs:" + e;
++}
++
+ std::string runNullAccessTest(int opt) {
+   struct Case { const char* what; std::vector<uint8_t> code; };
+   const Case cases[] = {
+@@ -664,7 +792,7 @@
+   VariantJob vj;
+   vj.img = &img; vj.funcs = &funcs; vj.starts = &starts; vj.trapUnits = &traps; vj.catalog = &catalog; vj.lift = lo;
+   vj.lower.liftBase = Base; vj.lower.imageSize = Size; vj.lower.fixedImageBase = true; vj.lower.imageBase = Base; vj.lower.aarch64 = false; vj.lower.hiddenUnits = false;
+-  vj.lower.calleeSaved = false; vj.lower.storeFlagsAtCalls = true;
++  vj.lower.calleeSaved = false; vj.lower.storeFlagsAtCalls = true; vj.lower.regAbi = g_jitRegAbi; vj.lower.regCC = g_jitRegCC; vj.lower.regDispatch = vj.lower.regHelpersLocal = g_jitRegDispatch; vj.lower.pinCalleeSaved = g_jitPinCS;
+   vj.target.aarch64 = false; vj.target.opt = opt; vj.jobs = 2; vj.verify = true;
+   char dir[] = "/tmp/bbr-vartest-XXXXXX";
+   if (!mkdtemp(dir)) return "FAIL mkdtemp";
+@@ -829,7 +957,7 @@
+ int main(int argc, char** argv) {
+   setpriority(PRIO_PROCESS, 0, 19);
+   std::string fexDir = "out/recomp-fex", nasm = BBR_NASM, outFile = "out/recomp/asmtest.txt", filter;
+-  int opt = 1; unsigned jobs = 22; bool verbose = false; bool listAll = false, resumeTest = false, hookTest = false, variantTest = false, granularTest = false, nullTest = false, cpuidDiff = false;
++  int opt = 1; unsigned jobs = 22; bool verbose = false; bool listAll = false, resumeTest = false, hookTest = false, variantTest = false, granularTest = false, nullTest = false, dirtyBodyTest = false, bodyTrapTest = false, cpuidDiff = false;
+   for (int i = 1; i < argc; ++i) {
+     auto is = [&](const char* s) { return !strcmp(argv[i], s); };
+     auto arg = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing argument\n"); exit(2); } return argv[++i]; };
+@@ -845,12 +973,18 @@
+     else if (is("--tso-unaligned=trap")) g_tsoAlignCheck = false;
+     else if (is("--tso-unaligned=check")) g_tsoAlignCheck = true;
+     else if (is("--lock-dmb")) g_lockDmb = true;
++    else if (is("--reg-abi")) g_jitRegAbi = true;
++    else if (is("--reg-cc")) { g_jitRegAbi = true; g_jitRegCC = true; }
++    else if (is("--reg-dispatch")) { g_jitRegAbi = true; g_jitRegCC = true; g_jitRegDispatch = true; }
++    else if (is("--pin-callee-saved")) g_jitPinCS = true;
+     else if (is("--resume-selftest")) resumeTest = true;
+     else if (is("--entry-diet")) g_jitEntryDiet = true; // patch 0012: every test lowers with entryPatch + resumeSymbol (the self-tests use <unit>_r / <unit>_d)
+     else if (is("--hook-selftest")) hookTest = true;
+     else if (is("--granular-selftest")) granularTest = true;
+     else if (is("--variant-selftest")) variantTest = true;
+     else if (is("--null-selftest")) nullTest = true;
++    else if (is("--dirty-body-selftest")) dirtyBodyTest = true;
++    else if (is("--body-trap-selftest")) bodyTrapTest = true;
+     else if (is("--cpuid-diff")) cpuidDiff = true;
+     else { fprintf(stderr, "usage: bb-recomp-asmtest [--fex <FEX tree>] [--nasm <nasm>] [--filter <substr>] [--out <file>] [--jobs n] [-O0|-O1|-O2] [-v]\n"); return 2; }
+   }
+@@ -880,6 +1014,20 @@
+     printf("granular entries self-test: %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "PASS" : "FAIL");
+     return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+   }
++  if (bodyTrapTest) {
++    const pid_t pid = fork();
++    if (pid == 0) { const std::string v = runBodyTrapTest(opt); puts(v.c_str()); fflush(stdout); _exit(v == "PASS" ? 0 : 1); }
++    int st = 0; waitpid(pid, &st, 0);
++    printf("body trap self-test: %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "PASS" : "FAIL");
++    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
++  }
++  if (dirtyBodyTest) {
++    const pid_t pid = fork();
++    if (pid == 0) { const std::string v = runDirtyBodyTest(opt); puts(v.c_str()); fflush(stdout); _exit(v == "PASS" ? 0 : 1); }
++    int st = 0; waitpid(pid, &st, 0);
++    printf("dirty body self-test: %s\n", WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "PASS" : "FAIL");
++    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
++  }
+   if (nullTest) {
+     const pid_t pid = fork();
+     if (pid == 0) { const std::string v = runNullAccessTest(opt); puts(v.c_str()); fflush(stdout); _exit(v == "PASS" ? 0 : 1); }
+diff -ruN a/src/codegen.cpp b/src/codegen.cpp
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -55,6 +55,7 @@
+   // also orders the load after earlier stores and costs far more. Code without acquire loads (the Off and Mono levels) is the same with or without.
+   std::string feat = t.features.empty() ? "+v8.2a,+lse,+crc,+fp-armv8,+neon,+rcpc" : t.features;
+   if (t.rcpcImmo) feat += ",+rcpc-immo";
++  if (t.pinRegs) feat += ",+reserve-x20,+reserve-x21,+reserve-x22,+reserve-x23,+reserve-x24,+reserve-x25,+reserve-x26,+reserve-x27";
+   return feat;
+ }
+ 
+diff -ruN a/src/codegen.h b/src/codegen.h
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -16,6 +16,7 @@
+   std::string cpu, features;     // empty: defaults (aarch64: generic + v8.2a + LSE + RCPC; x86-64: the host's)
+   bool rcpcImmo = false;         // aarch64: also +rcpc-immo (Armv8.4 LDAPUR/STLUR, ordered accesses with an offset). Only for a target that has it
+                                  // (the AYN Thor: `ilrcpc`); on the Galaxy S10 (Cortex-A76) those instructions are undefined
++  bool pinRegs = false;          // aarch64, --pin-callee-saved (Sekiro port patch 0008): x20-x27 reserved (the guest's rbx rbp rsi rdi r12-r15 live there)
+ };
+ 
+ void initLlvmTargets();
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "compile.h"
++#include <llvm/IR/CallingConv.h> // (LLVM_CALLINGCONV_BBRUNIT: patches/llvm/0001)
+ #include "bundle.h"
+ #include "progress.h"
+ #include "version.h"
+@@ -161,12 +162,12 @@
+   // Entry diet (patch 0012): bbr_unit_dstub[i] / bbr_unit_resume[i] = address of <unit>_d / <unit>_r minus the address of the slot itself (i32,
+   // PC-relative: a static relocation, nothing for the loader). The runtime patches a dirty unit's first instruction to `b <unit>_d` at load, and
+   // enters a resume probe through <unit>_r (docs/RECOMP_ABI.md "Resume entries": flag set before, still set after when declined).
+-  auto relTable = [&](const char* suffix, const char* name) {
++  auto relTableN = [&](std::function<std::string(uint64_t)> sym, const char* name) {
+     auto* t = ArrayType::get(i32, units.size());
+     auto* gv = new GlobalVariable(m, t, true, GlobalValue::ExternalLinkage, nullptr, name);
+     std::vector<Constant*> xs; xs.reserve(units.size());
+     for (size_t i = 0; i < units.size(); ++i) {
+-      auto* f = Function::Create(fty, GlobalValue::ExternalLinkage, unitName(units[i]) + suffix, &m);
++      auto* f = Function::Create(fty, GlobalValue::ExternalLinkage, sym(units[i]), &m); // (a body's real type does not matter here: a symbol)
+       f->setVisibility(GlobalValue::HiddenVisibility);
+       Constant* idx[] = {ConstantInt::get(i64, 0), ConstantInt::get(i64, i)};
+       Constant* slot = ConstantExpr::getInBoundsGetElementPtr(t, gv, idx);
+@@ -174,7 +175,12 @@
+     }
+     gv->setInitializer(ConstantArray::get(t, xs));
+   };
++  auto relTable = [&](const char* suffix, const char* name) { relTableN([suffix](uint64_t v) { return unitName(v) + suffix; }, name); };
+   if (opt.entryPatch) relTable(kDirtyStubSuffix, "bbr_unit_dstub");
++  // --reg-cc (patch 0013): bbr_unit_ifn[i] = the body bbr_r_<hex>, bbr_unit_rdstub[i] = its dirty stub bbr_r_<hex>_d (same encoding)
++  const bool regBodies = opt.regCC || opt.regDispatch;
++  if (regBodies) relTableN([](uint64_t v) { return unitNameWith("bbr_r_", v); }, "bbr_unit_ifn");
++  if (regBodies && opt.entryPatch) relTableN([](uint64_t v) { return unitNameWith("bbr_r_", v) + kDirtyStubSuffix; }, "bbr_unit_rdstub");
+   if (opt.resumeSymbols) relTable(kResumeSuffix, "bbr_unit_resume");
+   // bbr_fixed_image_base: 0, or the image base the units were built for (--fixed-image-base): the runtime must not use them for an image elsewhere.
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, opt.fixedImageBase), "bbr_fixed_image_base");
+@@ -295,10 +301,12 @@
+     }
+   }
+   // bit 1 (dirty test in the units) is off with --entry-patch (bit 5: the runtime patches dirty units' entries instead); bit 6: bbr_unit_resume;
+-  // bit 7: bbr_fixed_image_base is set.
++  // bit 7: bbr_fixed_image_base is set. bit 8 (patch 0013): register bodies, table bbr_unit_ifn (and bbr_unit_rdstub with bit 5: the runtime
++  // patches a dirty unit's body entry too); bit 9: bodies import bbr_dispatch_r, bbr_dispatch_tail_r and bbr_unwound_r.
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, (opt.resumeEntries ? 1 : 0) | (opt.dirtyCheck && !opt.entryPatch ? 2 : 0) | (haveVariants ? 4 : 0) | (haveHooks ? 8 : 0) |
+                                                                                                                 (std::find(granularFlags.begin(), granularFlags.end(), 1) != granularFlags.end() ? 16 : 0) |
+-                                                                                                                (opt.entryPatch ? 32 : 0) | (opt.resumeSymbols ? 64 : 0) | (opt.fixedImageBase ? 128 : 0)), "bbr_abi_flags");
++                                                                                                                (opt.entryPatch ? 32 : 0) | (opt.resumeSymbols ? 64 : 0) | (opt.fixedImageBase ? 128 : 0) |
++                                                                                                                (regBodies ? 256 : 0) | (opt.regDispatch ? 512 : 0)), "bbr_abi_flags");
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, imageHash), "bbr_image_hash");
+   // ABI 3 (patch 0012) only with an entry-diet option: a runtime that knows only 2 must refuse such a library (it would run dirty units, enter
+   // resume probes at the ordinary entry, or run the units for an image at another base).
+@@ -735,6 +743,18 @@
+   lo.storeFlagsAtCalls = opt.storeFlagsAtCalls;
+   lo.calleeSaved = opt.calleeSaved;
+   lo.win64CalleeSaved = opt.win64CalleeSaved;
++  lo.regAbi = opt.regAbi || opt.regCC || opt.regDispatch;
++  lo.regCC = opt.regCC || opt.regDispatch;
++  lo.regDispatch = opt.regDispatch;
++  if (const char* rl = getenv("BBR_REG_DISPATCH_LOCAL"); rl && strcmp(rl, "1") == 0) lo.regHelpersLocal = true; // (patch 0013: device A/B without the runtime's fast paths)
++  if (lo.regHelpersLocal && !opt.regDispatch) { bbrError("BBR_REG_DISPATCH_LOCAL needs --reg-dispatch"); return 1; }
++#ifndef LLVM_CALLINGCONV_BBRUNIT
++  // (the release LLVM: its AArch64 backend does not know calling convention 128 and would stop on the first body)
++  if (lo.regCC && opt.target.aarch64) { bbrError("--reg-cc / --reg-dispatch need an LLVM built with patches/llvm/0001 (tools/wsl/sek_build_llvm_cc.sh); this tool was not"); return 1; }
++#endif
++  // (thin entries have no dirty test anywhere: bbr_<hex> is the thunk and the body has none; only the patched entries keep dirty units out)
++  if (lo.regCC && opt.resumeSymbols && !opt.entryPatch) { bbrError("--reg-cc with --resume-symbols needs --entry-patch (use --entry-diet)"); return 1; }
++  lo.pinCalleeSaved = opt.pinCalleeSaved;
+   lo.resumeEntries = opt.resumeEntries;
+   lo.isKnownUnit = [&starts](uint64_t v) { return std::binary_search(starts.begin(), starts.end(), v); };
+   // Callees that keep rbx rbp r12-r15: starts of unwind-table functions, module entries and PLT stubs (kind 0-2); not the code found only as a
+@@ -743,6 +763,13 @@
+   for (const Func& f : funcs) if (f.kind <= 2) abiStarts.push_back(f.start);
+   std::sort(abiStarts.begin(), abiStarts.end());
+   lo.abiCallee = [&abiStarts](uint64_t v) { return std::binary_search(abiStarts.begin(), abiStarts.end(), v); };
++  // (--reg-cc, patch 0011: the image is mapped at img.base + vaddr; a unit starting with jmp [rip+disp32], with or without REX.W, is a jump thunk)
++  lo.jumpThunk = [&img, &lo](uint64_t v) {
++    if (v + 3 > lo.imageSize) return false;
++    const uint8_t* p = reinterpret_cast<const uint8_t*>(img.base + v);
++    if (p[0] == 0x48) ++p;
++    return p[0] == 0xFF && p[1] == 0x25;
++  };
+   lo.dirtyCheck = opt.dirtyCheck && !opt.entryPatch; // --entry-patch: the runtime patches dirty units' entries instead (patch 0012)
+   lo.entryPatch = opt.entryPatch;
+   lo.resumeSymbol = opt.resumeSymbols;
+@@ -796,7 +823,7 @@
+     KeyHash& h = globalKey;
+     h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
+     h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
+-    h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3 | (uint64_t)opt.calleeSaved << 4 /* 0003: abiCallee */ | (uint64_t)opt.win64CalleeSaved << 5 /* 0006 */); h.u64((uint64_t)opt.granular);
++    h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3 | (uint64_t)opt.calleeSaved << 4 /* 0003: abiCallee */ | (uint64_t)opt.win64CalleeSaved << 5 /* 0006 */ | (uint64_t)opt.regAbi << 6 /* 0007 */ | (uint64_t)opt.pinCalleeSaved << 7 /* 0008 */ | (uint64_t)opt.regCC << 8 /* 0011 */ | (uint64_t)opt.regDispatch << 9 /* 0013 */ | (uint64_t)(getenv("BBR_REG_DISPATCH_LOCAL") && !strcmp(getenv("BBR_REG_DISPATCH_LOCAL"), "1")) << 10); h.u64((uint64_t)opt.granular);
+     // Memory ordering: the levels are per function and go into the shard keys below, so a changed range file only rebuilds the shards it touches. A build
+     // that is Off everywhere keeps the key it had before the levels existed.
+     if (!liftOpt.tsoAllOff() || opt.lockDmb || opt.target.rcpcImmo) { h.str("tso"); h.u64(opt.tsoAlignCheck | opt.lockDmb << 1 | opt.target.rcpcImmo << 2 | !liftOpt.tsoAllOff() << 3); }
+diff -ruN a/src/compile.h b/src/compile.h
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -33,6 +33,10 @@
+   bool storeFlagsAtCalls = false; // see LowerOptions
+   bool calleeSaved = true;        // see LowerOptions
+   bool win64CalleeSaved = false;  // see LowerOptions (--win64-callee-saved)
++  bool regAbi = false;            // see LowerOptions (--reg-abi, patch 0007)
++  bool regCC = false;             // see LowerOptions (--reg-cc, patch 0011; sets regAbi too)
++  bool regDispatch = false;       // see LowerOptions (--reg-dispatch, patch 0013; sets regCC too)
++  bool pinCalleeSaved = false;    // see LowerOptions (--pin-callee-saved, patch 0008; also sets target.pinRegs)
+   bool dirtyCheck = true;         // every unit tests bbr_dirty[its index] first (--no-dirty-check)
+   bool resumeEntries = false;     // see LowerOptions
+   // Entry diet (patch 0012, ABI 3; docs: the Sekiro port's our notes): --entry-patch (no dirty test: the runtime patches
+diff -ruN a/src/jit_host.cpp b/src/jit_host.cpp
+--- a/src/jit_host.cpp
++++ b/src/jit_host.cpp
+@@ -26,6 +26,11 @@
+ Jit* g_jit = nullptr;
+ void* g_hookSlot[64];
+ bool g_allowSyscalls = true;
++bool g_jitRegAbi = false;
++bool g_jitRegCC = false;
++bool g_jitRegDispatch = false;
++bool g_jitPinCS = false;
++static uint64_t g_pinned[8]; // bbr_pinned: the host homes of the pinned registers on x86-64 (patch 0008)
+ 
+ void jitOnSignal(int sig) { g_haltKind = 4; g_trapArg = sig; siglongjmp(g_halt, 1); }
+ 
+@@ -86,6 +91,9 @@
+   sym("bbr_cpuid", (void*)&bbr_cpuid); sym("bbr_rdtsc", (void*)&bbr_rdtsc); sym("bbr_processor_id", (void*)&bbr_processor_id);
+   sym("bbr_set_rounding", (void*)&bbr_set_rounding); sym("bbr_xgetbv", (void*)&bbr_xgetbv); sym("bbr_syscall", (void*)&bbr_syscall);
+   sym("bbr_hook_slot", (void*)g_hookSlot);
++  static uint8_t dirtyTable[2] = {0, 1}; // (dirtyUnits: index 1)
++  sym("bbr_dirty", (void*)dirtyTable);
++  sym("bbr_pinned", (void*)g_pinned);
+   sym("bbr_get_rounding", (void*)&bbr_get_rounding); sym("bbr_push_rounding", (void*)&bbr_push_rounding); sym("bbr_pop_rounding", (void*)&bbr_pop_rounding);
+ #define BBR_SYM(n) sym(#n, (void*)&n);
+   BBR_X87_HELPERS(BBR_SYM)
+@@ -116,7 +124,25 @@
+       lo.liftBase = j.liftBase; lo.imageSize = j.imageSize; lo.fixedImageBase = true; lo.imageBase = j.liftBase;
+       lo.aarch64 = false; lo.hiddenUnits = false; lo.calleeSaved = j.calleeSaved; lo.resumeEntries = j.resumeEntries; lo.storeFlagsAtCalls = true;
+       lo.entryPatch = j.entryPatch; lo.resumeSymbol = j.resumeSymbol;
++      if (!j.dirtyUnits.empty() && !j.entryPatch) {
++        Jit* jd = &j;
++        lo.dirtyCheck = true;
++        lo.unitIndex = [jd](uint64_t v) -> int64_t { return jd->dirtyUnits.count(v + jd->liftBase) ? 1 : 0; };
++      }
+       lo.isKnownUnit = [](uint64_t) { return false; };
++      if (j.regAbi || j.pinCS) {
++        lo.regAbi = j.regAbi;
++        lo.regCC = j.regCC;
++        lo.regDispatch = j.regDispatch; lo.regHelpersLocal = j.regDispatch;
++        lo.pinCalleeSaved = j.pinCS;
++        Jit* jp = &j;
++        lo.isKnownUnit = [jp](uint64_t v) { return jp->rangeEnd && jp->rangeEnd(v + jp->liftBase) != 0; };
++        lo.jumpThunk = [jp](uint64_t v) {   // (the guest code is mapped at liftBase)
++          const uint8_t* p = reinterpret_cast<const uint8_t*>(v + jp->liftBase);
++          if (p[0] == 0x48) ++p;
++          return p[0] == 0xFF && p[1] == 0x25;
++        };
++      }
+       lo.hookSites = j.hookSites;
+       lo.tsoAlignCheck = j.tsoAlignCheck; lo.lockDmb = j.lockDmb;
+       lo.stableHookRefs = true;
+@@ -125,6 +151,7 @@
+     void unit(uint64_t entry, bool, const void* ir, const UnitMeta& meta) override {
+       LowerResult lr; ul->lower(entry, ir, &lr, &meta);
+       j.callExits += lr.callExits;
++      if (j.regAbi || j.pinCS) j.bodyCalls += j.regCC ? lr.bodyDirectCalls : lr.directCalls;
+       for (auto& u : lr.unsupported) unsup.push_back(u);
+       entries.push_back(entry + j.liftBase);
+     }
+@@ -135,6 +162,44 @@
+   if (getenv("BBR_DUMP_IR")) fputs(irText.c_str(), stderr);
+   if (fr.status == LiftStatus::Failed || fr.status == LiftStatus::Crashed || sink.entries.empty()) { liftFailure = fr.reason.empty() ? "no unit" : fr.reason; return false; }
+   if (!sink.unsup.empty()) { for (auto& u : sink.unsup) unsupported.insert(u); return false; }
++  if (regAbi || pinCS) {
++    // the bodies this module calls directly: compiled (and added) first, so that the module links
++    for (uint64_t en : sink.entries) pending.insert(en);
++    std::vector<uint64_t> need;
++    for (Function& f : *sink.mod)
++      if (f.isDeclaration()) {
++        // bbr_r_<hex>, bbr_p_<hex>, bbr_w_<hex>, and (thin entries, patch 0013: the resume copies call them) bbr_<hex>; not the bbr_* helpers
++        std::string n = f.getName().str();
++        auto pre = [&n](const char* p) { return n.rfind(p, 0) == 0; };
++        size_t k = pre("bbr_r_") || pre("bbr_p_") || pre("bbr_w_") ? 6 : pre("bbr_") ? 4 : 0;
++        if (!k || k == n.size() || n.find_first_not_of("0123456789abcdef", k) != std::string::npos) continue;
++        need.push_back(strtoull(n.c_str() + k, nullptr, 16) + liftBase);
++      }
++    const uint32_t ce = callExits;
++    for (uint64_t v : need) {
++      if (known.count(v) || pending.count(v)) continue;
++      const uint64_t hi = rangeEnd ? rangeEnd(v) : 0;
++      if (hi) {
++        const auto unsup0 = unsupported; const std::string lf0 = liftFailure, err0 = err;
++        if (compile(v, hi)) continue;
++        unsupported = unsup0; liftFailure = lf0; err = err0; // (as in the real build: a target that does not lift gets a trapping stub)
++      }
++      auto sctx = std::make_unique<LLVMContext>();
++      auto smod = std::make_unique<Module>("stub", *sctx);
++      setModuleTarget(*smod, *tm);
++      {
++        LowerOptions lo;
++        lo.liftBase = liftBase; lo.imageSize = imageSize; lo.fixedImageBase = true; lo.imageBase = liftBase;
++        lo.aarch64 = false; lo.hiddenUnits = false; lo.regAbi = regAbi; lo.regCC = regCC; lo.pinCalleeSaved = pinCS;
++        lo.regDispatch = regDispatch; lo.regHelpersLocal = regDispatch; lo.entryPatch = entryPatch; lo.resumeSymbol = resumeSymbol;
++        UnitLowerer(*sctx, *smod, lo).stub(v - liftBase);
++      }
++      if (auto e = jit->addIRModule(orc::ThreadSafeModule(std::move(smod), std::move(sctx)))) { err = toString(std::move(e)); return false; }
++      known.insert(v);
++    }
++    callExits += ce;
++    if (getenv("BBR_REGABI_COUNT")) fprintf(stderr, "bbr regabi: %zu units from %#llx, %u direct body calls/jumps so far\n", sink.entries.size(), (unsigned long long)from, bodyCalls);
++  }
+   if (getenv("BBR_DUMP_LL")) sink.mod->print(errs(), nullptr); // debugging: the lowered IR of every unit
+   optimizeModule(*sink.mod, *tm, spec.opt);
+   if (auto e = jit->addIRModule(orc::ThreadSafeModule(std::move(sink.mod), std::move(sink.ctx)))) { err = toString(std::move(e)); return false; }
+@@ -160,7 +225,16 @@
+   if (!r) { err = toString(r.takeError()); return nullptr; }
+   return r->toPtr<Fn>();
+ }
+-void Jit::dirtyEntry(CPUState* s, uint64_t vaddr) { s->rip = g_jit->liftBase + vaddr; }
++volatile bool g_dirtyEscape = false;
++void Jit::dirtyEntry(CPUState* s, uint64_t vaddr) {
++  s->rip = g_jit->liftBase + vaddr;
++  if (g_dirtyEscape) { g_trapArg = s->rip; g_haltKind = 6; siglongjmp(g_halt, 1); }
++}
++void* Jit::lookupSym(const std::string& name) {
++  auto r = jit->lookup(name);
++  if (!r) { consumeError(r.takeError()); return nullptr; }
++  return r->toPtr<void*>();
++}
+ 
+ void Jit::dispatch(CPUState* s, uint64_t target) {
+   Jit& j = *g_jit;
+diff -ruN a/src/jit_host.h b/src/jit_host.h
+--- a/src/jit_host.h
++++ b/src/jit_host.h
+@@ -24,7 +24,12 @@
+ extern sigjmp_buf g_halt;
+ extern volatile int g_haltKind;   // 1 hlt, 2 other Break, 3 unsupported op reached, 4 signal, 5 bad dispatch
+ extern volatile uint64_t g_trapArg;
++extern volatile bool g_dirtyEscape; // bbr_dirty_entry records the unit in g_trapArg and halts with kind 6 (the dirty-body self-test)
+ void jitOnSignal(int sig);        // signal handler: records the signal and leaves through g_halt
++extern bool g_jitRegAbi;          // default of Jit::regAbi (bb-recomp-asmtest --reg-abi)
++extern bool g_jitRegCC;           // default of Jit::regCC (bb-recomp-asmtest --reg-cc; sets g_jitRegAbi too)
++extern bool g_jitRegDispatch;     // default of Jit::regDispatch (--reg-dispatch, patch 0013; sets g_jitRegCC too)
++extern bool g_jitPinCS;           // default of Jit::pinCS (bb-recomp-asmtest --pin-callee-saved)
+ 
+ extern bool g_jitEntryDiet;        // bb-recomp-asmtest --entry-diet: every Jit lowers with entryPatch and resumeSymbol (patch 0012)
+ 
+@@ -42,6 +47,10 @@
+   static void unwound(CPUState* s);
+   static void dirtyEntry(CPUState* s, uint64_t vaddr); // bbr_dirty_entry: rip = the unit (the <unit>_d stubs of entryPatch)
+   Fn findSym(uint64_t addr, const char* suffix);      // <unit><suffix> of the unit entered at addr (entry diet: "_d", "_r"), or nullptr
++  void* lookupSym(const std::string& name);           // any symbol of the compiled code, or nullptr
++  // Units marked dirty (patch 0013's dirty-body self-test): lowered with the dirty test (bbr_dirty[1] for these, [0] for the others), unless
++  // entryPatch (the test then patches their entries as the runtime does)
++  std::set<uint64_t> dirtyUnits;
+ 
+   // Where a dispatch to `target` may be compiled from: the end of the code range that holds it (0: not compilable).
+   std::function<uint64_t(uint64_t)> rangeEnd;
+@@ -51,6 +60,14 @@
+   bool entryPatch = g_jitEntryDiet, resumeSymbol = g_jitEntryDiet; // LowerOptions (patch 0012): <unit>_d stubs, resume switch in <unit>_r
+   const HookSites* hookSites = nullptr; // native hook sites of the units compiled from now on (the lifter must have been given forceGuestOpcode for them)
+   bool calleeSaved = false;             // false: reload everything after calls (exact); true: the game's setting
++  // --reg-abi (patch 0007): units get bodies; a direct call or jump to code inside rangeEnd calls the body, which is compiled before the
++  // module that calls it is added (the whole call graph reachable by direct calls is compiled up front)
++  bool regAbi = g_jitRegAbi;
++  bool regCC = g_jitRegCC;              // --reg-cc (patch 0011): with regAbi
++  bool regDispatch = g_jitRegDispatch;  // --reg-dispatch (patch 0013): with regCC; the register helpers are defined in each module (slow paths)
++  bool pinCS = g_jitPinCS;              // --pin-callee-saved (patch 0008): units lowered with it, the direct-call graph compiled up front as for regAbi
++  std::set<uint64_t> pending;           // entries lowered whose module is not added yet (regAbi: cycles of direct calls)
++  uint32_t bodyCalls = 0;               // regAbi: direct body calls and jumps lowered so far
+   bool tsoAlignCheck = true, lockDmb = false; // LowerOptions (the level comes from the LiftOptions)
+ 
+   Lifter lifter;
+diff -ruN a/src/lower_impl.h b/src/lower_impl.h
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -53,8 +53,42 @@
+   llvm::FunctionCallee helper(const char* name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args);
+   llvm::FunctionCallee unitFn(uint64_t vaddr); // declaration of the direct-call target for vaddr (bbr_<vaddr>, or O.callName)
+   llvm::FunctionCallee defFn(uint64_t vaddr);  // the function this unit defines (O.defPrefix + <vaddr>)
++  // --reg-abi (patch 0007): the body type { i64 x8, <2 x i64> x6 } (ptr, i64 x16, <2 x i64> x6), preserve_none
++  llvm::StructType* RegRet = nullptr;
++  llvm::FunctionType* BodyTy = nullptr;
++  llvm::Function* bodyFn(uint64_t vaddr);      // the body a direct call to vaddr calls (bbr_r_<vaddr>)
++  llvm::Function* defBody(uint64_t vaddr);     // the body this unit defines (O.defPrefix + "r_" + <vaddr>)
++  // Body layout: positions of the values in the body's arguments and results (-1: not passed). 0007 (--reg-abi): state, 16 GPRs
++  // (kRegArgGpr order), xmm0-5 in; 8 GPRs (kRegRetGpr), xmm0-5 out. 0011 (--reg-cc, `full`): the same 35 values in and out: rax..r15, rip,
++  // image base, state, xmm0-15.
++  bool full = false;
++  uint64_t regMask = 0;                        // the passed set as `dirty` bits
++  unsigned nXmm = 0;                           // xmm0..nXmm-1 are passed
++  int argGpr[16], retGpr[16];
++  int argXmm0 = 0, retXmm0 = 0, argState = 0, argRip = -1, argBase = -1, argAux = -1, retRip = -1, retBase = -1, retState = -1;
++  unsigned bodyCC = 0;
++  llvm::Function* thunkFn(uint64_t vaddr);     // --reg-cc: bbr_w_<vaddr> (memory ABI in, body, memory ABI out)
++  llvm::Function* defThunk(uint64_t vaddr);
++  llvm::Function* regHelper(const char* name); // --reg-dispatch: bbr_dispatch_r / bbr_dispatch_tail_r / bbr_unwound_r (BodyTy, bodyCC)
++  // --pin-callee-saved (patch 0008)
++  llvm::GlobalVariable* pinVar = nullptr;      // x86-64 host: bbr_pinned[8] stands in for x20-x27
++  bool pinOn() const { return O.pinCalleeSaved && !O.regAbi; }
++  llvm::Value* pinRead(llvm::IRBuilder<>& b, unsigned k);             // guest register kPinGpr[k] from its host home
++  void pinWrite(llvm::IRBuilder<>& b, unsigned k, llvm::Value* v);
++  llvm::Function* defInner(uint64_t vaddr);    // the code of this unit (O.defPrefix + "p_" + <vaddr>)
+ };
+ 
++// --pin-callee-saved: the guest GPRs that live in host x20-x27 between units (the Win64 and SysV callee-saved sets' common part plus rsi, rdi).
++constexpr unsigned kPinGpr[8] = {3, 5, 6, 7, 12, 13, 14, 15};
++
++// --reg-abi: argument order of the 16 GPRs after the state pointer (callee-saved ones first: on AArch64 they land in x21-x28, the
++// returned ones in x0-x7 in the order of the return value), the GPRs returned (struct elements 0-7; xmm0-5 are elements 8-13), and the
++// passed set as `dirty` bits (GPR g: bit g; XMM x: bit NumStaticGPR + x).
++constexpr unsigned kRegArgGpr[16] = {3, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 4, 8, 9, 10, 11};
++constexpr unsigned kRegRetGpr[8] = {0, 1, 2, 4, 8, 9, 10, 11};
++constexpr unsigned kRegXmm = 6;
++constexpr uint64_t kRegMask = 0xF17ull | (0x3Full << NumStaticGPR);
++
+ struct Lower {
+   ModuleCtx& m;
+   llvm::LLVMContext& C;
+@@ -154,8 +188,39 @@
+   void scan();
+   void prologue();
+   void flagsInit();
+-  void spill(bool flags);                 // store the dirty registers (and the flags when asked)
+-  void fill(bool savedToo = false);       // savedToo: rbx rbp r12-r15 as well (a callee outside the ABI)
++  void spill(bool flags, uint64_t mask = ~0ull); // store the dirty registers (and the flags when asked); mask: only these `dirty` bits
++  void fill(bool savedToo = false, uint64_t skip = 0); // savedToo: rbx rbp r12-r15 as well (a callee outside the ABI); skip: not these bits
++
++  // ---- --reg-abi (patch 0007)
++  bool body = false;                      // F is the body bbr_r_<hex> (O.regAbi)
++  // Registers of the passed set the unit's own code never reads or writes (it only passes them on). After a dispatch, syscall or other
++  // memory-ABI call they are not reloaded: while their `dirty` bit is clear the context holds them and they are read from it where they
++  // are passed on (a body call, the return). Their bits come from a must-dirty dataflow (AND at merges, the stores on the edges that need
++  // them), so a clear bit means "in the context" on every path.
++  uint64_t pMask = 0;
++  // ---- --reg-cc (patch 0011)
++  bool memPass = false;                   // this Lower makes the memory-ABI unit bbr_<hex> (the body is the other pass)
++  llvm::AllocaInst* sSlot = nullptr;      // full body: the state pointer and the image base live in allocas, so that a body call's results
++  llvm::AllocaInst* bSlot = nullptr;      // replace them (SSA after mem2reg) instead of keeping the old values live across the call
++  Value* lastRip = nullptr;               // full body: rip as the last body call returned it
++  Value* st();                            // the state pointer
++  llvm::FunctionCallee directFn(uint64_t vaddr); // the target of a direct call or jump the memory way
++  Value* img();                           // the image base (a constant with fixedImageBase)
++  // ---- --pin-callee-saved (patch 0008)
++  bool pin = false;                       // F is bbr_p_<hex>
++  void pinToHost();                       // the pinned registers this unit changed, back to their host home (before a call, jump or return)
++  void pinFromCtxAll();                   // all eight host homes from the context (after the runtime ran guest code that may have changed them)
++  Value* passedVal(unsigned bit);         // value of a passed-set register (`dirty` bit numbering) to hand on
++  void edgeFix(uint64_t targetIn);        // before a branch: store the pass-through registers the target expects in the context
++  bool bodyTarget(const IR::IROp_ExitFunction* op, uint64_t& vaddr); // this exit calls a body (direct call to an ABI callee, direct jump)
++  Value* callBody(uint64_t vaddr, bool tail); // call the body with the passed set from the allocas (tail: musttail on AArch64)
++  Value* callRegs(llvm::Function* f, Value* aux, Value* rip, bool tail); // the same for any BodyTy callee (aux: x23; rip: x20)
++  bool hasCases = false;                  // full body: the unit has resume or granular cases (thin entries: it needs the copy <hex>_r)
++  void takeRet(Value* r);                 // the returned passed set into the allocas
++  void retRegs(Value* rip = nullptr);     // return the passed set from the allocas (full: rip as given, or the context's)
++  void retFromState();                    // return the passed set as the context holds it (after a helper ran the guest)
++  void retArgs();                         // return the arguments unchanged (before the prologue)
++  void storeArgs();                       // the passed set from the arguments into the context (before the prologue)
+   Value* loadRegValue(unsigned cls, unsigned reg);
+ 
+   // ---- control flow
+diff -ruN a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -30,6 +30,33 @@
+   I1 = Type::getInt1Ty(C); I8 = Type::getInt8Ty(C); I16 = Type::getInt16Ty(C); I32 = Type::getInt32Ty(C);
+   I64 = Type::getInt64Ty(C); I128 = Type::getInt128Ty(C); Ptr = PointerType::getUnqual(C);
+   V128 = FixedVectorType::get(I64, 2); Void = Type::getVoidTy(C);
++  for (unsigned i = 0; i < 16; ++i) { argGpr[i] = -1; retGpr[i] = -1; }
++  full = O.regCC;
++  if (full) {
++    regMask = 0xFFFFull | (0xFFFFull << NumStaticGPR); nXmm = 16;
++    for (unsigned i = 0; i < 16; ++i) { argGpr[i] = i; retGpr[i] = i; }
++    // AArch64 (CallingConv::BBRUnit): x0-x15, rip x20, base x21, state x22, aux x23, q0-q15 (our notes)
++    argRip = retRip = 16; argBase = retBase = 17; argState = retState = 18; argAux = 19; argXmm0 = retXmm0 = 20;
++    bodyCC = O.aarch64 ? 128u /* CallingConv::BBRUnit, patches/llvm/0001 */ : (unsigned)CallingConv::C;
++    std::vector<Type*> t(18, I64);
++    t.push_back(Ptr);
++    t.push_back(I64); // aux: the target of an indirect call or jump handed to the runtime's register entries; undef otherwise
++    t.insert(t.end(), 16, V128);
++    RegRet = StructType::get(C, t);
++    BodyTy = FunctionType::get(RegRet, t, false);
++  } else {
++    regMask = kRegMask; nXmm = kRegXmm;
++    for (unsigned j = 0; j < 16; ++j) argGpr[kRegArgGpr[j]] = 1 + j;
++    for (unsigned i = 0; i < 8; ++i) retGpr[kRegRetGpr[i]] = i;
++    argXmm0 = 17; retXmm0 = 8; argState = 0;
++    bodyCC = CallingConv::PreserveNone;
++    std::vector<Type*> rt(8, I64), at(17, I64);
++    rt.insert(rt.end(), kRegXmm, V128);
++    at[0] = Ptr;
++    at.insert(at.end(), kRegXmm, V128);
++    RegRet = StructType::get(C, rt);
++    BodyTy = FunctionType::get(RegRet, at, false);
++  }
+ }
+ 
+ FunctionCallee ModuleCtx::helper(const char* name, Type* ret, ArrayRef<Type*> args) {
+@@ -50,9 +77,162 @@
+   f->addParamAttr(0, Attribute::NoAlias);
+   return f;
+ }
+-FunctionCallee ModuleCtx::unitFn(uint64_t vaddr) { return unitFnNamed(*this, O.callName ? O.callName(vaddr) : unitName(vaddr)); }
++FunctionCallee ModuleCtx::unitFn(uint64_t vaddr) {
++  // (patch 0011: memory code reaches bodies through the thunk bbr_w_; thin entries, patch 0013: bbr_<hex> is that thunk)
++  if (O.regCC && !O.thinEntry() && !O.callName) return unitFnNamed(*this, unitNameWith("bbr_w_", vaddr));
++  if (pinOn() && !O.callName) return unitFnNamed(*this, unitNameWith("bbr_p_", vaddr)); // (patch 0008: direct calls reach the code, not the entry)
++  return unitFnNamed(*this, O.callName ? O.callName(vaddr) : unitName(vaddr));
++}
++Function* ModuleCtx::defInner(uint64_t vaddr) {
++  return cast<Function>(unitFnNamed(*this, unitNameWith((O.defPrefix.empty() ? std::string("bbr_") : O.defPrefix) + "p_", vaddr)).getCallee());
++}
++static const char* const kPinHost[8] = {"x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27"};
++Value* ModuleCtx::pinRead(IRBuilder<>& b, unsigned k) {
++  if (!O.aarch64) return b.CreateAlignedLoad(I64, b.CreateConstInBoundsGEP2_64(pinVar->getValueType(), pinVar, 0, k), Align(8));
++  Function* f = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::read_register, {I64});
++  return b.CreateCall(f, {MetadataAsValue::get(C, MDNode::get(C, {MDString::get(C, kPinHost[k])}))});
++}
++void ModuleCtx::pinWrite(IRBuilder<>& b, unsigned k, Value* v) {
++  if (!O.aarch64) { b.CreateAlignedStore(v, b.CreateConstInBoundsGEP2_64(pinVar->getValueType(), pinVar, 0, k), Align(8)); return; }
++  Function* f = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::write_register, {I64});
++  b.CreateCall(f, {MetadataAsValue::get(C, MDNode::get(C, {MDString::get(C, kPinHost[k])})), v});
++}
++// bbr_<hex> of a --pin-callee-saved unit: the runtime's entry. The host's x20-x27 are callee-saved for whoever called it (the runtime, or a unit
++// below a dispatch): kept, and the guest's values put there from the context for the unit's code.
++static void emitPinWrapper(ModuleCtx& m, Function* w, Function* inner) {
++  if (!w->empty()) return;
++  IRBuilder<> b(BasicBlock::Create(m.C, "entry", w));
++  Value* s = w->getArg(0);
++  Value* saved[8];
++  for (unsigned k = 0; k < 8; ++k) saved[k] = m.pinRead(b, k);
++  for (unsigned k = 0; k < 8; ++k)
++    m.pinWrite(b, k, b.CreateAlignedLoad(m.I64, b.CreateConstInBoundsGEP1_64(m.I8, s, offsetof(Core::CPUState, gregs) + 8 * kPinGpr[k]), Align(8)));
++  b.CreateCall(inner, {s});
++  for (unsigned k = 0; k < 8; ++k) m.pinWrite(b, k, saved[k]);
++  b.CreateRetVoid();
++}
++Function* ModuleCtx::thunkFn(uint64_t vaddr) { return cast<Function>(unitFnNamed(*this, unitNameWith("bbr_w_", vaddr)).getCallee()); }
++Function* ModuleCtx::defThunk(uint64_t vaddr) {
++  return cast<Function>(unitFnNamed(*this, unitNameWith((O.defPrefix.empty() ? std::string("bbr_") : O.defPrefix) + "w_", vaddr)).getCallee());
++}
++Function* ModuleCtx::regHelper(const char* name) {
++  if (auto* f = M.getFunction(name)) return f;
++  auto* f = Function::Create(BodyTy, O.regHelpersLocal ? GlobalValue::InternalLinkage : GlobalValue::ExternalLinkage, name, &M);
++  f->setCallingConv(bodyCC);
++  f->addFnAttr(Attribute::NoUnwind);
++  if (O.regHelpersLocal) {
++    // the runtime's slow path: everything into the context (rip = the target, or the rip argument for bbr_unwound_r), the memory helper,
++    // everything back
++    IRBuilder<> b(BasicBlock::Create(C, "entry", f));
++    Value* s = f->getArg(argState);
++    for (unsigned i = 0; i < 16; ++i) b.CreateAlignedStore(f->getArg(argGpr[i]), b.CreateConstInBoundsGEP1_64(I8, s, offsetof(Core::CPUState, gregs) + 8 * i), Align(8));
++    for (unsigned x = 0; x < nXmm; ++x) b.CreateAlignedStore(f->getArg(argXmm0 + x), b.CreateConstInBoundsGEP1_64(I8, s, offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16));
++    const std::string n = name;
++    Value* rip = f->getArg(n == "bbr_unwound_r" ? argRip : argAux);
++    b.CreateAlignedStore(rip, b.CreateConstInBoundsGEP1_64(I8, s, offsetof(Core::CPUState, rip)), Align(8));
++    if (n == "bbr_dispatch_r") b.CreateCall(helper("bbr_dispatch", Void, {Ptr, I64}), {s, rip});
++    else b.CreateCall(helper(n == "bbr_unwound_r" ? "bbr_unwound" : "bbr_dispatch_tail", Void, {Ptr}), {s});
++    Value* r = UndefValue::get(RegRet);
++    for (unsigned i = 0; i < 16; ++i)
++      r = b.CreateInsertValue(r, b.CreateAlignedLoad(I64, b.CreateConstInBoundsGEP1_64(I8, s, offsetof(Core::CPUState, gregs) + 8 * i), Align(8)), retGpr[i]);
++    for (unsigned x = 0; x < nXmm; ++x)
++      r = b.CreateInsertValue(r, b.CreateAlignedLoad(V128, b.CreateConstInBoundsGEP1_64(I8, s, offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16)), retXmm0 + x);
++    r = b.CreateInsertValue(r, b.CreateAlignedLoad(I64, b.CreateConstInBoundsGEP1_64(I8, s, offsetof(Core::CPUState, rip)), Align(8)), retRip);
++    r = b.CreateInsertValue(r, f->getArg(argBase), retBase);
++    r = b.CreateInsertValue(r, s, retState);
++    b.CreateRet(r);
++  }
++  return f;
++}
+ FunctionCallee ModuleCtx::defFn(uint64_t vaddr) { return unitFnNamed(*this, O.defPrefix.empty() ? unitName(vaddr) : unitNameWith(O.defPrefix, vaddr)); }
+ 
++// --reg-abi bodies: same attributes as the units, preserve_none (nothing callee-saved on the host: a value live across a call is kept by the
++// caller, the callee uses every register freely).
++static Function* bodyFnNamed(ModuleCtx& m, const std::string& n) {
++  if (auto* f = m.M.getFunction(n)) return f;
++  auto* f = Function::Create(m.BodyTy, GlobalValue::ExternalLinkage, n, &m.M);
++  f->setCallingConv(m.bodyCC);
++  if (m.O.hiddenUnits) f->setVisibility(GlobalValue::HiddenVisibility);
++  f->addFnAttr(Attribute::NoUnwind);
++  f->addFnAttr(Attribute::NullPointerIsValid);
++  if (!m.full) f->addParamAttr(0, Attribute::NoAlias); // (full: the state comes back as a result too; no noalias claim on it)
++  return f;
++}
++Function* ModuleCtx::bodyFn(uint64_t vaddr) { return bodyFnNamed(*this, unitNameWith("bbr_r_", vaddr)); }
++Function* ModuleCtx::defBody(uint64_t vaddr) { return bodyFnNamed(*this, unitNameWith((O.defPrefix.empty() ? std::string("bbr_") : O.defPrefix) + "r_", vaddr)); }
++
++// The passed set as the context holds it, returned from a body.
++static void retFromStateWith(ModuleCtx& m, IRBuilder<>& b, Value* s, Value* base) {
++  auto at = [&](uint64_t off) { return b.CreateConstInBoundsGEP1_64(m.I8, s, off); };
++  Value* r = UndefValue::get(m.RegRet);
++  for (unsigned i = 0; i < 16; ++i)
++    if (m.retGpr[i] >= 0) r = b.CreateInsertValue(r, b.CreateAlignedLoad(m.I64, at(offsetof(Core::CPUState, gregs) + 8 * i), Align(8)), m.retGpr[i]);
++  for (unsigned x = 0; x < m.nXmm; ++x)
++    r = b.CreateInsertValue(r, b.CreateAlignedLoad(m.V128, at(offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16)), m.retXmm0 + x);
++  if (m.full) {
++    r = b.CreateInsertValue(r, b.CreateAlignedLoad(m.I64, at(offsetof(Core::CPUState, rip)), Align(8)), m.retRip);
++    r = b.CreateInsertValue(r, base, m.retBase);
++    r = b.CreateInsertValue(r, s, m.retState);
++  }
++  b.CreateRet(r);
++}
++// The passed set from a body's arguments into the context.
++static void storeArgsWith(ModuleCtx& m, IRBuilder<>& b, Function* f) {
++  Value* s = f->getArg(m.argState);
++  auto at = [&](uint64_t off) { return b.CreateConstInBoundsGEP1_64(m.I8, s, off); };
++  for (unsigned i = 0; i < 16; ++i)
++    if (m.regMask >> i & 1) b.CreateAlignedStore(f->getArg(m.argGpr[i]), at(offsetof(Core::CPUState, gregs) + 8 * i), Align(8));
++  for (unsigned x = 0; x < m.nXmm; ++x) b.CreateAlignedStore(f->getArg(m.argXmm0 + x), at(offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16));
++}
++// bbr_<hex> of a --reg-abi unit: the memory-ABI entry (what the runtime and the dispatcher call): passed set from the context, the body,
++// results back. The other registers stay in the context, where the body reads and writes them itself.
++static void emitRegWrapperCode(ModuleCtx& m, Function* w, Value* body);
++// --reg-cc (patch 0013): the code of every thunk once per module, bbr_thunk_common(s, body); a unit's thunk is a tail call of it (3 instructions)
++static Function* thunkCommon(ModuleCtx& m) {
++  if (auto* f = m.M.getFunction("bbr_thunk_common")) return f;
++  auto* f = Function::Create(FunctionType::get(m.Void, {m.Ptr, m.Ptr}, false), GlobalValue::InternalLinkage, "bbr_thunk_common", &m.M);
++  f->addFnAttr(Attribute::NoUnwind);
++  f->addFnAttr(Attribute::NullPointerIsValid);
++  f->addFnAttr(Attribute::NoInline);
++  emitRegWrapperCode(m, f, f->getArg(1));
++  return f;
++}
++static void emitRegWrapper(ModuleCtx& m, Function* w, Function* body) {
++  if (!w->empty()) return;
++  if (m.full) {
++    IRBuilder<> b(BasicBlock::Create(m.C, "entry", w));
++    b.CreateCall(thunkCommon(m), {w->getArg(0), body})->setTailCall(true);
++    b.CreateRetVoid();
++    return;
++  }
++  emitRegWrapperCode(m, w, body);
++}
++static void emitRegWrapperCode(ModuleCtx& m, Function* w, Value* body) {
++  IRBuilder<> b(BasicBlock::Create(m.C, "entry", w));
++  Value* s = w->getArg(0);
++  auto at = [&](uint64_t off) { return b.CreateConstInBoundsGEP1_64(m.I8, s, off); };
++  std::vector<Value*> args(m.BodyTy->getNumParams());
++  args[m.argState] = s;
++  for (unsigned i = 0; i < 16; ++i) if (m.argGpr[i] >= 0) args[m.argGpr[i]] = b.CreateAlignedLoad(m.I64, at(offsetof(Core::CPUState, gregs) + 8 * i), Align(8));
++  for (unsigned x = 0; x < m.nXmm; ++x) args[m.argXmm0 + x] = b.CreateAlignedLoad(m.V128, at(offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16));
++  if (m.full) {
++    args[m.argRip] = b.CreateAlignedLoad(m.I64, at(offsetof(Core::CPUState, rip)), Align(8));
++    args[m.argAux] = UndefValue::get(m.I64);
++    if (m.O.fixedImageBase) args[m.argBase] = ConstantInt::get(m.I64, m.O.imageBase);
++    else {
++      auto* li = b.CreateLoad(m.I64, m.imageBaseVar, "imgbase");
++      li->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(m.C, {}));
++      args[m.argBase] = li;
++    }
++  }
++  auto* c = b.CreateCall(m.BodyTy, body, args);
++  c->setCallingConv(m.bodyCC);
++  for (unsigned i = 0; i < 16; ++i) if (m.retGpr[i] >= 0) b.CreateAlignedStore(b.CreateExtractValue(c, m.retGpr[i]), at(offsetof(Core::CPUState, gregs) + 8 * i), Align(8));
++  for (unsigned x = 0; x < m.nXmm; ++x) b.CreateAlignedStore(b.CreateExtractValue(c, m.retXmm0 + x), at(offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16));
++  if (m.full) b.CreateAlignedStore(b.CreateExtractValue(c, m.retRip), at(offsetof(Core::CPUState, rip)), Align(8));
++  b.CreateRetVoid();
++}
++
+ // ------------------------------------------------------------------------------------ helpers -------
+ Lower::Lower(ModuleCtx& mc, const IR::IRListView& ir, LowerResult* r, uint64_t entry, const UnitMeta* um)
+   : m(mc), C(mc.C), M(mc.M), B(mc.C), IR(ir), res(r), entryVaddr(entry), meta(um) {
+@@ -71,7 +251,12 @@
+   return ab.CreateAlloca(t, nullptr, name);
+ }
+ 
+-Value* Lower::gep(uint64_t off) { return off ? B.CreateConstInBoundsGEP1_64(I8, S, off) : S; }
++Value* Lower::st() { return sSlot ? (Value*)B.CreateLoad(Ptr, sSlot) : S; }
++Value* Lower::img() {
++  if (m.O.fixedImageBase) return c64(m.O.imageBase);
++  return bSlot ? (Value*)B.CreateLoad(I64, bSlot) : ImgBase;
++}
++Value* Lower::gep(uint64_t off) { Value* s = st(); return off ? B.CreateConstInBoundsGEP1_64(I8, s, off) : s; }
+ 
+ Value* Lower::tr(Value* v, unsigned bits) {
+   const unsigned w = v->getType()->getIntegerBitWidth();
+@@ -90,7 +275,7 @@
+ Value* Lower::reloc(uint64_t a) {
+   const uint64_t rel = a - m.O.liftBase;
+   if (m.O.fixedImageBase) return c64(m.O.imageBase + rel);
+-  return B.CreateAdd(ImgBase, c64(rel), "", true, true);
++  return B.CreateAdd(img(), c64(rel), "", true, true);
+ }
+ 
+ bool Lower::K(W w, uint64_t& k) {
+@@ -374,7 +559,10 @@
+ }
+ 
+ void Lower::prologue() {
+-  if (!m.O.fixedImageBase) {
++  if (body && m.full) {
++    sSlot = newAlloca(Ptr, "sp"); B.CreateStore(F->getArg(m.argState), sSlot);
++    bSlot = newAlloca(I64, "bp"); B.CreateStore(F->getArg(m.argBase), bSlot);
++  } else if (!m.O.fixedImageBase) {
+     auto* li = B.CreateLoad(I64, m.imageBaseVar, "imgbase");
+     li->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(C, {}));
+     ImgBase = li;
+@@ -382,7 +570,13 @@
+   for (unsigned i = 0; i < NumStaticGPR; ++i) {
+     if (!gprUsed[i]) continue;
+     gpr[i] = newAlloca(I64, "r");
+-    if (i < 16) {
++    int pk = -1;
++    if (pin) for (unsigned k = 0; k < 8; ++k) if (kPinGpr[k] == i) pk = k;
++    if (body && i < 16) {
++      B.CreateStore(F->getArg(m.argGpr[i]), gpr[i]);
++    } else if (pk >= 0) {
++      B.CreateStore(m.pinRead(B, pk), gpr[i]);
++    } else if (i < 16) {
+       B.CreateStore(B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, gregs) + 8 * i), Align(8)), gpr[i]);
+     } else {
+       const uint64_t off = i == 16 ? offsetof(Core::CPUState, pf_raw) : offsetof(Core::CPUState, af_raw);
+@@ -392,7 +586,8 @@
+   for (unsigned i = 0; i < NumStaticFPR; ++i) {
+     if (!xmmUsed[i]) continue;
+     xmm[i] = newAlloca(V128, "x");
+-    B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
++    if (body && i < m.nXmm) B.CreateStore(F->getArg(m.argXmm0 + i), xmm[i]);
++    else B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
+   }
+   fN = newAlloca(I1, "N"); fZ = newAlloca(I1, "Z"); fC = newAlloca(I1, "C"); fV = newAlloca(I1, "V");
+ }
+@@ -411,25 +606,27 @@
+ }
+ 
+ // Registers and flags back to the context: before every exit and call.
+-void Lower::spill(bool flags) {
++void Lower::spill(bool flags, uint64_t mask) {
+   // PF and AF are flags: dead across calls and returns, so they are only stored where the flags are (they stay dirty).
+-  const uint64_t keep = flags ? 0 : (3ull << 16) & dirty;
++  // Registers outside `mask` stay dirty (--reg-abi: the passed set goes in arguments, not through the context).
++  const uint64_t keep = (flags ? 0 : (3ull << 16) & dirty) | (dirty & ~mask);
+   for (unsigned i = 0; i < NumStaticGPR; ++i) {
+-    if (!(dirty >> i & 1) || (i >= 16 && !flags)) continue;
++    if (!(dirty >> i & 1) || !(mask >> i & 1) || (i >= 16 && !flags)) continue;
+     Value* v = B.CreateLoad(I64, gpr[i]);
+     if (i < 16) B.CreateAlignedStore(v, gep(offsetof(Core::CPUState, gregs) + 8 * i), Align(8));
+     else B.CreateAlignedStore(B.CreateTrunc(v, I32), gep(i == 16 ? offsetof(Core::CPUState, pf_raw) : offsetof(Core::CPUState, af_raw)), Align(4));
+   }
+   for (unsigned i = 0; i < NumStaticFPR; ++i)
+-    if (dirty >> (NumStaticGPR + i) & 1) B.CreateAlignedStore(B.CreateLoad(V128, xmm[i]), gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16));
++    if (dirty >> (NumStaticGPR + i) & 1 && mask >> (NumStaticGPR + i) & 1) B.CreateAlignedStore(B.CreateLoad(V128, xmm[i]), gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16));
+   dirty = keep;
+   if (flags && flagsWritten) B.CreateAlignedStore(packNZCV(), gep(offsetof(Core::CPUState, flags) + X86State::RFLAG_NZCV_LOC), Align(1));
+ }
+ 
+ // Registers reloaded after a call (the callee may have changed any of them).
+-void Lower::fill(bool savedToo) {
++void Lower::fill(bool savedToo, uint64_t skip) {
++  skip |= pMask; // (--reg-abi: pass-through registers stay in the context, their bits are clear after the spill before the call)
+   for (unsigned i = 0; i < NumStaticGPR; ++i) {
+-    if (!gprUsed[i]) continue;
++    if (!gprUsed[i] || skip >> i & 1) continue;
+     // rbx 3, rbp 5, r12-r15: callee-saved, still what the spill stored
+     if (m.O.calleeSaved && !savedToo && (i == 3 || i == 5 || (i >= 12 && i <= 15))) continue;
+     if (m.O.calleeSaved && m.O.win64CalleeSaved && !savedToo && (i == 6 || i == 7)) continue; // rsi, rdi (Win64)
+@@ -438,10 +635,22 @@
+     else B.CreateStore(B.CreateZExt(B.CreateAlignedLoad(I32, gep(i == 16 ? offsetof(Core::CPUState, pf_raw) : offsetof(Core::CPUState, af_raw)), Align(4)), I64), gpr[i]);
+   }
+   for (unsigned i = 0; i < NumStaticFPR; ++i) {
+-    if (!xmmUsed[i]) continue;
++    if (!xmmUsed[i] || skip >> (NumStaticGPR + i) & 1) continue;
+     if (m.O.calleeSaved && m.O.win64CalleeSaved && !savedToo && i >= 6 && i <= 15) continue; // xmm6-xmm15 (Win64)
+     B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
+   }
++  if (pin && (!m.O.calleeSaved || savedToo)) pinFromCtxAll(); // (the callee-saved values were reloaded: their host homes too)
++}
++
++void Lower::pinToHost() {
++  if (!pin) return;
++  for (unsigned k = 0; k < 8; ++k)
++    if (gprWritten[kPinGpr[k]]) m.pinWrite(B, k, B.CreateLoad(I64, gpr[kPinGpr[k]]));
++}
++
++void Lower::pinFromCtxAll() {
++  if (!pin) return;
++  for (unsigned k = 0; k < 8; ++k) m.pinWrite(B, k, B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, gregs) + 8 * kPinGpr[k]), Align(8)));
+ }
+ 
+ // Every used register from the context (after a hook callback, which may have changed any of them, callee-saved ones included).
+@@ -453,8 +662,100 @@
+   }
+   for (unsigned i = 0; i < NumStaticFPR; ++i)
+     if (xmmUsed[i]) B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
++  pinFromCtxAll();
++}
++
++// ---- --reg-abi (patch 0007)
++bool Lower::bodyTarget(const IR::IROp_ExitFunction* op, uint64_t& vaddr) {
++  if (!body || m.O.callName || op->Hint == IR::BranchHint::Return) return false; // (variants call the memory entries of other names)
++  uint64_t a = 0;
++  if (!addrConst(op->NewRIP, a)) return false;
++  vaddr = a - m.O.liftBase;
++  if (!m.O.isKnownUnit || !m.O.isKnownUnit(vaddr)) return false;
++  if (m.full && !m.O.regDispatch && m.O.jumpThunk && m.O.jumpThunk(vaddr)) return false;
++  // a call to code outside the ABI (it may hand back values in any register): the memory entry, every register reloaded after it.
++  // (--reg-cc: every register comes back as a result, so any callee can be a body.)
++  if (!m.full && op->Hint == IR::BranchHint::Call && vaddr < m.O.imageSize && m.O.abiCallee && !m.O.abiCallee(vaddr)) return false;
++  return true;
+ }
+ 
++Value* Lower::passedVal(unsigned bit) {
++  const bool fpr = bit >= NumStaticGPR;
++  const unsigned r = fpr ? bit - NumStaticGPR : bit;
++  if (pMask >> bit & 1 && !(dirty >> bit & 1)) // in the context
++    return fpr ? (Value*)B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * r), Align(16))
++               : (Value*)B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, gregs) + 8 * r), Align(8));
++  return fpr ? (Value*)B.CreateLoad(V128, xmm[r]) : (Value*)B.CreateLoad(I64, gpr[r]);
++}
++
++// A direct call or jump the memory way. --reg-cc: from the memory-ABI unit, the target's thunk bbr_w_<hex> (so the code below runs as bodies);
++// from a body (a callee that is not a body target: a jump thunk), the target's own memory-ABI unit bbr_<hex>, which loads only what it uses.
++FunctionCallee Lower::directFn(uint64_t vaddr) {
++  if (m.O.regCC && !m.O.callName && body) return unitFnNamed(m, unitName(vaddr));
++  return m.unitFn(vaddr);
++}
++
++void Lower::edgeFix(uint64_t targetIn) {
++  const uint64_t st = dirty & pMask & ~targetIn;
++  if (st) spill(false, st);
++}
++
++Value* Lower::callBody(uint64_t vaddr, bool tail) { return callRegs(m.bodyFn(vaddr), nullptr, nullptr, tail); }
++
++Value* Lower::callRegs(Function* f, Value* aux, Value* rip, bool tail) {
++  std::vector<Value*> args(m.BodyTy->getNumParams());
++  for (unsigned i = 0; i < 16; ++i)
++    if (m.argGpr[i] >= 0) args[m.argGpr[i]] = m.regMask >> i & 1 ? passedVal(i) : (Value*)B.CreateLoad(I64, gpr[i]);
++  for (unsigned x = 0; x < m.nXmm; ++x) args[m.argXmm0 + x] = passedVal(NumStaticGPR + x);
++  args[m.argState] = st();
++  // (a body ignores its incoming rip: no resume test; aux: the dispatch target for the runtime's register entries)
++  if (m.full) { args[m.argRip] = rip ? rip : UndefValue::get(I64); args[m.argBase] = img(); args[m.argAux] = aux ? aux : UndefValue::get(I64); }
++  auto* c = B.CreateCall(f, args);
++  c->setCallingConv(m.bodyCC);
++  // AArch64: one branch. (x86-64, the asmtest host, cannot musttail this signature: 17 arguments and a demoted struct return use the stack;
++  // there the jump is a call and a return.)
++  if (tail && m.O.aarch64) c->setTailCallKind(CallInst::TCK_MustTail);
++  return c;
++}
++
++void Lower::takeRet(Value* r) {
++  for (unsigned i = 0; i < 16; ++i) if (m.retGpr[i] >= 0) B.CreateStore(B.CreateExtractValue(r, m.retGpr[i]), gpr[i]);
++  for (unsigned x = 0; x < m.nXmm; ++x) B.CreateStore(B.CreateExtractValue(r, m.retXmm0 + x), xmm[x]);
++  if (m.full) {
++    B.CreateStore(B.CreateExtractValue(r, m.retState), sSlot);
++    B.CreateStore(B.CreateExtractValue(r, m.retBase), bSlot);
++    lastRip = B.CreateExtractValue(r, m.retRip);
++  }
++}
++
++void Lower::retRegs(Value* rip) {
++  Value* r = UndefValue::get(m.RegRet);
++  for (unsigned i = 0; i < 16; ++i) if (m.retGpr[i] >= 0) r = B.CreateInsertValue(r, passedVal(i), m.retGpr[i]);
++  for (unsigned x = 0; x < m.nXmm; ++x) r = B.CreateInsertValue(r, passedVal(NumStaticGPR + x), m.retXmm0 + x);
++  if (m.full) {
++    r = B.CreateInsertValue(r, rip ? rip : (Value*)B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, rip)), Align(8)), m.retRip);
++    r = B.CreateInsertValue(r, img(), m.retBase);
++    r = B.CreateInsertValue(r, st(), m.retState);
++  }
++  B.CreateRet(r);
++}
++
++void Lower::retFromState() { retFromStateWith(m, B, st(), img()); }
++
++void Lower::retArgs() {
++  Value* r = UndefValue::get(m.RegRet);
++  for (unsigned i = 0; i < 16; ++i) if (m.retGpr[i] >= 0) r = B.CreateInsertValue(r, F->getArg(m.argGpr[i]), m.retGpr[i]);
++  for (unsigned x = 0; x < m.nXmm; ++x) r = B.CreateInsertValue(r, F->getArg(m.argXmm0 + x), m.retXmm0 + x);
++  if (m.full) {
++    r = B.CreateInsertValue(r, F->getArg(m.argRip), m.retRip);
++    r = B.CreateInsertValue(r, F->getArg(m.argBase), m.retBase);
++    r = B.CreateInsertValue(r, F->getArg(m.argState), m.retState);
++  }
++  B.CreateRet(r);
++}
++
++void Lower::storeArgs() { storeArgsWith(m, B, F); }
++
+ // A native hook site (docs/RECOMP_ABI.md, "Hook slots"), at the start of the guest instruction at hs.vaddr:
+ //   if (bbr_hook_slot[k]) { spill; rip = site; act = slot(s, k); reload;
+ //                           act 0: run this instruction;  act 2: return (rip and rsp set by the slot);
+@@ -487,7 +788,7 @@
+   Value* siteIndex = m.O.stableHookRefs
+       ? B.CreateLShr(B.CreateSub(B.CreatePtrToInt(slotAddr, I64), B.CreatePtrToInt(m.hookSlotVar, I64)), c64(3)) // (&bbr_hook_slot_<site> - &bbr_hook_slot) / 8
+       : (Value*)c64(hs.index);
+-  Value* act = B.CreateCall(FunctionType::get(I64, {Ptr, I64}, false), slot, {S, siteIndex});
++  Value* act = B.CreateCall(FunctionType::get(I64, {Ptr, I64}, false), slot, {st(), siteIndex});
+   fillAll();
+   dirty = 0;
+   auto* retBB = newBB("hret");
+@@ -496,7 +797,8 @@
+   sw->addCase(cast<ConstantInt>(ConstantInt::get(I64, 0)), contBB);
+   sw->addCase(cast<ConstantInt>(ConstantInt::get(I64, 2)), retBB);
+   B.SetInsertPoint(retBB);
+-  B.CreateRetVoid();
++  if (body) retRegs(); // (fillAll: the allocas hold the context)
++  else B.CreateRetVoid();
+   B.SetInsertPoint(jmpBB);
+   Value* rip = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, rip)), Align(8));
+   std::vector<std::pair<uint64_t, BasicBlock*>> cases;
+@@ -510,14 +812,15 @@
+   if (cases.empty()) {
+     B.CreateBr(miss);
+   } else {
+-    Value* off = B.CreateSub(rip, m.O.fixedImageBase ? (Value*)c64(m.O.imageBase) : ImgBase);
++    Value* off = B.CreateSub(rip, img());
+     auto* si = B.CreateSwitch(off, miss, cases.size());
+     for (auto [vaddr, bb] : cases) si->addCase(cast<ConstantInt>(ConstantInt::get(I64, vaddr)), bb);
+   }
+   B.SetInsertPoint(miss);
+-  auto* c = B.CreateCall(m.helper("bbr_dispatch_tail", m.Void, {Ptr}), {S});
+-  c->setTailCallKind(CallInst::TCK_MustTail);
+-  B.CreateRetVoid();
++  auto* c = B.CreateCall(m.helper("bbr_dispatch_tail", m.Void, {Ptr}), {st()});
++  if (body) retFromState();
++  else if (pin) { pinFromCtxAll(); B.CreateRetVoid(); } // (fillAll put the context in the allocas and the host homes)
++  else { c->setTailCallKind(CallInst::TCK_MustTail); B.CreateRetVoid(); }
+   B.SetInsertPoint(contBB);
+   dirty = savedDirty;
+   ++res->hookSites;
+@@ -530,8 +833,9 @@
+                         ((uint64_t)op->Reason.ErrorRegister << 32);
+   spill(true);
+   // (the IR stores the faulting RIP into the context itself, before the Break)
+-  B.CreateCall(m.helper("bbr_trap", m.Void, {Ptr, I64}), {S, c64(kind)});
+-  B.CreateRetVoid();
++  B.CreateCall(m.helper("bbr_trap", m.Void, {Ptr, I64}), {st(), c64(kind)});
++  if (body) retFromState();
++  else { pinFromCtxAll(); B.CreateRetVoid(); }
+ }
+ 
+ void Lower::emitExit(Ref node, const IR::IROp_ExitFunction* op) {
+@@ -543,23 +847,99 @@
+   const bool direct = isConst && m.O.isKnownUnit && m.O.isKnownUnit(vaddr);
+   const uint64_t ripOff = offsetof(Core::CPUState, rip);
+ 
++  uint64_t bodyVaddr = 0;
++  const bool toBody = bodyTarget(op, bodyVaddr);
++
+   if (hint == IR::BranchHint::Return) {
++    if (body) {
++      // The passed set goes back in registers; everything else the caller (or the context, for an unwind) may need is stored.
++      spill(m.O.storeFlagsAtCalls, ~m.regMask);
++      if (m.full) { retRegs(target); return; } // (rip goes back in a register too)
++      B.CreateAlignedStore(target, gep(ripOff), Align(8));
++      retRegs();
++      return;
++    }
+     spill(m.O.storeFlagsAtCalls);
+     B.CreateAlignedStore(target, gep(ripOff), Align(8));
++    pinToHost();
+     B.CreateRetVoid();
+     return;
+   }
++  if (hint == IR::BranchHint::Call && toBody) {
++    // --reg-abi direct call: the context gets the dirty registers outside the passed set, the body the passed set; the results are
++    // the new passed set (dirty: the context does not have them). rip is still checked: the callee may return elsewhere.
++    Value* retAddr = A(op->CallReturnAddress);
++    ++res->callExits;
++    ++res->directCalls;
++    spill(m.O.storeFlagsAtCalls, ~m.regMask);
++    takeRet(callBody(bodyVaddr, false));
++    dirty |= m.regMask;
++    Value* rip = m.full ? lastRip : (Value*)B.CreateAlignedLoad(I64, gep(ripOff), Align(8));
++    auto unwoundBody = [&] {
++      const uint64_t d0 = dirty;
++      spill(false, m.regMask); // the context then holds the callee's whole state at its return
++      if (m.full) B.CreateAlignedStore(rip, gep(ripOff), Align(8));
++      B.CreateCall(m.helper("bbr_unwound", m.Void, {Ptr}), {st()});
++      retFromState();
++      dirty = d0;
++    };
++    if (!op->CallReturnBlock.IsInvalid()) {
++      auto* ok = newBB("retok");
++      auto* other = newBB("retother");
++      B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
++      B.SetInsertPoint(other);
++      unwoundBody();
++      B.SetInsertPoint(ok);
++      fill(false, m.regMask); // (bodyTarget: only ABI callees; registers outside the passed set the ABI does not keep: from the context)
++      fd = FlagDesc{};
++      if (pMask) edgeFix(dirtyIn[op->CallReturnBlock.ID().Value]);
++      B.CreateBr(bbOf[op->CallReturnBlock.ID().Value]);
++    } else {
++      unwoundBody();
++    }
++    return;
++  }
++  if (hint == IR::BranchHint::Call && body && m.full && m.O.regDispatch && !direct) {
++    // --reg-dispatch: an indirect call from a body: bbr_dispatch_r with the target in aux (x23) and every register in place (the runtime's
++    // hit path branches to the target's body; its slow path stores and reloads them). The rip check stays; returned elsewhere: bbr_unwound_r.
++    Value* retAddr = A(op->CallReturnAddress);
++    ++res->callExits;
++    ++res->dispatchCalls;
++    spill(m.O.storeFlagsAtCalls, ~m.regMask);
++    auto* dc = cast<CallInst>(callRegs(m.regHelper("bbr_dispatch_r"), target, nullptr, false));
++    uint64_t ra = 0;
++    if (addrConst(op->CallReturnAddress, ra)) dc->setMetadata("bbr.site", MDNode::get(C, ConstantAsMetadata::get(c64(ra - m.O.liftBase))));
++    takeRet(dc);
++    dirty |= m.regMask;
++    Value* rip = lastRip;
++    auto unwoundR = [&] { B.CreateRet(callRegs(m.regHelper("bbr_unwound_r"), nullptr, rip, true)); };
++    if (!op->CallReturnBlock.IsInvalid()) {
++      auto* ok = newBB("retok");
++      auto* other = newBB("retother");
++      B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
++      B.SetInsertPoint(other);
++      unwoundR();
++      B.SetInsertPoint(ok);
++      fd = FlagDesc{};
++      if (pMask) edgeFix(dirtyIn[op->CallReturnBlock.ID().Value]);
++      B.CreateBr(bbOf[op->CallReturnBlock.ID().Value]);
++    } else {
++      unwoundR();
++    }
++    return;
++  }
+   if (hint == IR::BranchHint::Call) {
+     Value* retAddr = A(op->CallReturnAddress);
+     ++res->callExits;
+     spill(m.O.storeFlagsAtCalls);
+     if (direct) {
+       ++res->directCalls;
+-      B.CreateCall(m.unitFn(vaddr), {S});
++      pinToHost();
++      B.CreateCall(directFn(vaddr), {st()});
+     } else {
+       ++res->dispatchCalls;
+       B.CreateAlignedStore(target, gep(ripOff), Align(8));
+-      auto* dc = B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {S, target});
++      auto* dc = B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {st(), target});
+       // The call site's id for the dispatch guards (notes on another port): the image-relative return
+       // address, which is the runtime census's site key. Metadata only: the CFG, the PGO function hash and the object are unchanged.
+       uint64_t ra = 0;
+@@ -571,7 +951,9 @@
+     // host frame, so the code keeps running as units and its eventual return meets a caller's rip check; else it returns
+     // and the callers unwind (docs/RECOMP_ABI.md).
+     auto unwound = [&] {
+-      auto* c = B.CreateCall(m.helper("bbr_unwound", m.Void, {Ptr}), {S});
++      auto* c = B.CreateCall(m.helper("bbr_unwound", m.Void, {Ptr}), {st()});
++      if (body) { retFromState(); return; }
++      if (pin) { pinFromCtxAll(); B.CreateRetVoid(); return; } // (the code that ran there left its values in the context)
+       c->setTailCallKind(CallInst::TCK_MustTail);
+       B.CreateRetVoid();
+     };
+@@ -598,7 +980,8 @@
+     auto sw = swCases.find(IR.GetID(node).Value);
+     if (sw != swCases.end() && !sw->second.empty()) {
+       materialize();
+-      Value* off = B.CreateSub(target, m.O.fixedImageBase ? (Value*)c64(m.O.imageBase) : ImgBase);
++      if (pMask) { uint64_t in = ~0ull; for (auto& cs : sw->second) in &= dirtyIn[cs.second]; edgeFix(in); }
++      Value* off = B.CreateSub(target, img());
+       auto* def = newBB("swdef");
+       auto* si = B.CreateSwitch(off, def, sw->second.size());
+       for (auto [vaddr, id] : sw->second) si->addCase(cast<ConstantInt>(ConstantInt::get(I64, vaddr)), bbOf[id]);
+@@ -607,16 +990,43 @@
+     }
+   }
+   // Tail call, jmp out of the unit, indirect jump.
++  if (toBody) {
++    spill(true, ~m.regMask);
++    ++res->directCalls;
++    B.CreateRet(callBody(bodyVaddr, true));
++    return;
++  }
++  if (body && m.full && m.O.regDispatch && !direct) {
++    // --reg-dispatch: an indirect jump from a body: a real tail call of bbr_dispatch_tail_r (identical prototypes), target in aux
++    spill(true, ~m.regMask);
++    ++res->dispatchCalls;
++    B.CreateRet(callRegs(m.regHelper("bbr_dispatch_tail_r"), target, nullptr, true));
++    return;
++  }
+   spill(true);
++  if (body) {
++    // the memory entry or the dispatcher, then the passed set as the guest left it in the context
++    if (direct) { ++res->directCalls; B.CreateCall(directFn(vaddr), {st()}); }
++    else {
++      ++res->dispatchCalls;
++      B.CreateAlignedStore(target, gep(ripOff), Align(8));
++      B.CreateCall(m.helper("bbr_dispatch_tail", m.Void, {Ptr}), {st()});
++    }
++    retFromState();
++    return;
++  }
++  pinToHost();
+   if (direct) {
+     ++res->directCalls;
+-    auto* c = B.CreateCall(m.unitFn(vaddr), {S});
++    auto* c = B.CreateCall(directFn(vaddr), {st()});
+     c->setTailCallKind(CallInst::TCK_MustTail);
+   } else {
+     ++res->dispatchCalls;
+     B.CreateAlignedStore(target, gep(ripOff), Align(8));
+-    auto* c = B.CreateCall(m.helper("bbr_dispatch_tail", m.Void, {Ptr}), {S});
+-    c->setTailCallKind(CallInst::TCK_MustTail);
++    auto* c = B.CreateCall(m.helper("bbr_dispatch_tail", m.Void, {Ptr}), {st()});
++    // (exact mode: whatever ran there may have changed the callee-saved registers in the context; our caller reads them from the host)
++    if (pin && !m.O.calleeSaved) pinFromCtxAll();
++    else c->setTailCallKind(CallInst::TCK_MustTail);
+   }
+   B.CreateRetVoid();
+ }
+@@ -624,7 +1034,7 @@
+ void Lower::trapUnsupported(Ref node, IR::IROp_Header* op) {
+   unsup.insert(std::string(IR::GetName(op->Op)));
+   ++res->trapSites;
+-  B.CreateCall(m.helper("bbr_trap", m.Void, {Ptr, I64}), {S, c64(BBR_TRAP_UNSUPPORTED | op->Op)});
++  B.CreateCall(m.helper("bbr_trap", m.Void, {Ptr, I64}), {st(), c64(BBR_TRAP_UNSUPPORTED | op->Op)});
+   if (IR::GetHasDest(op->Op) && node) {
+     const auto cls = IR::GetRegClass(op->Op);
+     def(node, cls == IR::RegClass::FPR ? (Value*)ConstantAggregateZero::get(V128) : (Value*)c64(0));
+@@ -659,6 +1069,7 @@
+   }
+   case IR::OP_JUMP: {
+     materialize();
++    if (pMask) edgeFix(dirtyIn[op->C<IR::IROp_Jump>()->TargetBlock.ID().Value]);
+     B.CreateBr(bbOf[op->C<IR::IROp_Jump>()->TargetBlock.ID().Value]);
+     return true;
+   }
+@@ -681,6 +1092,7 @@
+       }
+     }
+     materialize();
++    if (pMask) edgeFix(dirtyIn[o->TrueBlock.ID().Value] & dirtyIn[o->FalseBlock.ID().Value]);
+     B.CreateCondBr(c, bbOf[o->TrueBlock.ID().Value], bbOf[o->FalseBlock.ID().Value]);
+     return true;
+   }
+@@ -702,15 +1114,43 @@
+   scan();
+   const bool granular = meta && meta->granular;
+   const std::string name = unitName(entryVaddr);
+-  F = cast<Function>(m.defFn(entryVaddr).getCallee());
+-  if (asResume) F = cast<Function>(unitFnNamed(m, F->getName().str() + kResumeSuffix).getCallee());
++  body = m.O.regAbi && !memPass;
++  if (body) {
++    for (unsigned i = 0; i < 16; ++i) if (m.regMask >> i & 1 && !gprUsed[i]) pMask |= 1ull << i;
++    for (unsigned x = 0; x < m.nXmm; ++x) if (!xmmUsed[x]) pMask |= 1ull << (NumStaticGPR + x);
++    if (getenv("BBR_REGABI_NOPASS")) pMask = 0; // (A/B of the pass-through handling)
++    // The passed set is always there (it goes on to the callees and back to the caller): every unit has it in allocas.
++    for (unsigned i = 0; i < 16; ++i) gprUsed[i] = true;
++    for (unsigned x = 0; x < m.nXmm; ++x) xmmUsed[x] = true;
++  }
++  pin = !body && m.pinOn();
++  F = body ? m.defBody(entryVaddr) : pin ? m.defInner(entryVaddr) : cast<Function>(m.defFn(entryVaddr).getCallee());
++  if (asResume) F = cast<Function>(unitFnNamed(m, F->getName().str() + kResumeSuffix).getCallee()); // (patch 0012: the memory-ABI copy <hex>_r)
+   F->setDoesNotThrow();
+   if (!F->empty()) { fprintf(stderr, "bb-recomp: unit %s lowered twice\n", name.c_str()); return; }
+   loweredHere = true;
+-  S = F->getArg(0);
++  // BBR_EXTERN_UNITS=<hex>[,<hex>...] (experiments only, not in any cache key): these units are declared, not defined; the link brings their
++  // code (BBR_PGO_LINK=<object>), e.g. a hand-written unit for a ceiling test (Sekiro port patch 0010, tools/aot/test/hand_fib_2030.S).
++  if (const char* ex = getenv("BBR_EXTERN_UNITS")) {
++    for (const char* q = ex; *q;) {
++      char* e = nullptr;
++      const unsigned long long v = strtoull(q, &e, 16);
++      if (e == q) break;
++      if (v == entryVaddr) { fprintf(stderr, "bb-recomp: unit %s left to the link (BBR_EXTERN_UNITS)\n", name.c_str()); return; }
++      q = *e ? e + 1 : e;
++    }
++  }
++  // (thin entries: UnitLowerer::lower makes bbr_<hex> the thunk, or lowers it in full)
++  if (body && !m.O.thinEntry()) emitRegWrapper(m, m.full ? m.defThunk(entryVaddr) : cast<Function>(m.defFn(entryVaddr).getCallee()), F);
++  if (pin) emitPinWrapper(m, cast<Function>(m.defFn(entryVaddr).getCallee()), F);
++  S = F->getArg(body ? m.argState : 0);
+   S->setName("s");
++  const bool bare = body && m.full; // (--reg-cc body: no dirty check, no resume or granular entry switch)
+   allocaBB = BasicBlock::Create(C, "entry", F);
+   auto* proBB = BasicBlock::Create(C, "pro", F);
++  // (--reg-cc bodies keep it too when the build has it: a dirty unit's body, e.g. one of the trap units, must not run. Bodies do not keep
++  // CPUState's rip current, so a bbr_trap under a body would report and restart at a stale rip. With --entry-patch there is no test anywhere:
++  // the runtime patches the body's entry through bbr_unit_rdstub.)
+   if (m.O.dirtyCheck && m.O.unitIndex) {
+     // The runtime sets bbr_dirty[i] when the code of unit i was modified (hooks, patches): the unit then does not run, the
+     // dispatcher's slow path (the fallback CPU) does. First thing in the unit; one byte load and a predictable branch.
+@@ -725,18 +1165,21 @@
+     auto* br = B.CreateCondBr(B.CreateICmpNE(d, ConstantInt::get(I8, 0)), dirtyBB, proBB);
+     br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
+     B.SetInsertPoint(dirtyBB);
+-    if (m.O.resumeEntries || granular) {
++    if (!bare && (m.O.resumeEntries || granular)) {
+       // a resume request (flag set, rip = the return address wanted) at a dirty unit: not here, the dispatcher tries the next unit
+       auto* go = BasicBlock::Create(C, "dirty_go", F);
+       auto* rs = BasicBlock::Create(C, "dirty_resume", F);
+       B.CreateCondBr(B.CreateICmpNE(B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, _pad1)), Align(8)), c64(0)), rs, go);
+-      B.SetInsertPoint(rs); B.CreateRetVoid();
++      B.SetInsertPoint(rs);
++      if (body) retArgs(); else B.CreateRetVoid();
+       B.SetInsertPoint(go);
+     }
++    if (body) storeArgs(); // the runtime runs the unit's code from the context
+     // the unit's image-relative vaddr: the runtime adds the image base and sets rip itself (a two-instruction tail call here)
+-    auto* c = B.CreateCall(m.helper("bbr_dirty_entry", m.Void, {Ptr, I64}), {S, c64(entryVaddr)});
+-    c->setTailCall(true);
+-    B.CreateRetVoid();
++    auto* c = B.CreateCall(m.helper("bbr_dirty_entry", m.Void, {Ptr, I64}), {st(), c64(entryVaddr)});
++    if (body) retFromStateWith(m, B, S, m.full ? F->getArg(m.argBase) : nullptr); // (before the prologue: the arguments' state and base)
++    else if (pin) { pinFromCtxAll(); B.CreateRetVoid(); }
++    else { c->setTailCall(true); B.CreateRetVoid(); }
+   } else {
+     IRBuilder<>(allocaBB).CreateBr(proBB);
+   }
+@@ -839,6 +1282,7 @@
+   // Which static registers may differ from the context at each block start: a register is dirty from its
+   // StoreRegister until the next spill (exit, call, syscall); a call's return block starts clean.
+   for (uint32_t id : order) dirtyIn[id] = 0;
++  if (body) dirtyIn[order[0]] = m.regMask; // the arguments: the context may not have them (a resume entry comes through bbr_<hex>: it does)
+   for (bool changed = true; changed;) {
+     changed = false;
+     for (uint32_t id : post) {
+@@ -852,7 +1296,14 @@
+         }
+         case IR::OP_STOREPF: d |= 1ull << 16; break;
+         case IR::OP_STOREAF: d |= 1ull << 17; break;
+-        case IR::OP_EXITFUNCTION: if (swCases.count(IR.GetID(Node).Value) && !swCases[IR.GetID(Node).Value].empty()) break; d = 0; break; // a switch keeps the registers dirty
++        case IR::OP_EXITFUNCTION: {
++          if (swCases.count(IR.GetID(Node).Value) && !swCases[IR.GetID(Node).Value].empty()) break; // a switch keeps the registers dirty
++          d = 0;
++          uint64_t bv;
++          auto* eo = op->C<IR::IROp_ExitFunction>();
++          if (body && eo->Hint == IR::BranchHint::Call && bodyTarget(eo, bv)) d = m.regMask; // the body's results
++          break;
++        }
+         case IR::OP_BREAK: case IR::OP_SYSCALL: d = 0; break;
+         default: break;
+         }
+@@ -862,6 +1313,38 @@
+     }
+   }
+ 
++  // --reg-abi pass-through registers (pMask): a must-dirty dataflow. A bit is set at a block entry only when every path has the value in its
++  // alloca (the arguments, a body's results); a path that comes in with the value only in the context (after a dispatch or syscall, whose
++  // fill does not reload these) clears it, and the paths that have it in the alloca store it on the edge (edgeFix).
++  if (body && pMask) {
++    std::unordered_map<uint32_t, uint64_t> pin;
++    for (uint32_t id : order) pin[id] = pMask;
++    for (bool changed = true; changed;) {
++      changed = false;
++      for (uint32_t id : post) {
++        uint64_t st = pin[id], toRet = 0;
++        uint32_t retBlock = ~0u;
++        for (auto [Node, op] : IR.GetCode(blocks[id].node)) {
++          if (op->Op == IR::OP_SYSCALL) st = 0;
++          else if (op->Op == IR::OP_EXITFUNCTION) {
++            auto* eo = op->C<IR::IROp_ExitFunction>();
++            uint64_t bv;
++            if (eo->Hint == IR::BranchHint::Call && !eo->CallReturnBlock.IsInvalid()) {
++              retBlock = eo->CallReturnBlock.ID().Value;
++              toRet = bodyTarget(eo, bv) ? pMask : 0;
++            }
++          }
++        }
++        for (uint32_t sc : blocks[id].succ) {
++          if (!pin.count(sc)) continue;
++          const uint64_t n = pin[sc] & (sc == retBlock ? toRet : st);
++          if (n != pin[sc]) { pin[sc] = n; changed = true; }
++        }
++      }
++    }
++    for (uint32_t id : order) dirtyIn[id] = (dirtyIn[id] & ~pMask) | pin[id];
++  }
++
+   // Loops (strongly connected blocks) with no guest store, atomic, fence or exit: their guest loads are volatile (loadVal).
+   quietLoop.clear();
+   {
+@@ -937,7 +1420,8 @@
+   std::sort(cases.begin(), cases.end());
+   cases.erase(std::unique(cases.begin(), cases.end(), [](auto& a, auto& b) { return a.first == b.first; }), cases.end());
+   std::sort(bbCases.begin(), bbCases.end(), [](auto& a, auto& b) { return a.first < b.first; });
+-  if ((m.O.resumeEntries || granular) && (!cases.empty() || !bbCases.empty())) {
++  hasCases = (m.O.resumeEntries || granular) && (!cases.empty() || !bbCases.empty());
++  if (!bare && hasCases) {
+     auto* rsw = newBB("resume");
+     auto* fi = newBB("flags");
+     auto* flag = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, _pad1)), Align(8));
+@@ -945,6 +1429,7 @@
+     flagCases = true;
+     B.SetInsertPoint(fi);
+     flagsInit();
++    if (pMask) { dirty = m.regMask; edgeFix(dirtyIn[order[0]]); }
+     B.CreateBr(bbOf[order[0]]);
+     B.SetInsertPoint(rsw);
+     B.CreateAlignedStore(c64(0), gep(offsetof(Core::CPUState, _pad1)), Align(8));
+@@ -952,17 +1437,17 @@
+     // flags are dead, so the call-return resume entries leave them alone.)
+     if (granular) flagsInit();
+     Value* rip = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, rip)), Align(8));
+-    Value* off = B.CreateSub(rip, m.O.fixedImageBase ? (Value*)c64(m.O.imageBase) : ImgBase);
++    Value* off = B.CreateSub(rip, img());
+     auto* miss = newBB("resume_miss");
+     auto* si = B.CreateSwitch(off, miss, cases.size() + bbCases.size());
+     for (auto [vaddr, id] : cases) si->addCase(cast<ConstantInt>(ConstantInt::get(I64, vaddr)), bbOf[id]);
+     for (auto [vaddr, bb] : bbCases) si->addCase(cast<ConstantInt>(ConstantInt::get(I64, vaddr)), bb);
+     B.SetInsertPoint(miss);
+     B.CreateAlignedStore(c64(1), gep(offsetof(Core::CPUState, _pad1)), Align(8)); // not here: the dispatcher tries the next unit
+-    B.CreateRetVoid();
++    if (body) retRegs(); else B.CreateRetVoid();
+     res->resumeCases = cases.size() + bbCases.size();
+     if (granular) { res->granularUnits = 1; res->granularCases = cases.size() + bbCases.size(); }
+-  } else if (m.O.resumeEntries || granular) {
++  } else if (!bare && (m.O.resumeEntries || granular)) {
+     // No case here, but a probe (flag set, rip = the wanted address) must still be declined: returning at once with the flag set, so the dispatcher tries
+     // the next unit. Running the unit's own code from its entry would execute something the jump never targeted.
+     auto* fi = newBB("flags");
+@@ -970,12 +1455,14 @@
+     auto* flag = B.CreateAlignedLoad(I64, gep(offsetof(Core::CPUState, _pad1)), Align(8));
+     flagBr = B.CreateCondBr(B.CreateICmpNE(flag, c64(0)), decline, fi);
+     B.SetInsertPoint(decline);
+-    B.CreateRetVoid();
++    if (body) retRegs(); else B.CreateRetVoid();
+     B.SetInsertPoint(fi);
+     flagsInit();
++    if (pMask) { dirty = m.regMask; edgeFix(dirtyIn[order[0]]); }
+     B.CreateBr(bbOf[order[0]]);
+   } else {
+     flagsInit();
++    if (pMask) { dirty = m.regMask; edgeFix(dirtyIn[order[0]]); }
+     B.CreateBr(bbOf[order[0]]);
+   }
+   for (uint32_t id : order)
+@@ -999,6 +1486,40 @@
+   c->setTailCall(true);
+   b.CreateRetVoid();
+ }
++// bbr_r_<hex>_d (--reg-cc with entryPatch, patch 0013): the body's dirty stub, same convention as the body. The runtime patches a dirty unit's
++// body entry to branch here (direct calls between bodies never pass bbr_<hex>): everything into the context, bbr_dirty_entry (the runtime runs
++// the unit's code from there; it sets rip), everything back from the context.
++// The work is shared, once per module (bbr_rdirty_common: the unit's vaddr in aux, x23); the stub sets aux and jumps there (2-3 instructions).
++static void defineBodyDirtyStub(ModuleCtx& m, uint64_t vaddr) {
++  Function* d = bodyFnNamed(m, unitNameWith("bbr_r_", vaddr) + kDirtyStubSuffix);
++  if (!d->empty()) return;
++  auto cold = [&](Function* f) {
++    f->addFnAttr(Attribute::OptimizeForSize); f->addFnAttr(Attribute::MinSize); f->addFnAttr(Attribute::Cold);
++    f->setSection(".text.bbr_cold");
++    f->setAlignment(Align(4));
++  };
++  Function* com = m.M.getFunction("bbr_rdirty_common");
++  if (!com) {
++    com = Function::Create(m.BodyTy, GlobalValue::InternalLinkage, "bbr_rdirty_common", &m.M);
++    com->setCallingConv(m.bodyCC);
++    com->addFnAttr(Attribute::NoUnwind); com->addFnAttr(Attribute::NullPointerIsValid);
++    cold(com);
++    IRBuilder<> b(BasicBlock::Create(m.C, "entry", com));
++    storeArgsWith(m, b, com);
++    Value* s = com->getArg(m.argState);
++    b.CreateCall(m.helper("bbr_dirty_entry", m.Void, {m.Ptr, m.I64}), {s, com->getArg(m.argAux)});
++    retFromStateWith(m, b, s, com->getArg(m.argBase));
++  }
++  cold(d);
++  IRBuilder<> b(BasicBlock::Create(m.C, "entry", d));
++  std::vector<Value*> args;
++  for (auto& a : d->args()) args.push_back(&a);
++  args[m.argAux] = ConstantInt::get(m.I64, vaddr);
++  auto* c = b.CreateCall(com, args);
++  c->setCallingConv(m.bodyCC);
++  if (m.O.aarch64) c->setTailCallKind(CallInst::TCK_MustTail);
++  b.CreateRet(c);
++}
+ // <base>_r for a unit without resume cases: an alias of the module's `ret` (a probe is declined, the flag stays set).
+ static void defineDecline(ModuleCtx& m, const std::string& base) {
+   Function* r = m.M.getFunction("bbr_resume_decline");
+@@ -1063,6 +1584,10 @@
+       m.hookSlotVar = new GlobalVariable(mod, m.Ptr, false, GlobalValue::ExternalLinkage, nullptr, "bbr_hook_slot");
+       m.hookSlotVar->setDSOLocal(true);
+     }
++    if (m.pinOn() && !o.aarch64) {
++      // (not dso_local: the asmtest's variant objects are PIC and reach it through the GOT, the JIT's own array may be anywhere)
++      m.pinVar = new GlobalVariable(mod, ArrayType::get(m.I64, 8), false, GlobalValue::ExternalLinkage, nullptr, "bbr_pinned");
++    }
+   }
+ };
+ 
+@@ -1071,6 +1596,44 @@
+ 
+ void UnitLowerer::lower(uint64_t entry, const void* irView, LowerResult* res, const UnitMeta* meta) {
+   const auto& ir = *static_cast<const IR::IRListView*>(irView);
++  ModuleCtx& m = impl_->m;
++  if (m.O.regCC && m.O.thinEntry()) {
++    // --reg-cc thin entries (patch 0013): the body (its counts are the unit's), bbr_<hex> the thunk; a full memory-ABI lowering only for the
++    // resume copy <hex>_r and (without --reg-dispatch) for jump thunks, whose bbr_<hex> bodies call the memory way.
++    Lower b(m, ir, res, entry, meta);
++    b.run();
++    if (!b.loweredHere) return;
++    res->bodyDirectCalls += res->directCalls;
++    const bool fullMem = !m.O.regDispatch && m.O.jumpThunk && m.O.jumpThunk(entry);
++    if (fullMem) {
++      LowerResult scratch;
++      Lower l(m, ir, &scratch, entry, meta);
++      l.memPass = true;
++      l.run();
++      l.entrySymbols(); // (<hex>_d, and <hex>_r or the decline)
++      if (l.needResumeCopy) { LowerResult s2; Lower r(m, ir, &s2, entry, meta); r.memPass = true; r.asResume = true; r.run(); r.entrySymbols(); }
++    } else {
++      Function* w = cast<Function>(m.defFn(entry).getCallee());
++      emitRegWrapper(m, w, b.F);
++      w->setDoesNotThrow();
++      const std::string base = w->getName().str();
++      if (b.hasCases) { LowerResult s2; Lower r(m, ir, &s2, entry, meta); r.memPass = true; r.asResume = true; r.run(); r.entrySymbols(); }
++      else defineDecline(m, base);
++      if (m.O.entryPatch) defineDirtyStub(m, base, entry);
++    }
++    if (m.O.entryPatch) defineBodyDirtyStub(m, entry);
++    return;
++  }
++  if (m.O.regCC) {
++    // --reg-cc: the memory-ABI unit (what the runtime calls; its counts are the unit's), then the body (counted apart: directCalls only)
++    { Lower l(m, ir, res, entry, meta); l.memPass = true; l.run(); l.entrySymbols(); }
++    LowerResult br;
++    Lower b(m, ir, &br, entry, meta);
++    b.run();
++    res->bodyDirectCalls += br.directCalls;
++    if (m.O.entryPatch && b.loweredHere) defineBodyDirtyStub(m, entry);
++    return;
++  }
+   Lower l(impl_->m, ir, res, entry, meta);
+   l.run();
+   l.entrySymbols();
+@@ -1093,6 +1656,29 @@
+ void UnitLowerer::stub(uint64_t entry) {
+   auto& m = impl_->m;
+   auto* f = cast<Function>(m.defFn(entry).getCallee());
++  if (m.O.regAbi) {
++    // the body (what direct calls reach): passed set into the context, the trap, then whatever the context holds
++    Function* bf = m.defBody(entry);
++    IRBuilder<> bb(BasicBlock::Create(m.C, "entry", bf));
++    storeArgsWith(m, bb, bf);
++    Value* bs = bf->getArg(m.argState);
++    if (m.full) bb.CreateAlignedStore(bb.CreateAdd(bf->getArg(m.argBase), ConstantInt::get(m.I64, entry)), bb.CreateConstInBoundsGEP1_64(m.I8, bs, offsetof(Core::CPUState, rip)), Align(8));
++    bb.CreateCall(m.helper("bbr_trap", m.Void, {m.Ptr, m.I64}), {bs, ConstantInt::get(m.I64, BBR_TRAP_UNLIFTABLE | entry)});
++    retFromStateWith(m, bb, bs, m.full ? bf->getArg(m.argBase) : nullptr);
++    if (!m.full) { emitRegWrapper(m, f, bf); return; }
++    if (m.O.entryPatch) defineBodyDirtyStub(m, entry);
++    if (!m.O.thinEntry()) emitRegWrapper(m, m.defThunk(entry), bf); // (--reg-cc: the thunk here, the memory-ABI stub below)
++  }
++  if (m.pinOn()) {
++    Function* in = m.defInner(entry);
++    IRBuilder<> ib(BasicBlock::Create(m.C, "entry", in));
++    ib.CreateCall(m.helper("bbr_trap", m.Void, {m.Ptr, m.I64}), {in->getArg(0), ConstantInt::get(m.I64, BBR_TRAP_UNLIFTABLE | entry)});
++    for (unsigned k = 0; k < 8; ++k)
++      m.pinWrite(ib, k, ib.CreateAlignedLoad(m.I64, ib.CreateConstInBoundsGEP1_64(m.I8, in->getArg(0), offsetof(Core::CPUState, gregs) + 8 * kPinGpr[k]), Align(8)));
++    ib.CreateRetVoid();
++    emitPinWrapper(m, f, in);
++    return;
++  }
+   auto* bb = BasicBlock::Create(m.C, "entry", f);
+   IRBuilder<> b(bb);
+   b.CreateCall(m.helper("bbr_trap", m.Void, {m.Ptr, m.I64}), {f->getArg(0), ConstantInt::get(m.I64, BBR_TRAP_UNLIFTABLE | entry)});
+diff -ruN a/src/lower_llvm.h b/src/lower_llvm.h
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -34,10 +34,49 @@
+   // With calleeSaved, a Windows x64 image (Sekiro port patch 0006): rsi, rdi and xmm6-xmm15 are callee-saved as well, so they are not
+   // reloaded after a call either (every unit reloaded them after every call before).
+   bool win64CalleeSaved = false;
++  // Register-passing unit ABI (--reg-abi, Sekiro port patch 0007): the code of unit <hex> is the body bbr_r_<hex>, a preserve_none function
++  // that takes the state pointer, the 16 GPRs and xmm0-xmm5 as arguments and returns rax rcx rdx rsp r8-r11 and xmm0-xmm5 (the "passed set").
++  // bbr_<hex> stays the memory-ABI entry the runtime calls: it loads the passed set from the context, calls the body and stores the results.
++  // Direct calls to ABI callees and direct tail jumps call the body. Everything else (rbx rbp rsi rdi r12-r15 as context values, xmm6-15,
++  // PF/AF, the flags, rip) stays in the context: a caller stores its dirty ones before a body call, a body stores its dirty ones before it
++  // returns, so the context holds them at every return (the rip check, unwinding). Every other exit (dispatch, native, hooks, traps) stores
++  // the whole dirty state as before. The callee-saved GPRs are also passed in, so a body never loads them from the context.
++  bool regAbi = false;
++  // Full register unit ABI (--reg-cc, Sekiro port patch 0011; implies regAbi): every guest GPR and XMM, rip, the image base and the
++  // CPUState pointer are arguments and results of the body bbr_r_<hex>, which uses LLVM's CallingConv::BBRUnit (128; an LLVM built with
++  // patches/llvm/0001) on AArch64 and the C convention on the x86-64 asmtest host. A direct call or tail jump between bodies touches no
++  // CPUState field; bodies have no dirty check and no resume test. bbr_<hex> stays the whole memory-ABI unit (resume entries, dirty check)
++  // for the runtime; its direct calls and jumps go to bbr_w_<hex>, a thunk that loads everything from the context, calls the body and
++  // stores everything back.
++  bool regCC = false;
++  // With resumeSymbol (the entry diet, patch 0012) --reg-cc makes thin entries (patch 0013): bbr_<hex> is the thunk itself (load everything,
++  // call the body, store everything) instead of a second full lowering; the full memory-ABI lowering is kept only where it is needed: the
++  // resume copy <hex>_r of a unit with resume or granular cases, and (without regDispatch) jump thunks. With entryPatch every body also gets
++  // bbr_r_<hex>_d (CallingConv::BBRUnit: store everything, bbr_dirty_entry, return everything from the context): the runtime patches a
++  // dirty unit's body entry to it as it patches bbr_<hex> (tables bbr_unit_ifn, bbr_unit_rdstub; bbr_abi_flags bit 8).
++  // regDispatch (--reg-dispatch, implies regCC): a body's indirect calls and jumps go to the runtime's register entries bbr_dispatch_r /
++  // bbr_dispatch_tail_r (the target in the aux argument, x23) and a call that returned elsewhere to bbr_unwound_r, all CallingConv::BBRUnit,
++  // instead of storing every register for bbr_dispatch. Jump thunks are then ordinary body targets. regHelpersLocal: the module defines
++  // those three itself as their slow paths (store everything, the memory helper, return everything): the x86-64 asmtest host, and a
++  // device A/B without the runtime's fast paths (BBR_REG_DISPATCH_LOCAL=1).
++  bool regDispatch = false;
++  bool regHelpersLocal = false;
++  bool thinEntry() const { return regCC && resumeSymbol; }
++  // Pinned callee-saved registers (--pin-callee-saved, Sekiro port patch 0008; not with regAbi): the guest's rbx rbp rsi rdi r12-r15 live in
++  // the host registers x20-x27 (reserved in all unit code; on the x86-64 asmtest host: the array bbr_pinned[8]) whenever control passes from
++  // one unit to another. A unit's code is bbr_p_<hex> (void(GuestState*), as before), which reads those registers from the host at entry
++  // instead of from the context and writes the ones it changed back before it calls, jumps or returns; direct calls and tail jumps call
++  // bbr_p_<hex>. bbr_<hex> stays the runtime's entry: it saves the host's x20-x27, loads them from the context, calls bbr_p_<hex> and restores
++  // them. The context is kept as before (dirty registers stored at every call, jump and return), so everything that reads it is unchanged;
++  // what goes away is the load of these registers at every unit entry and their saving in the host prologues.
++  bool pinCalleeSaved = false;
+   // With calleeSaved: a direct call's target vaddr -> the callee keeps rbx rbp r12-r15 (an unwind-table function start). A target it rejects
+   // (code found only as a call target: hand-written assembly such as OpenSSL perlasm squaring internals, which returns values in rbp and
+   // r12-r15) gets every register reloaded after the call. Unset: every callee keeps them. (Sekiro port patch 0003.)
+   std::function<bool(uint64_t)> abiCallee;
++  // --reg-cc: units whose first instruction is `jmp [rip+disp32]` (import thunks: the code goes straight back to the runtime). A body reaches
++  // them the memory way (only the dirty registers stored), not as a body whose exit would store and reload every register.
++  std::function<bool(uint64_t)> jumpThunk;
+   bool dirtyCheck = false;       // each unit starts with `if (bbr_dirty[index]) bbr_dirty_entry(s, vaddr)` (docs/RECOMP_ABI.md, "Dirty units")
+   std::function<int64_t(uint64_t)> unitIndex; // image vaddr -> index in bbr_units[] (dirtyCheck); -1: not a unit
+   bool resumeEntries = false;    // every call-return block is a resume entry of its unit (docs/RECOMP_ABI.md, "Resume entries")
+@@ -67,6 +106,7 @@
+   std::vector<std::string> unsupported; // distinct IR op names that became bbr_trap calls
+   uint32_t trapSites = 0;               // number of bbr_trap(unsupported) calls emitted
+   uint32_t directCalls = 0, dispatchCalls = 0, relocConstants = 0;
++  uint32_t bodyDirectCalls = 0;         // --reg-cc: direct calls and jumps of the body (directCalls: of the memory-ABI unit)
+   uint32_t callExits = 0;               // ExitFunction with the Call hint (of directCalls + dispatchCalls)
+   uint32_t irOps = 0;                   // IR ops lowered (all blocks)
+   uint32_t resumeCases = 0;             // call-return blocks reachable through the resume switch at the unit entry
+diff -ruN a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -109,6 +109,14 @@
+         "  --resume-symbols     the resume / granular entry switch in <unit>_r instead of a flag test at every unit entry (ABI 3)\n"
+         "  --fixed-image-base <hex>  image addresses as constants for an image that always loads at <hex> (ABI 3: the runtime checks it)\n"
+         "  --entry-diet <hex>   all three: --entry-patch --resume-symbols --fixed-image-base <hex>\n"
++        "  --reg-abi            register-passing units: body bbr_r_<hex> (preserve_none; GPRs and xmm0-5 in registers) for direct calls,\n"
++        "                       bbr_<hex> stays the memory-ABI entry (Sekiro port patch 0007)\n"
++        "  --reg-cc             full register unit ABI: every guest register, rip, image base and state in host registers through direct calls\n"
++        "                       (CallingConv::BBRUnit: needs an LLVM with patches/llvm/0001; Sekiro port patch 0011). With --resume-symbols\n"
++        "                       (--entry-diet) bbr_<hex> is a thin thunk to the body, and --entry-patch adds the body dirty stubs (patch 0013)\n"
++        "  --reg-dispatch       --reg-cc, and bodies call the runtime's register entries bbr_dispatch_r / bbr_dispatch_tail_r / bbr_unwound_r\n"
++        "                       (target in x23); BBR_REG_DISPATCH_LOCAL=1 defines them in the library as slow paths (patch 0013)\n"        "  --pin-callee-saved   the guest's rbx rbp rsi rdi r12-r15 live in host x20-x27 (reserved) between units; direct calls reach\n"
++        "                       bbr_p_<hex>, bbr_<hex> is the runtime's entry (Sekiro port patch 0008; not with --reg-abi)\n"
+         "  --ndk <dir>          Android NDK for --so\n"
+         "  --bundle-dir <dir>   self-contained build: the bundle directory (default: <exe>/../share/bb-recomp, if present)\n"
+         "  --helpers-dir <dir>  the x87 helper sources (default: helpers of the build)\n"
+@@ -287,6 +295,10 @@
+       if (!end || *end || !cc.fixedImageBase) { bbrError("%s: a hex image base (e.g. 0x140000000), not '%s'", all ? "--entry-diet" : "--fixed-image-base", a); return 1; }
+       if (all) cc.entryPatch = cc.resumeSymbols = true;
+     }
++    else if (is("--reg-abi")) cc.regAbi = true;
++    else if (is("--reg-cc")) { cc.regAbi = true; cc.regCC = true; }
++    else if (is("--reg-dispatch")) { cc.regAbi = true; cc.regCC = true; cc.regDispatch = true; }
++    else if (is("--pin-callee-saved")) { cc.pinCalleeSaved = true; cc.target.pinRegs = true; }
+     else if (is("--variants")) cc.variantPaths.push_back(arg());
+     else if (is("--variant-report")) cc.variantReport = true;
+     else if (is("--manifest")) cc.manifestIn = arg();

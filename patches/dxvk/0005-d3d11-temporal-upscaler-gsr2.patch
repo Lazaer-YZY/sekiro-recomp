@@ -1,0 +1,1665 @@
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index d2ce500..d037a70 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -5,6 +5,7 @@
+ #include "d3d11_context_def.h"
+ #include "d3d11_context_imm.h"
+ #include "d3d11_passlog.h"
++#include "d3d11_tup.h"
+ 
+ namespace dxvk {
+ 
+@@ -3578,6 +3579,8 @@ namespace dxvk {
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::BatchDraw(
+     const VkDrawIndirectCommand&            draw) {
++    if (unlikely(D3D11Tup::enabled()) && TupBeforeDraw())
++      return;
+     if (unlikely(D3D11PassLog::active())) PassLogDraw("draw", draw.vertexCount, draw.instanceCount);
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+@@ -3607,6 +3610,8 @@ namespace dxvk {
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::BatchDrawIndexed(
+     const VkDrawIndexedIndirectCommand&     draw) {
++    if (unlikely(D3D11Tup::enabled()) && TupBeforeDraw())
++      return;
+     if (unlikely(D3D11PassLog::active())) PassLogDraw("drawi", draw.indexCount, draw.instanceCount);
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+@@ -4948,6 +4953,8 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::ResetCommandListState() {
++    m_tupDone = 0u;     // temporal upscaler (0005): once-a-list reads start again
++
+     if (unlikely(m_sekOrigClear.view != nullptr))
+       SekFlushOrigClear();
+ 
+@@ -5060,6 +5067,12 @@ namespace dxvk {
+     m_sekUiH = 0u;
+     m_sekShadow = nullptr;
+ 
++    // Temporal upscaler (0005): shader role caches (keyed by address; a freed shader's address may be reused)
++    m_tupVs = nullptr;
++    m_tupPs = nullptr;
++    m_tupVsRoles = 0u;
++    m_tupPsRoles = 0u;
++
+     // Reset shaders
+     m_state.vs = nullptr;
+     m_state.hs = nullptr;
+@@ -6696,6 +6709,233 @@ namespace dxvk {
+     return true;
+   }
+ 
++  // Temporal upscaler (patches/dxvk/0005, d3d11_tup.h)
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::TupPresent() {
++    EmitCs([] (DxvkContext* ctx) {
++      D3D11Tup::get().csPresent();
++    });
++
++    m_tupDone = 0u;   // the immediate context's once-a-frame reads start again
++  }
++
++
++  template<typename ContextType>
++  const uint8_t* D3D11CommonContext<ContextType>::TupCbData(
++          DxbcProgramType                   Stage,
++          uint32_t                          Slot,
++          uint32_t                          Byte,
++          uint32_t                          Size) {
++    if (Slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
++      return nullptr;
++
++    const auto& cb = m_state.cbv[Stage].buffers[Slot];
++    D3D11Buffer* buffer = cb.buffer.ptr();
++
++    if (!buffer)
++      return nullptr;
++
++    size_t offset = size_t(cb.constantOffset) * 16u + Byte;
++
++    if (offset + Size > buffer->Desc()->ByteWidth)
++      return nullptr;
++
++    const uint8_t* base = nullptr;
++
++    if constexpr (IsDeferred)
++      base = reinterpret_cast<const uint8_t*>(static_cast<ContextType*>(this)->FindMapEntry(buffer->GetCookie()).pData);
++    else
++      base = reinterpret_cast<const uint8_t*>(buffer->GetMapPtr());
++
++    return base ? base + offset : nullptr;
++  }
++
++
++  template<typename ContextType>
++  std::string D3D11CommonContext<ContextType>::TupCbInfo(
++          DxbcProgramType                   Stage,
++          uint32_t                          Slot) {
++    if (Slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
++      return "bad slot";
++
++    const auto& cb = m_state.cbv[Stage].buffers[Slot];
++    D3D11Buffer* buffer = cb.buffer.ptr();
++
++    if (!buffer)
++      return "no buffer";
++
++    return str::format(buffer->Desc()->ByteWidth, " bytes, usage ", uint32_t(buffer->Desc()->Usage),
++      ", cpu ", uint32_t(buffer->Desc()->CPUAccessFlags), ", offset ", cb.constantOffset * 16u);
++  }
++
++
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::TupOnce(
++          uint32_t                          Role,
++          uint32_t                          Frame) {
++    // Once per command list (deferred: cleared in ResetCommandListState, which FinishCommandList calls) and per
++    // Present on the immediate context: the CS thread stamps what it gets with its own frame count.
++    if (m_tupDone & Role)
++      return false;
++
++    m_tupDone |= Role;
++    return true;
++  }
++
++
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::TupBeforeDraw() {
++    // Roles of the bound shaders; names are compared only when a shader changes
++    const void* vs = m_state.vs.ptr();
++    const void* ps = m_state.ps.ptr();
++
++    if (unlikely(vs != m_tupVs)) {
++      m_tupVs = vs;
++      m_tupVsRoles = vs ? D3D11Tup::resolveRoles(m_state.vs->GetCommonShader()->GetName(), true) : 0u;
++    }
++
++    if (unlikely(ps != m_tupPs)) {
++      m_tupPs = ps;
++      m_tupPsRoles = ps ? D3D11Tup::resolveRoles(m_state.ps->GetCommonShader()->GetName(), false) : 0u;
++    }
++
++    uint32_t roles = m_tupVsRoles | m_tupPsRoles;
++
++    if (likely(!roles))
++      return false;
++
++    auto& tup = D3D11Tup::get();
++    const auto& cfg = D3D11Tup::config();
++    uint32_t frame = tup.frame();
++    bool log = tup.logging();
++
++    // Jitter (two floats, NDC), once a frame
++    if ((roles & TupRoleJitter) && TupOnce(TupRoleJitter, frame)) {
++      const auto& r = cfg.jitter;
++      DxbcProgramType stage = r.vertex ? DxbcProgramType::VertexShader : DxbcProgramType::PixelShader;
++      auto px = reinterpret_cast<const float*>(TupCbData(stage, r.cb, r.byte, 4u));
++      auto py = reinterpret_cast<const float*>(TupCbData(stage, r.cb, r.byte2, 4u));
++
++      if (px && py) {
++        EmitCs([cX = *px, cY = *py, cFrame = frame] (DxvkContext* ctx) {
++          const float j[2] = { cX, cY };
++          D3D11Tup::get().csSetJitter(j, cFrame);
++        });
++      }
++
++      if (log) {
++        if (px && py)
++          tup.log("F %u jitter: %g, %g", frame, *px, *py);
++        else
++          tup.log("F %u jitter: cb %u not readable (%s)", frame, r.cb, TupCbInfo(stage, r.cb).c_str());
++      }
++    }
++
++    // Depth linearisation constants (A, B), once a frame
++    if ((roles & TupRoleDepthParam) && TupOnce(TupRoleDepthParam, frame)) {
++      const auto& r = cfg.depthParam;
++      DxbcProgramType stage = r.vertex ? DxbcProgramType::VertexShader : DxbcProgramType::PixelShader;
++      auto p = reinterpret_cast<const float*>(TupCbData(stage, r.cb, r.byte, 8u));
++
++      if (p) {
++        EmitCs([cA = p[0], cB = p[1]] (DxvkContext* ctx) {
++          const float ab[2] = { cA, cB };
++          D3D11Tup::get().csSetDepthParam(ab);
++        });
++      }
++
++      if (log) {
++        if (p)
++          tup.log("F %u depth param: A %g B %g", frame, p[0], p[1]);
++        else
++          tup.log("F %u depth param: cb %u not readable (%s)", frame, r.cb, TupCbInfo(stage, r.cb).c_str());
++      }
++    }
++
++    // Probes (log only)
++    if (log) {
++      for (uint32_t i = 0; i < cfg.probes.size(); i++) {
++        uint32_t role = TupRoleProbe0 << i;
++
++        if (!(roles & role) || !TupOnce(role, frame))
++          continue;
++
++        const auto& r = cfg.probes[i];
++        DxbcProgramType stage = r.vertex ? DxbcProgramType::VertexShader : DxbcProgramType::PixelShader;
++        auto p = reinterpret_cast<const float*>(TupCbData(stage, r.cb, r.byte, r.count * 4u));
++
++        if (!p) {
++          tup.log("F %u probe %u: cb %u not readable (%s)", frame, i, r.cb, TupCbInfo(stage, r.cb).c_str());
++          continue;
++        }
++
++        std::string line = str::format("F ", frame, " probe ", i, " ", IsDeferred ? "d" : "i", " +", r.byte, ":");
++
++        for (uint32_t j = 0; j < r.count; j++) {
++          char b[32];
++          std::snprintf(b, sizeof(b), "%s%.7g", (j % 4u) ? "," : " | ", p[j]);
++          line += b;
++        }
++
++        tup.log("%s", line.c_str());
++      }
++    }
++
++    const auto& srv = m_state.srv[DxbcProgramType::PixelShader];
++
++    // The TAA resolve: velocity, depth and the velocity encoding of this frame
++    if (roles & TupRoleTaa) {
++      tup.onTaa();
++
++      auto viewAt = [&] (uint32_t slot) -> Rc<DxvkImageView> {
++        if (slot >= srv.maxCount || srv.views[slot] == nullptr)
++          return nullptr;
++        return srv.views[slot]->GetImageView();
++      };
++
++      Rc<DxvkImageView> velocity = viewAt(cfg.veloSlot);
++      Rc<DxvkImageView> depth = viewAt(cfg.depthSlot);
++      auto enc = reinterpret_cast<const float*>(TupCbData(DxbcProgramType::PixelShader, cfg.velEncCb, cfg.velEncByte, 8u));
++
++      if (log) {
++        auto desc = [] (const Rc<DxvkImageView>& v) {
++          if (v == nullptr)
++            return std::string("-");
++          VkExtent3D e = v->mipLevelExtent(0);
++          return str::format(e.width, "x", e.height, ":vk", uint32_t(v->info().format));
++        };
++
++        tup.log("F %u taa (%s): velocity %s depth %s velEnc %s", frame, IsDeferred ? "deferred" : "immediate",
++          desc(velocity).c_str(), desc(depth).c_str(),
++          enc ? str::format(enc[0], ",", enc[1]).c_str() : TupCbInfo(DxbcProgramType::PixelShader, cfg.velEncCb).c_str());
++      }
++
++      if (velocity != nullptr && depth != nullptr) {
++        EmitCs([
++          cVelocity = std::move(velocity),
++          cDepth    = std::move(depth),
++          cE0       = enc ? enc[0] : 0.0f,
++          cE1       = enc ? enc[1] : 0.0f,
++          cValid    = enc != nullptr,
++          cFrame    = frame
++        ] (DxvkContext* ctx) {
++          const float e[2] = { cE0, cE1 };
++          D3D11Tup::get().csSetTaa(cVelocity, cDepth, e, cValid, cFrame);
++        });
++      }
++    }
++
++    // The TAA resolve and copy-back are dropped only while GSR 2 is producing the frames (the last upscale
++    // succeeded); otherwise the game's TAA runs, so a fallback frame (SGSR) is never shown jittered and unresolved.
++    if ((roles & TupRoleSkip) && tup.skipping()) {
++      if (log)
++        tup.log("F %u skip %s", frame, m_state.ps->GetCommonShader()->GetName().c_str());
++      return true;
++    }
++
++    return false;
++  }
++
+   // Explicitly instantiate here
+   template class D3D11CommonContext<D3D11DeferredContext>;
+   template class D3D11CommonContext<D3D11ImmediateContext>;
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index 704fbb9..3552236 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -791,6 +791,32 @@ namespace dxvk {
+     void PassLogOp(const char* Kind, ID3D11Resource* pDst, ID3D11Resource* pSrc);
+     void PassLogPresent();
+ 
++    // Temporal upscaler (patches/dxvk/0005, d3d11_tup.h)
++    bool TupBeforeDraw();
++
++    /// At Present (immediate context, its lock held): the CS thread counts the frame (D3D11Tup::csPresent)
++    void TupPresent();
++
++    bool TupOnce(
++            uint32_t                          Role,
++            uint32_t                          Frame);
++
++    const uint8_t* TupCbData(
++            DxbcProgramType                   Stage,
++            uint32_t                          Slot,
++            uint32_t                          Byte,
++            uint32_t                          Size);
++
++    std::string TupCbInfo(
++            DxbcProgramType                   Stage,
++            uint32_t                          Slot);
++
++    const void*   m_tupVs = nullptr;
++    const void*   m_tupPs = nullptr;
++    uint32_t      m_tupVsRoles = 0u;
++    uint32_t      m_tupPsRoles = 0u;
++    uint32_t      m_tupDone = 0u;             // roles read once in this command list (TupOnce)
++
+     // Scene upscale (patches/dxvk/0004): true if the draw was recognised and issued
+     bool SceneUpscaleTry(
+       const VkDrawIndirectCommand*        pDraw,
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index d8eadeb..781b3db 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -2,6 +2,7 @@
+ #include "d3d11_device.h"
+ #include "d3d11_swapchain.h"
+ #include "d3d11_passlog.h"
++#include "d3d11_tup.h"
+ 
+ #include "../dxvk/dxvk_latency_builtin.h"
+ 
+@@ -277,6 +278,13 @@ namespace dxvk {
+       D3D11PassLog::onPresent();
+     }
+ 
++    if (unlikely(D3D11Tup::enabled())) {
++      D3D11Tup::get().onPresent();
++      // the CS thread counts Presents too, in submission order (csRun's history chain)
++      auto tupContext = m_parent->GetContext();
++      { auto tupLock = tupContext->LockContext(); tupContext->TupPresent(); }
++    }
++
+     try {
+       hr = PresentImage(SyncInterval);
+     } catch (const DxvkError& e) {
+diff --git a/src/d3d11/d3d11_tup.cpp b/src/d3d11/d3d11_tup.cpp
+new file mode 100755
+index 0000000..f6c4fd9
+--- /dev/null
++++ b/src/d3d11/d3d11_tup.cpp
+@@ -0,0 +1,560 @@
++#include "d3d11_tup.h"
++#include "d3d11_scene_upscale.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdarg>
++#include <cstdlib>
++
++#include "../util/util_env.h"
++
++#include <d3d11_video_blit_vert.h>
++#include <d3d11_tup_convert_frag.h>
++#include <d3d11_tup_upscale_frag.h>
++
++namespace dxvk {
++
++  namespace {
++    std::vector<std::string> splitList(const std::string& s, char sep) {
++      std::vector<std::string> out;
++      if (s.empty())
++        return out;
++      size_t a = 0;
++      while (a <= s.size()) {
++        size_t b = s.find(sep, a);
++        if (b == std::string::npos) b = s.size();
++        out.push_back(s.substr(a, b - a));
++        a = b + 1;
++      }
++      return out;
++    }
++
++    int32_t envInt(const char* name, int32_t def) {
++      std::string v = env::getEnvVar(name);
++      return v.empty() ? def : int32_t(std::strtol(v.c_str(), nullptr, 0));
++    }
++
++    float envFloat(const char* name, float def) {
++      std::string v = env::getEnvVar(name);
++      return v.empty() ? def : float(std::atof(v.c_str()));
++    }
++
++    uint32_t toU32(const std::string& s) {
++      return uint32_t(std::strtoul(s.c_str(), nullptr, 0));
++    }
++
++    /// <shader>,<v|p>,<cb>,<byte>[,...]: false if malformed
++    bool parseCbRef(const std::vector<std::string>& f, D3D11TupCbRef& r) {
++      if (f.size() < 4u || f[0].empty() || (f[1] != "v" && f[1] != "p"))
++        return false;
++      r.shader = f[0];
++      r.vertex = f[1] == "v";
++      r.cb     = toU32(f[2]);
++      r.byte   = toU32(f[3]);
++      return r.cb < 14u;
++    }
++
++    // Shader resource slots of our passes (the D3D11 state is reset around them)
++    constexpr uint32_t SlotA = 0u;
++    constexpr uint32_t SlotB = 1u;
++    constexpr uint32_t SlotC = 2u;
++    constexpr uint32_t SlotSampler = 0u;   ///< DXVK sampler slot; its heap index lands in push dword 15 (samplerIndex)
++
++    /// The sampler as a push-data binding: without one DXVK leaves the sampler heap out of a monolithic pipeline
++    /// layout (set 15 unmapped: validation VUID-VkGraphicsPipelineCreateInfo-layout-07988; on Turnip an abort)
++    DxvkBindingInfo samplerBinding() {
++      DxvkBindingInfo b = { };
++      b.resourceIndex  = SlotSampler;
++      b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
++      b.blockOffset    = offsetof(D3D11TupPushData, samplerIndex);
++      b.flags.set(DxvkDescriptorFlag::PushData);
++      return b;
++    }
++  }
++
++
++  const D3D11TupConfig& D3D11Tup::config() {
++    static const D3D11TupConfig s_cfg = [] {
++      D3D11TupConfig c;
++      c.enabled    = env::getEnvVar("DXVK_TUP") == "1";
++      c.taa        = env::getEnvVar("DXVK_TUP_TAA");
++      c.skip       = splitList(env::getEnvVar("DXVK_TUP_SKIP"), ',');
++      c.veloSlot   = uint32_t(envInt("DXVK_TUP_VELO", 3));
++      c.depthSlot  = uint32_t(envInt("DXVK_TUP_DEPTH", 2));
++      c.depthRev   = envInt("DXVK_TUP_DEPTHREV", -1);
++      c.fov        = envFloat("DXVK_TUP_FOV", 1.0f);
++      c.minLerp    = envFloat("DXVK_TUP_LERP", 0.25f);
++      c.flags      = uint32_t(envInt("DXVK_TUP_FLAGS", 48));
++      c.histFormat = env::getEnvVar("DXVK_TUP_HIST") == "rgb10a2"
++        ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
++      c.logFrames  = uint32_t(envInt("DXVK_TUP_LOGFRAMES", 4));
++      c.logPath    = env::getEnvVar("DXVK_TUP_LOG");
++
++      if (!c.logPath.empty())
++        c.logTrigger = c.logPath + ".go";
++
++      auto enc = splitList(env::getEnvVar("DXVK_TUP_VELENC"), ',');
++      if (enc.size() >= 2u) {
++        c.velEncCb   = toU32(enc[0]);
++        c.velEncByte = toU32(enc[1]);
++      }
++
++      auto vel = splitList(env::getEnvVar("DXVK_TUP_VEL"), ',');
++      if (vel.size() >= 2u) {
++        c.velScale[0] = float(std::atof(vel[0].c_str()));
++        c.velScale[1] = float(std::atof(vel[1].c_str()));
++      }
++
++      auto jit = splitList(env::getEnvVar("DXVK_TUP_JITTER"), ',');
++      if (jit.size() >= 5u && parseCbRef(jit, c.jitter)) {
++        c.jitter.byte2 = toU32(jit[4]);
++        if (jit.size() >= 7u) {
++          c.jitter.scale[0] = float(std::atof(jit[5].c_str()));
++          c.jitter.scale[1] = float(std::atof(jit[6].c_str()));
++        }
++        c.hasJitter = true;
++      }
++
++      auto dp = splitList(env::getEnvVar("DXVK_TUP_DEPTHPARAM"), ',');
++      c.hasDepthParam = parseCbRef(dp, c.depthParam);
++
++      for (const auto& p : splitList(env::getEnvVar("DXVK_TUP_PROBE"), '/')) {
++        auto f = splitList(p, ',');
++        D3D11TupCbRef r;
++        if (c.probes.size() < TupMaxProbes && f.size() >= 5u && parseCbRef(f, r)) {
++          r.count = std::min(toU32(f[4]), 256u);
++          c.probes.push_back(r);
++        }
++      }
++
++      if (c.enabled) {
++        Logger::info(str::format("D3D11Tup: on, taa=", c.taa,
++          " skip=", c.skip.size(), " jitter=", c.hasJitter ? c.jitter.shader : std::string("-"),
++          " depthparam=", c.hasDepthParam ? c.depthParam.shader : std::string("-"), " probes=", c.probes.size()));
++      }
++      return c;
++    } ();
++
++    return s_cfg;
++  }
++
++
++  bool D3D11Tup::init() {
++    if (!config().enabled)
++      return false;
++
++    // 0004's external pass: capture on the API thread when the tone map is matched, run on the CS thread
++    auto& ext = D3D11SceneUpscaler::external();
++    ext.capture = [] () -> uint64_t {
++      auto& t = D3D11Tup::get();
++      return uint64_t(t.frame()) | (t.logging() ? (uint64_t(1u) << 32) : 0u);
++    };
++    ext.run = [] (DxvkContext* ctx, DxvkDevice* device, const Rc<DxvkImageView>& src,
++        const Rc<DxvkImageView>& dst, const VkRect2D& rect, uint64_t token) -> bool {
++      return D3D11Tup::get().csRun(ctx, device, src, dst, rect, uint32_t(token), (token >> 32) & 1u);
++    };
++    return true;
++  }
++
++
++  D3D11Tup& D3D11Tup::get() {
++    static D3D11Tup* s_tup = new D3D11Tup();
++    return *s_tup;
++  }
++
++
++  uint32_t D3D11Tup::resolveRoles(const std::string& name, bool vertex) {
++    const auto& cfg = config();
++    uint32_t roles = 0u;
++
++    if (!vertex) {
++      if (!cfg.taa.empty() && name == cfg.taa)
++        roles |= TupRoleTaa;
++      if (std::find(cfg.skip.begin(), cfg.skip.end(), name) != cfg.skip.end())
++        roles |= TupRoleSkip;
++    }
++
++    if (cfg.hasJitter && cfg.jitter.vertex == vertex && name == cfg.jitter.shader)
++      roles |= TupRoleJitter;
++    if (cfg.hasDepthParam && cfg.depthParam.vertex == vertex && name == cfg.depthParam.shader)
++      roles |= TupRoleDepthParam;
++
++    for (uint32_t i = 0; i < cfg.probes.size(); i++) {
++      if (cfg.probes[i].vertex == vertex && name == cfg.probes[i].shader)
++        roles |= TupRoleProbe0 << i;
++    }
++
++    return roles;
++  }
++
++
++  void D3D11Tup::log(const char* fmt, ...) {
++    if (config().logPath.empty())
++      return;
++
++    std::lock_guard lock(m_logMutex);
++
++    if (!m_logFile)
++      m_logFile = std::fopen(config().logPath.c_str(), "ab");
++
++    if (!m_logFile)
++      return;
++
++    std::va_list args;
++    va_start(args, fmt);
++    std::vfprintf(m_logFile, fmt, args);
++    va_end(args);
++    std::fputc('\n', m_logFile);
++    std::fflush(m_logFile);
++  }
++
++
++  void D3D11Tup::onTaa() {
++    m_taaFrames.fetch_add(1u, std::memory_order_relaxed);
++  }
++
++
++  void D3D11Tup::onPresent() {
++    const auto& cfg = config();
++    uint32_t f = m_frame.fetch_add(1u, std::memory_order_relaxed) + 1u;
++
++    if (m_logLeft)
++      m_logLeft -= 1u;
++
++    if (!cfg.logTrigger.empty() && !m_logLeft && (f % 16u) == 0u
++     && GetFileAttributesA(cfg.logTrigger.c_str()) != INVALID_FILE_ATTRIBUTES) {
++      DeleteFileA(cfg.logTrigger.c_str());
++      m_logLeft = std::max(cfg.logFrames, 1u);
++      log("# log window: frames %u..%u", f, f + m_logLeft - 1u);
++    }
++
++    bool on = !cfg.logPath.empty()
++      && (m_logLeft || m_taaFrames.load(std::memory_order_relaxed) < cfg.logFrames);
++
++    if (on || logging())
++      log("F %u present", f - 1u);
++
++    m_logging.store(on, std::memory_order_relaxed);
++    m_skip.store(active(), std::memory_order_relaxed);
++  }
++
++
++  void D3D11Tup::csSetTaa(const Rc<DxvkImageView>& velocity, const Rc<DxvkImageView>& depth,
++      const float velEnc[2], bool velEncValid, uint32_t frame) {
++    m_inVelocity = velocity;
++    m_inDepth = depth;
++    m_inTaaFrame = frame;
++    m_inTaaCsFrame = m_csFrame;
++
++    if (velEncValid) {
++      m_inVelEnc[0] = velEnc[0];
++      m_inVelEnc[1] = velEnc[1];
++      m_inVelEncValid = true;
++    }
++  }
++
++
++  void D3D11Tup::csSetJitter(const float jitter[2], uint32_t frame) {
++    m_inJitter[0] = jitter[0];
++    m_inJitter[1] = jitter[1];
++    m_inJitterFrame = frame;
++    m_inJitterCsFrame = m_csFrame;
++  }
++
++
++  void D3D11Tup::csSetDepthParam(const float ab[2]) {
++    m_inDepthAB[0] = ab[0];
++    m_inDepthAB[1] = ab[1];
++    m_inDepthABValid = true;
++  }
++
++
++  void D3D11Tup::createShaders() {
++    SpirvCodeBuffer vsCode(d3d11_video_blit_vert);
++    SpirvCodeBuffer convertCode(d3d11_tup_convert_frag);
++    SpirvCodeBuffer upscaleCode(d3d11_tup_upscale_frag);
++
++    DxvkShaderCreateInfo vsInfo;
++    vsInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
++    vsInfo.outputMask = 0x1;
++    m_vs = new DxvkShader(vsInfo, std::move(vsCode));
++
++    const std::array<DxvkBindingInfo, 3> convertBindings = {{
++      { 0u, 0u, SlotA, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_SHADER_READ_BIT },
++      { 0u, 1u, SlotB, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_SHADER_READ_BIT },
++      samplerBinding(),
++    }};
++
++    DxvkShaderCreateInfo convertInfo;
++    convertInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
++    convertInfo.bindingCount = convertBindings.size();
++    convertInfo.bindings = convertBindings.data();
++    convertInfo.inputMask = 0x1;
++    convertInfo.outputMask = 0x1;
++    convertInfo.sharedPushData = DxvkPushDataBlock(0u, sizeof(D3D11TupPushData), 4u, 1u << 15);
++    convertInfo.samplerHeap = DxvkShaderBinding(VK_SHADER_STAGE_FRAGMENT_BIT, 15u, 0u);
++    m_fsConvert = new DxvkShader(convertInfo, std::move(convertCode));
++
++    const std::array<DxvkBindingInfo, 4> upscaleBindings = {{
++      { 0u, 0u, SlotA, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_SHADER_READ_BIT },
++      { 0u, 1u, SlotB, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_SHADER_READ_BIT },
++      { 0u, 2u, SlotC, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_SHADER_READ_BIT },
++      samplerBinding(),
++    }};
++
++    DxvkShaderCreateInfo upscaleInfo;
++    upscaleInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
++    upscaleInfo.bindingCount = upscaleBindings.size();
++    upscaleInfo.bindings = upscaleBindings.data();
++    upscaleInfo.inputMask = 0x1;
++    upscaleInfo.outputMask = 0x3;
++    upscaleInfo.sharedPushData = DxvkPushDataBlock(0u, sizeof(D3D11TupPushData), 4u, 1u << 15);
++    upscaleInfo.samplerHeap = DxvkShaderBinding(VK_SHADER_STAGE_FRAGMENT_BIT, 15u, 0u);
++    m_fsUpscale = new DxvkShader(upscaleInfo, std::move(upscaleCode));
++  }
++
++
++  Rc<DxvkImage> D3D11Tup::createImage(DxvkDevice* device, VkFormat format, VkExtent2D extent, const char* name) {
++    DxvkImageCreateInfo info = { };
++    info.type        = VK_IMAGE_TYPE_2D;
++    info.format      = format;
++    info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
++    info.extent      = { extent.width, extent.height, 1u };
++    info.numLayers   = 1u;
++    info.mipLevels   = 1u;
++    info.usage       = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
++                     | VK_IMAGE_USAGE_TRANSFER_DST_BIT;   // initImage zeroes it with a transfer clear
++    info.stages      = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
++                     | VK_PIPELINE_STAGE_TRANSFER_BIT;
++    info.access      = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
++                     | VK_ACCESS_TRANSFER_WRITE_BIT;
++    info.tiling      = VK_IMAGE_TILING_OPTIMAL;
++    info.layout      = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    info.debugName   = name;
++    return device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++  }
++
++
++  Rc<DxvkImageView> D3D11Tup::createView(const Rc<DxvkImage>& image, VkFormat format, VkImageUsageFlagBits usage) {
++    DxvkImageViewKey key = { };
++    key.viewType   = VK_IMAGE_VIEW_TYPE_2D;
++    key.usage      = usage;
++    key.format     = format;
++    key.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
++    key.mipIndex   = 0u;
++    key.mipCount   = 1u;
++    key.layerIndex = 0u;
++    key.layerCount = 1u;
++    return image->createView(key);
++  }
++
++
++  bool D3D11Tup::prepare(DxvkContext* ctx, DxvkDevice* device, VkExtent2D render, VkExtent2D output) {
++    if (m_vs == nullptr) {
++      createShaders();
++
++      DxvkSamplerKey samplerInfo = { };
++      samplerInfo.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++      samplerInfo.setAddressModes(
++        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++      samplerInfo.setUsePixelCoordinates(false);
++      m_sampler = device->createSampler(samplerInfo);
++
++      samplerInfo.setFilter(VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++      m_samplerNearest = device->createSampler(samplerInfo);
++    }
++
++    bool fresh = false;
++
++    if (render.width != m_renderSize.width || render.height != m_renderSize.height) {
++      m_mdc = createImage(device, VK_FORMAT_R16G16B16A16_SFLOAT, render, "TUP motion depth clip");
++      m_mdcView = createView(m_mdc, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT);
++      m_mdcRtv = createView(m_mdc, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++      ctx->initImage(m_mdc, VK_IMAGE_LAYOUT_UNDEFINED);
++      m_renderSize = render;
++      fresh = true;
++    }
++
++    if (output.width != m_outputSize.width || output.height != m_outputSize.height) {
++      for (uint32_t i = 0; i < 2u; i++) {
++        m_history[i] = createImage(device, config().histFormat, output, "TUP history");
++        m_historyView[i] = createView(m_history[i], config().histFormat, VK_IMAGE_USAGE_SAMPLED_BIT);
++        m_historyRtv[i] = createView(m_history[i], config().histFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++        ctx->initImage(m_history[i], VK_IMAGE_LAYOUT_UNDEFINED);
++        ctx->clearRenderTarget(m_historyRtv[i], VK_IMAGE_ASPECT_COLOR_BIT, VkClearValue { }, 0u);
++      }
++
++      m_outputSize = output;
++      fresh = true;
++    }
++
++    return fresh;
++  }
++
++
++  bool D3D11Tup::csRun(DxvkContext* ctx, DxvkDevice* device, const Rc<DxvkImageView>& scene,
++      const Rc<DxvkImageView>& target, VkRect2D rect, uint32_t frame, bool log) {
++    const auto& cfg = config();
++
++    // A second match in a frame that was already upscaled (another composite-shaped draw): leave the history and
++    // its frame chain alone and let the caller scale as usual.
++    const uint32_t csFrame = m_csFrame;
++
++    if (csFrame == m_lastRunFrame) {
++      if (log)
++        this->log("F %u scene: second match this frame, not upscaled", frame);
++      return false;
++    }
++
++    // Inputs of this frame (CS-thread frame count): the TAA pass's views, the velocity encoding, and the jitter when
++    // one is configured. Anything missing: no upscale (the caller scales with SGSR, and the game's TAA comes back).
++    bool haveTaa = m_inVelocity != nullptr && m_inDepth != nullptr && m_inTaaCsFrame == csFrame;
++    bool haveJitter = !cfg.hasJitter || m_inJitterCsFrame == csFrame;
++    Rc<DxvkImageView> velocity = std::move(m_inVelocity);
++    Rc<DxvkImageView> depth = std::move(m_inDepth);
++    m_inVelocity = nullptr;
++    m_inDepth = nullptr;
++
++    const char* missing = !haveTaa ? "TAA inputs" : !m_inVelEncValid ? "velocity encoding" : !haveJitter ? "jitter"
++      : scene == nullptr || target == nullptr ? "scene or target" : nullptr;
++
++    if (!missing) {
++      VkExtent3D se0 = scene->mipLevelExtent(0);
++      VkExtent3D ve0 = velocity->mipLevelExtent(0);
++      VkExtent3D de0 = depth->mipLevelExtent(0);
++
++      if (ve0.width < se0.width || ve0.height < se0.height || de0.width < se0.width || de0.height < se0.height)
++        missing = "velocity / depth as large as the scene";
++    }
++
++    if (missing) {
++      if (log)
++        this->log("F %u scene: no %s this frame, not upscaled", frame, missing);
++      m_lastRunFrame = ~0u;
++      m_active.store(false, std::memory_order_relaxed);
++      return false;
++    }
++
++    VkExtent3D se = scene->mipLevelExtent(0);
++    VkExtent3D te = target->mipLevelExtent(0);
++    VkExtent2D render = { se.width, se.height };
++    VkExtent2D output = rect.extent;
++
++    // One viewport serves the target and the rect-sized history, so the rect must start at the origin
++    // (scene_stretch=1: the rect is the whole target)
++    if (render.width > output.width || render.height > output.height || rect.offset.x != 0 || rect.offset.y != 0
++     || output.width > te.width || output.height > te.height) {
++      if (log)
++        this->log("F %u scene: %ux%u into %ux%u at %d,%d (target %ux%u): not upscaled", frame,
++          render.width, render.height, output.width, output.height, rect.offset.x, rect.offset.y, te.width, te.height);
++      m_lastRunFrame = ~0u;
++      m_active.store(false, std::memory_order_relaxed);
++      return false;
++    }
++
++    bool fresh = prepare(ctx, device, render, output);
++    bool reset = fresh || csFrame != m_lastRunFrame + 1u;
++    m_lastRunFrame = csFrame;
++
++    bool depthRev = cfg.depthRev >= 0 ? cfg.depthRev != 0
++      : (m_inDepthABValid && std::abs(m_inDepthAB[0]) < 0.5f);
++
++    D3D11TupPushData pc = { };
++    pc.renderSize[0]   = float(render.width);
++    pc.renderSize[1]   = float(render.height);
++    pc.outputSize[0]   = float(output.width);
++    pc.outputSize[1]   = float(output.height);
++    pc.jitterOffset[0] = m_inJitter[0] * cfg.jitter.scale[0] * 0.5f * pc.renderSize[0];
++    pc.jitterOffset[1] = m_inJitter[1] * cfg.jitter.scale[1] * 0.5f * pc.renderSize[1];
++    float sx = pc.outputSize[0] / pc.renderSize[0];
++    float sy = pc.outputSize[1] / pc.renderSize[1];
++    pc.scaleRatio[0]   = std::min(sx, 1.99f);
++    pc.scaleRatio[1]   = std::min(20.0f, std::pow(sx * sy, 3.0f));
++    pc.velScale[0]     = 2.0f * m_inVelEnc[0] * cfg.velScale[0];
++    pc.velScale[1]     = 2.0f * m_inVelEnc[1] * cfg.velScale[1];
++    pc.cameraFovAngleHor   = cfg.fov;
++    pc.minLerpContribution = cfg.minLerp;
++    pc.flags = (cfg.flags & ~0xfu) | (reset ? 1u : 0u) | (depthRev ? 2u : 0u);
++    pc.samplerIndex = 0u;   // written by DXVK from the bound sampler (push-data binding)
++
++    if (log) {
++      VkExtent3D ve = velocity->mipLevelExtent(0);
++      VkExtent3D de = depth->mipLevelExtent(0);
++      this->log("F %u upscale %ux%u vk%u -> %ux%u at %d,%d vk%u: velocity %ux%u vk%u depth %ux%u vk%u, velEnc %g,%g%s, jitter %g,%g px (raw %g,%g, frame %u), depthAB %g,%g -> %s, reset %d",
++        frame, render.width, render.height, uint32_t(scene->info().format), output.width, output.height,
++        rect.offset.x, rect.offset.y, uint32_t(target->info().format), ve.width, ve.height, uint32_t(velocity->info().format), de.width, de.height, uint32_t(depth->info().format),
++        m_inVelEnc[0], m_inVelEnc[1], m_inVelEncValid ? "" : " (never read)",
++        pc.jitterOffset[0], pc.jitterOffset[1], m_inJitter[0], m_inJitter[1], m_inJitterFrame,
++        m_inDepthAB[0], m_inDepthAB[1], depthRev ? "reversed" : "standard", int(reset));
++    }
++
++    ctx->beginDebugLabel(vk::makeLabel(0x40c0ff, "Temporal upscale (GSR 2)"));
++
++    DxvkInputAssemblyState iaState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false);
++    ctx->setInputAssemblyState(iaState);
++    ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(Rc<DxvkShader>(m_vs));
++
++    // 1. Convert: motion, depth clip (render size)
++    {
++      DxvkRenderTargets rt;
++      rt.color[0].view = m_mdcRtv;
++      ctx->bindRenderTargets(std::move(rt), 0u);
++
++      DxvkViewport vp = { };
++      vp.viewport = { 0.0f, 0.0f, float(render.width), float(render.height), 0.0f, 1.0f };
++      vp.scissor  = { { 0, 0 }, render };
++      ctx->setViewports(1, &vp);
++
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(Rc<DxvkShader>(m_fsConvert));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotA, Rc<DxvkImageView>(depth));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotB, Rc<DxvkImageView>(velocity));
++      ctx->bindResourceSampler(VK_SHADER_STAGE_FRAGMENT_BIT, SlotSampler, Rc<DxvkSampler>(m_samplerNearest));   // depth gathers
++      ctx->pushData(VK_SHADER_STAGE_ALL_GRAPHICS, 0u, sizeof(pc), &pc);
++
++      VkDrawIndirectCommand draw = { 3u, 1u, 0u, 0u };
++      ctx->draw(1, &draw);
++    }
++
++    // 2. Upscale: the game's target over rect (location 0) and the next history (location 1, rect-sized)
++    {
++      uint32_t prev = m_current ^ 1u;
++
++      DxvkRenderTargets rt;
++      rt.color[0].view = target;
++      rt.color[1].view = m_historyRtv[m_current];
++      ctx->bindRenderTargets(std::move(rt), 0u);
++
++      DxvkViewport vp = { };
++      vp.viewport = { 0.0f, 0.0f, float(output.width), float(output.height), 0.0f, 1.0f };
++      vp.scissor  = { { 0, 0 }, output };
++      ctx->setViewports(1, &vp);
++
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(Rc<DxvkShader>(m_fsUpscale));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotA, Rc<DxvkImageView>(scene));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotB, Rc<DxvkImageView>(m_mdcView));
++      ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotC, Rc<DxvkImageView>(m_historyView[prev]));
++      ctx->bindResourceSampler(VK_SHADER_STAGE_FRAGMENT_BIT, SlotSampler, Rc<DxvkSampler>(m_sampler));
++      ctx->pushData(VK_SHADER_STAGE_ALL_GRAPHICS, 0u, sizeof(pc), &pc);
++
++      VkDrawIndirectCommand draw = { 3u, 1u, 0u, 0u };
++      ctx->draw(1, &draw);
++    }
++
++    ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotA, nullptr);
++    ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotB, nullptr);
++    ctx->bindResourceImageView(VK_SHADER_STAGE_FRAGMENT_BIT, SlotC, nullptr);
++    ctx->bindResourceSampler(VK_SHADER_STAGE_FRAGMENT_BIT, SlotSampler, nullptr);
++    ctx->bindRenderTargets(DxvkRenderTargets(), 0u);
++    ctx->bindShader<VK_SHADER_STAGE_VERTEX_BIT>(nullptr);
++    ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(nullptr);
++
++    ctx->endDebugLabel();
++
++    m_current ^= 1u;
++    m_active.store(true, std::memory_order_relaxed);
++    return true;
++  }
++
++}
+diff --git a/src/d3d11/d3d11_tup.h b/src/d3d11/d3d11_tup.h
+new file mode 100755
+index 0000000..77cbf26
+--- /dev/null
++++ b/src/d3d11/d3d11_tup.h
+@@ -0,0 +1,246 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "../dxvk/dxvk_context.h"
++#include "../dxvk/dxvk_device.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Temporal upscaler for the scene (Sekiro port, patches/dxvk/0005)
++   *
++   * The game renders its 3D scene at W x H (the Steam stub's scene=WxH + scene_stretch=1) and, with the stub's
++   * scene_ui=<display> and 0004's UI assist (DXVK_SEK_UI_ASSIST=1), draws the HUD and the scene + HUD composite at
++   * display size. 0004 (DXVK_SEK_SCENE_UPSCALE=sgsr|bilinear) scales the composite's W x H scene input (the tone-mapped
++   * LDR image) into a display-size temporary first; with DXVK_TUP=1 we register as its external pass, so that scaling
++   * is Snapdragon GSR 2 (2-pass fragment variant, csRun) instead (the older tone-map seat calls the same pass),
++   * fed with the game's velocity map and depth (taken from the bound SRVs of the game's TAA pass) and the game's
++   * jitter. The HUD never enters the history. To give GSR 2 the jittered frames, the TAA resolve and its copy-back are
++   * skipped (DXVK_TUP_SKIP): the game keeps jittering while Antialiasing=ON. Without this frame's TAA inputs (menus,
++   * loading) csRun returns false and 0004 scales as usual.
++   *
++   * Off unless DXVK_TUP=1. Settings (environment); <shader> is a name as in the pass log
++   * (VS_... / FS_...), <st> is v or p (the stage whose constant buffer is read):
++   *   DXVK_TUP_TAA=<ps>               the TAA resolve; its SRVs give velocity and depth
++   *   DXVK_TUP_VELO=<slot>            velocity SRV slot in the TAA pass (default 3)
++   *   DXVK_TUP_DEPTH=<slot>           depth SRV slot in the TAA pass (default 2)
++   *   DXVK_TUP_VELENC=<cb>,<byte>     float2 in the TAA pass's PS constant buffer: the game's
++   *                                   prevUV = uv - velocity * enc (default 0,112); GSR's motion is
++   *                                   2 * velocity * enc * DXVK_TUP_VEL
++   *   DXVK_TUP_VEL=<sx>,<sy>          extra factors on the motion (default 1,1; sign tests)
++   *   DXVK_TUP_SKIP=<ps>[,<ps>...]    draws to drop (the TAA resolve and its copy-back)
++   *   DXVK_TUP_JITTER=<shader>,<st>,<cb>,<byteX>,<byteY>,<sx>,<sy>
++   *                                   jitter as two floats in NDC (projection offsets); GSR's
++   *                                   jitter in render pixels = value * s * render size / 2
++   *   DXVK_TUP_DEPTHPARAM=<shader>,<st>,<cb>,<byte>
++   *                                   the game's depth linearisation -B / (A - d): |A| < 0.5 means
++   *                                   reversed depth (1 = near); DXVK_TUP_DEPTHREV=0/1 overrides
++   *   DXVK_TUP_PROBE=<shader>,<st>,<cb>,<byte>,<count>[/...]
++   *                                   log <count> floats of that constant buffer while logging
++   *   DXVK_TUP_FOV=<f>                tan(horizontal fov / 2), default 1.0
++   *   DXVK_TUP_LERP=<f>               minLerpContribution, default 0.25
++   *   DXVK_TUP_HIST=rgba16f|rgb10a2   the history format (rgb10a2: half the bytes; its alpha is unused, the input is RGB10A2)
++   *   DXVK_TUP_FLAGS=<n>              shader flags: 16 Catmull-Rom history, 32 nine taps (default 48)
++   *   DXVK_TUP_LOG=<file>             log file: the first DXVK_TUP_LOGFRAMES frames with the TAA pass
++   *                                   (default 4) and, when <file>.go appears, the next ones
++   */
++  struct D3D11TupCbRef {
++    std::string shader;
++    bool        vertex   = false;
++    uint32_t    cb       = 0u;
++    uint32_t    byte     = 0u;
++    uint32_t    byte2    = 0u;
++    uint32_t    count    = 0u;
++    float       scale[2] = { 1.0f, 1.0f };
++  };
++
++
++  struct D3D11TupConfig {
++    bool        enabled       = false;
++    std::string taa;
++    std::vector<std::string> skip;
++    uint32_t    veloSlot      = 3u;
++    uint32_t    depthSlot     = 2u;
++    uint32_t    velEncCb      = 0u;
++    uint32_t    velEncByte    = 112u;
++    float       velScale[2]   = { 1.0f, 1.0f };
++    bool        hasJitter     = false;
++    D3D11TupCbRef jitter;
++    bool        hasDepthParam = false;
++    D3D11TupCbRef depthParam;
++    int32_t     depthRev      = -1;     ///< -1: from DXVK_TUP_DEPTHPARAM (else not reversed)
++    std::vector<D3D11TupCbRef> probes;
++    float       fov           = 1.0f;
++    float       minLerp       = 0.25f;
++    VkFormat    histFormat    = VK_FORMAT_R16G16B16A16_SFLOAT;   ///< DXVK_TUP_HIST=rgba16f|rgb10a2
++    uint32_t    flags         = 48u;
++    uint32_t    logFrames     = 4u;
++    std::string logPath;
++    std::string logTrigger;
++  };
++
++
++  /// Roles of a bound shader (resolved by name when the shader changes, per context)
++  enum D3D11TupRole : uint32_t {
++    TupRoleTaa        = 1u << 0,
++    TupRoleSkip       = 1u << 1,
++    TupRoleUnused     = 1u << 2,
++    TupRoleJitter     = 1u << 3,
++    TupRoleDepthParam = 1u << 4,
++    TupRoleProbe0     = 1u << 5,   ///< probe i: TupRoleProbe0 << i, i < TupMaxProbes
++  };
++
++  constexpr uint32_t TupMaxProbes = 4u;
++  constexpr uint32_t TupRoleCount = 5u + TupMaxProbes;
++
++
++  struct D3D11TupPushData {
++    float    renderSize[2];
++    float    outputSize[2];
++    float    jitterOffset[2];
++    float    scaleRatio[2];
++    float    velScale[2];
++    int32_t  srcOffset[2];
++    float    cameraFovAngleHor;
++    float    minLerpContribution;
++    uint32_t flags;
++    uint32_t samplerIndex;
++  };
++
++  static_assert(sizeof(D3D11TupPushData) == 64u);
++
++
++  class D3D11Tup {
++
++  public:
++
++    /// First call reads the environment and registers with 0004 (never during DLL load: the logger would deadlock)
++    static bool enabled() {
++      static const bool s_enabled = init();
++      return s_enabled;
++    }
++
++    static D3D11Tup& get();
++
++    static const D3D11TupConfig& config();
++
++    /// Roles of a shader with this name in this stage
++    static uint32_t resolveRoles(const std::string& name, bool vertex);
++
++    /// API thread, once per Present
++    void onPresent();
++
++    /// Present count (API thread side)
++    uint32_t frame() const {
++      return m_frame.load(std::memory_order_relaxed);
++    }
++
++    /// Detailed logging this frame (the first frames with the TAA pass, or after <log>.go)
++    bool logging() const {
++      return m_logging.load(std::memory_order_relaxed);
++    }
++
++    /// API thread, at the TAA pass: counts the frames of the first log window
++    void onTaa();
++
++    /// Any thread
++    void log(const char* fmt, ...);
++
++    // CS thread: inputs captured on the API threads, in submission order
++    void csSetTaa(const Rc<DxvkImageView>& velocity, const Rc<DxvkImageView>& depth, const float velEnc[2], bool velEncValid, uint32_t frame);
++    void csSetJitter(const float jitter[2], uint32_t frame);
++    void csSetDepthParam(const float ab[2]);
++
++    /// CS thread, in submission order after each frame's work (emitted at Present): this frame's inputs end here
++    void csPresent() {
++      // No upscale this frame (composite not matched, prepare failed): GSR 2 is no longer producing the frames,
++      // so the TAA resolve comes back from the next latch (re-review R1)
++      if (m_lastRunFrame != m_csFrame)
++        m_active.store(false, std::memory_order_relaxed);
++      m_csFrame += 1u;
++      m_inVelocity = nullptr;
++      m_inDepth = nullptr;
++    }
++
++    /// Any thread: GSR 2 produced the last frame (the API threads then drop the TAA resolve and copy-back)
++    bool active() const {
++      return m_active.load(std::memory_order_relaxed);
++    }
++
++    /// Any thread: drop the TAA resolve and copy-back this frame. Latched once a frame in onPresent, so both
++    /// passes of one frame take the same decision (re-review R2)
++    bool skipping() const {
++      return m_skip.load(std::memory_order_relaxed);
++    }
++
++    /**
++     * \brief CS thread: GSR 2 from the W x H scene into the game's target at rect
++     *
++     * Leaves no render targets, shaders or resources of its own bound (the caller restores the D3D11 state).
++     * \returns false, with nothing drawn, without this frame's TAA inputs (the caller scales as usual)
++     */
++    bool csRun(DxvkContext* ctx, DxvkDevice* device, const Rc<DxvkImageView>& scene,
++      const Rc<DxvkImageView>& target, VkRect2D rect, uint32_t frame, bool log);
++
++  private:
++
++    static bool init();
++
++    std::atomic<uint32_t> m_frame = { 0u };
++    std::atomic<bool>     m_logging = { false };
++    std::atomic<uint32_t> m_taaFrames = { 0u };   ///< TAA passes seen (first log window)
++    std::atomic<bool>     m_active = { false };   ///< set by csRun: true after an upscale, false after a fallback
++    std::atomic<bool>     m_skip = { false };     ///< m_active latched at Present: this API frame skips the TAA
++    uint32_t              m_logLeft = 0u;         ///< API thread (onPresent): frames left after <log>.go
++    std::mutex            m_logMutex;
++    FILE*                 m_logFile = nullptr;
++
++    // CS-thread state: this frame's inputs
++    Rc<DxvkImageView>   m_inVelocity;
++    Rc<DxvkImageView>   m_inDepth;
++    float               m_inVelEnc[2] = { 0.0f, 0.0f };
++    bool                m_inVelEncValid = false;
++    uint32_t            m_inTaaFrame = ~0u;
++    float               m_inJitter[2] = { 0.0f, 0.0f };
++    uint32_t            m_inJitterFrame = ~0u;
++    float               m_inDepthAB[2] = { 0.0f, 0.0f };
++    bool                m_inDepthABValid = false;
++
++    // CS-thread state: resources
++    Rc<DxvkShader>      m_vs;
++    Rc<DxvkShader>      m_fsConvert;
++    Rc<DxvkShader>      m_fsUpscale;
++    Rc<DxvkSampler>     m_sampler;
++    Rc<DxvkSampler>     m_samplerNearest;       ///< the convert pass's depth gathers (no filtering needed)
++    uint32_t            m_inTaaCsFrame = ~0u;       ///< m_csFrame when the TAA inputs were captured
++    uint32_t            m_inJitterCsFrame = ~0u;    ///< m_csFrame when the jitter was read
++    Rc<DxvkImage>       m_mdc;
++    Rc<DxvkImageView>   m_mdcView;
++    Rc<DxvkImageView>   m_mdcRtv;
++    std::array<Rc<DxvkImage>, 2>     m_history;
++    std::array<Rc<DxvkImageView>, 2> m_historyView;
++    std::array<Rc<DxvkImageView>, 2> m_historyRtv;
++    VkExtent2D          m_renderSize = { };
++    VkExtent2D          m_outputSize = { };
++    uint32_t            m_current = 0u;
++    uint32_t            m_lastRunFrame = ~0u;     ///< CS-thread frame (m_csFrame) of the last upscale
++    uint32_t            m_csFrame = 0u;           ///< Presents seen on the CS thread
++
++    void createShaders();
++
++    Rc<DxvkImage> createImage(DxvkDevice* device, VkFormat format, VkExtent2D extent, const char* name);
++
++    Rc<DxvkImageView> createView(const Rc<DxvkImage>& image, VkFormat format, VkImageUsageFlagBits usage);
++
++    bool prepare(DxvkContext* ctx, DxvkDevice* device, VkExtent2D render, VkExtent2D output);
++
++  };
++
++}
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index a06d96d..7e4e503 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -45,6 +45,7 @@ d3d11_src = [
+   'd3d11_on_12.cpp',
+   'd3d11_options.cpp',
+   'd3d11_passlog.cpp',
++  'd3d11_tup.cpp',
+   'd3d11_scene_upscale.cpp',
+   'd3d11_query.cpp',
+   'd3d11_rasterizer.cpp',
+@@ -64,6 +65,8 @@ d3d11_src = [
+ ]
+ 
+ d3d11_shaders = files([
++  'shaders/d3d11_tup_convert_frag.frag',
++  'shaders/d3d11_tup_upscale_frag.frag',
+   'shaders/d3d11_video_blit_frag.frag',
+   'shaders/d3d11_video_blit_vert.vert',
+   'shaders/d3d11_scene_upscale_frag.frag',
+diff --git a/src/d3d11/shaders/LICENSE.snapdragon-gsr.txt b/src/d3d11/shaders/LICENSE.snapdragon-gsr.txt
+new file mode 100755
+index 0000000..d9d513c
+--- /dev/null
++++ b/src/d3d11/shaders/LICENSE.snapdragon-gsr.txt
+@@ -0,0 +1,29 @@
++Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice,
++   this list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++3. Neither the name of the copyright holder nor the names of its contributors
++   may be used to endorse or promote products derived from this software
++   without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGE.
++
++SPDX-License-Identifier: BSD-3-Clause
+\ No newline at end of file
+diff --git a/src/d3d11/shaders/d3d11_tup_convert_frag.frag b/src/d3d11/shaders/d3d11_tup_convert_frag.frag
+new file mode 100755
+index 0000000..334b26c
+--- /dev/null
++++ b/src/d3d11/shaders/d3d11_tup_convert_frag.frag
+@@ -0,0 +1,94 @@
++#version 460
++
++//============================================================================================================
++//
++//
++//                  Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
++//                              SPDX-License-Identifier: BSD-3-Clause
++//
++//============================================================================================================
++
++// Sekiro port (DXVK fork, patches/dxvk/0005): derived from Snapdragon GSR 2,
++// sgsr/v2/include/glsl_2_pass_fs/sgsr2_convert.fs (github.com/SnapdragonStudios/snapdragon-gsr, d926f074).
++// Changes: DXVK bindings (sampler heap, push data instead of a UBO); the motion always comes from the
++// game's velocity map, converted by a scale (and an optional 0.5 bias for UNORM maps) to GSR's units
++// (current - previous, 2 per screen, +y down); the static clipToPrevClip path is gone; the depth gathers use
++// the depth texture's own size (it can be larger than the scene) and follow the compute variant's
++// footprint; reversed depth (1 = near) is flipped first; the scene may sit at an offset in the depth and
++// velocity textures (srcOffset).
++
++#extension GL_EXT_nonuniform_qualifier : require
++#extension GL_EXT_samplerless_texture_functions : require
++
++precision highp float;
++precision highp int;
++
++layout(set = 15, binding = 0) uniform sampler s_heap[];
++layout(set = 0, binding = 0) uniform texture2D t_depth;
++layout(set = 0, binding = 1) uniform texture2D t_velocity;
++
++layout(push_constant) uniform push_block {
++  vec2  renderSize;
++  vec2  outputSize;
++  vec2  jitterOffset;
++  vec2  scaleRatio;
++  vec2  velScale;
++  ivec2 srcOffset;
++  float cameraFovAngleHor;
++  float minLerpContribution;
++  uint  flags;          // 1 reset, 2 depth reversed, 4 velocity UNORM (bias 0.5), 8 depth/velocity at srcOffset
++  uint  samplerIndex;   // low 16 bits
++} pc;
++
++layout(location = 0) in vec2 i_texcoord;
++layout(location = 0) out vec4 o_mdc;
++
++vec4 depthQuad(vec2 corner, vec2 depthRcp, vec2 lo, vec2 hi) {
++  vec4 d = textureGather(sampler2D(t_depth, s_heap[pc.samplerIndex & 0xffffu]), clamp(corner, lo, hi) * depthRcp, 0);
++  return (pc.flags & 2u) != 0u ? vec4(1.0) - d : d;
++}
++
++void main() {
++  ivec2 InputPos = ivec2(gl_FragCoord.xy);
++  ivec2 srcPos = InputPos + ((pc.flags & 8u) != 0u ? pc.srcOffset : ivec2(0));
++
++  // textureGather at a texel corner returns the quad (pos-1 .. pos); the four gathers cover pos-1 .. pos+2.
++  vec2 depthRcp = 1.0 / vec2(textureSize(t_depth, 0));
++  vec2 lo = vec2((pc.flags & 8u) != 0u ? pc.srcOffset : ivec2(0));
++  vec2 hi = lo + pc.renderSize;
++  vec2 corner = vec2(srcPos);
++  vec4 topleft     = depthQuad(corner, depthRcp, lo, hi);
++  vec4 topRight    = depthQuad(corner + vec2(2.0, 0.0), depthRcp, lo, hi);
++  vec4 bottomLeft  = depthQuad(corner + vec2(0.0, 2.0), depthRcp, lo, hi);
++  vec4 bottomRight = depthQuad(corner + vec2(2.0, 2.0), depthRcp, lo, hi);
++  float maxC = min(min(min(topleft.y, topRight.x), bottomLeft.z), bottomRight.w);
++  float topleft4 = min(min(min(topleft.y, topleft.x), topleft.z), topleft.w);
++
++  float depthclip = 0.0;
++  if (maxC < 1.0 - 1.0e-05f) {
++    float topRight4    = min(min(min(topRight.y, topRight.x), topRight.z), topRight.w);
++    float bottomLeft4  = min(min(min(bottomLeft.y, bottomLeft.x), bottomLeft.z), bottomLeft.w);
++    float bottomRight4 = min(min(min(bottomRight.y, bottomRight.x), bottomRight.z), bottomRight.w);
++
++    float Wdepth = 0.0;
++    float Ksep = 1.37e-05f;
++    float Kfov = pc.cameraFovAngleHor;
++    float diagonal_length = length(pc.renderSize);
++    float Ksep_Kfov_diagonal = Ksep * Kfov * diagonal_length;
++
++    float Depthsep = Ksep_Kfov_diagonal * (1.0 - maxC);
++    float EPSILON = 1.19e-07f;
++    Wdepth += clamp((Depthsep / (abs(maxC - topleft4) + EPSILON)), 0.0, 1.0);
++    Wdepth += clamp((Depthsep / (abs(maxC - topRight4) + EPSILON)), 0.0, 1.0);
++    Wdepth += clamp((Depthsep / (abs(maxC - bottomLeft4) + EPSILON)), 0.0, 1.0);
++    Wdepth += clamp((Depthsep / (abs(maxC - bottomRight4) + EPSILON)), 0.0, 1.0);
++    depthclip = clamp(1.0f - Wdepth * 0.25, 0.0, 1.0);
++  }
++
++  vec2 v = texelFetch(t_velocity, srcPos, 0).xy;
++  if ((pc.flags & 4u) != 0u)
++    v -= vec2(0.5);
++  vec2 motion = v * pc.velScale;
++
++  o_mdc = vec4(motion, depthclip, 0.0);
++}
+diff --git a/src/d3d11/shaders/d3d11_tup_upscale_frag.frag b/src/d3d11/shaders/d3d11_tup_upscale_frag.frag
+new file mode 100755
+index 0000000..32c2e00
+--- /dev/null
++++ b/src/d3d11/shaders/d3d11_tup_upscale_frag.frag
+@@ -0,0 +1,334 @@
++#version 460
++
++//============================================================================================================
++//
++//
++//                  Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
++//                              SPDX-License-Identifier: BSD-3-Clause
++//
++//============================================================================================================
++
++// Sekiro port (DXVK fork, patches/dxvk/0005): derived from Snapdragon GSR 2,
++// sgsr/v2/include/glsl_2_pass_fs/sgsr2_upscale.fs (github.com/SnapdragonStudios/snapdragon-gsr, d926f074).
++// Changes: DXVK bindings (sampler heap, push data instead of a UBO); the input colour is fetched with its
++// coordinates clamped to the scene; the result goes to two targets in one pass: location 0 is the
++// full-size image the game's scene + HUD composite then reads, location 1 the next history; reset
++// (flags & 1) takes the current frame alone and ignores the history; flag 16 reads the history through Catmull-Rom, flag 32 always uses the
++// nine-tap kernel (both from the Bloodborne port). The filter itself is upstream's.
++
++#extension GL_EXT_nonuniform_qualifier : require
++#extension GL_EXT_samplerless_texture_functions : require
++
++precision mediump float;
++precision highp int;
++
++layout(set = 15, binding = 0) uniform sampler s_heap[];
++layout(set = 0, binding = 0) uniform mediump texture2D t_color;
++layout(set = 0, binding = 1) uniform mediump texture2D t_mdc;
++layout(set = 0, binding = 2) uniform mediump texture2D t_history;
++
++layout(push_constant) uniform push_block {
++  highp vec2  renderSize;
++  highp vec2  outputSize;
++  highp vec2  jitterOffset;
++  highp vec2  scaleRatio;
++  highp vec2  velScale;
++  ivec2 srcOffset;
++  highp float cameraFovAngleHor;
++  highp float minLerpContribution;
++  uint  flags;
++  uint  samplerIndex;
++} pc;
++
++layout(location = 0) in highp vec2 i_texcoord;
++layout(location = 0) out mediump vec4 o_color;
++layout(location = 1) out mediump vec4 o_history;
++
++float FastLanczos(float base)
++{
++	float y = base - 1.0f;
++	float y2 = y * y;
++	float y_temp = 0.75f * y + y2;
++	return y_temp * y2;
++}
++
++
++// The previous output through a Catmull-Rom kernel, the 9-tap form collapsed to 5 bilinear fetches
++// (Jimenez, "Filmic SMAA"; corner taps dropped, weights renormalised). Flag 16. Upstream's single
++// bilinear fetch softens the history a little more every frame (Bloodborne port, 2026-12).
++vec3 SampleHistoryCatmullRom(highp vec2 uv) {
++  highp vec2 size = pc.outputSize;
++  highp vec2 pos = uv * size;
++  highp vec2 center = floor(pos - 0.5) + 0.5;
++  highp vec2 f = pos - center;
++  highp vec2 f2 = f * f;
++  highp vec2 f3 = f2 * f;
++  highp vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
++  highp vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
++  highp vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
++  highp vec2 w3 = 0.5 * f3 - 0.5 * f2;
++  highp vec2 w12 = w1 + w2;
++  highp vec2 tc12 = (center + w2 / w12) / size;
++  highp vec2 tc0 = (center - 1.0) / size;
++  highp vec2 tc3 = (center + 2.0) / size;
++#define h sampler2D(t_history, s_heap[pc.samplerIndex & 0xffffu])
++  vec3 c = textureLod(h, vec2(tc12.x, tc0.y), 0.0).xyz * (w12.x * w0.y)
++         + textureLod(h, vec2(tc0.x, tc12.y), 0.0).xyz * (w0.x * w12.y)
++         + textureLod(h, vec2(tc12.x, tc12.y), 0.0).xyz * (w12.x * w12.y)
++         + textureLod(h, vec2(tc3.x, tc12.y), 0.0).xyz * (w3.x * w12.y)
++         + textureLod(h, vec2(tc12.x, tc3.y), 0.0).xyz * (w12.x * w3.y);
++  float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
++  return c / wsum;
++#undef h
++}
++
++vec3 fetchColor(ivec2 p) {
++  return texelFetch(t_color, clamp(p, ivec2(0), ivec2(pc.renderSize) - 1), 0).xyz;
++}
++
++void main()
++{
++    float Biasmax_viewportXScale = pc.scaleRatio.x;
++    float scalefactor = pc.scaleRatio.y;
++
++    highp vec2 Hruv = i_texcoord;
++
++    highp vec2 Jitteruv;
++    Jitteruv.x = clamp(Hruv.x + (pc.jitterOffset.x * (1.0 / pc.renderSize).x), 0.0, 1.0);
++    Jitteruv.y = clamp(Hruv.y + (pc.jitterOffset.y * (1.0 / pc.renderSize).y), 0.0, 1.0);
++
++    highp ivec2 InputPos = ivec2(Jitteruv * pc.renderSize);
++
++    highp vec3 mda = textureLod(sampler2D(t_mdc, s_heap[pc.samplerIndex & 0xffffu]), Jitteruv, 0.0).xyz;
++    highp vec2 Motion = mda.xy;
++
++    highp vec2 PrevUV;
++    PrevUV.x = clamp(-0.5 * Motion.x + Hruv.x, 0.0, 1.0);
++#ifdef REQUEST_NDC_Y_UP
++    PrevUV.y = clamp(0.5 * Motion.y + Hruv.y, 0.0, 1.0);
++#else
++    PrevUV.y = clamp(-0.5 * Motion.y + Hruv.y, 0.0, 1.0);
++#endif
++
++    float depthfactor = mda.z;
++
++    vec3 HistoryColor = (pc.flags & 16u) != 0u ? SampleHistoryCatmullRom(PrevUV)
++        : textureLod(sampler2D(t_history, s_heap[pc.samplerIndex & 0xffffu]), PrevUV, 0.0).xyz;
++    if ((pc.flags & 1u) != 0u)
++        HistoryColor = vec3(0.0);  // reset: never mix in an undefined history (NaN * 0 is NaN)
++
++    /////upsample and compute box
++    vec4 Upsampledcw = vec4(0.0);
++    float biasmax = Biasmax_viewportXScale ;
++    float biasmin = max(1.0f, 0.3 + 0.3 * biasmax);
++    float biasfactor = 0.25f * depthfactor;
++    float kernelbias = mix(biasmax, biasmin, biasfactor);
++    float motion_viewport_len = length(Motion * pc.outputSize);
++    float curvebias = mix(-2.0, -3.0, clamp(motion_viewport_len * 0.02, 0.0, 1.0));
++
++    vec3 rectboxcenter = vec3(0.0);
++    vec3 rectboxvar = vec3(0.0);
++    float rectboxweight = 0.0;
++    highp vec2 srcpos = vec2(InputPos) + vec2(0.5) - pc.jitterOffset;
++
++    kernelbias *= 0.5f;
++    float kernelbias2 = kernelbias * kernelbias;
++    vec2 srcpos_srcOutputPos = srcpos - Hruv * pc.renderSize;  //srcOutputPos = Hruv * pc.renderSize;
++    vec3 rectboxmin;
++    vec3 rectboxmax;
++    vec3 topMid = fetchColor(InputPos + ivec2(0, 1));
++    {
++
++        vec3 samplecolor = topMid;
++        vec2 baseoffset = srcpos_srcOutputPos + vec2(0.0, 1.0);
++        float baseoffset_dot = dot(baseoffset, baseoffset);
++        float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++        float weight = FastLanczos(base);
++        Upsampledcw += vec4(samplecolor * weight, weight);
++        float boxweight = exp(baseoffset_dot * curvebias);
++        rectboxmin = samplecolor;
++        rectboxmax = samplecolor;
++        vec3 wsample = samplecolor * boxweight;
++        rectboxcenter += wsample;
++        rectboxvar += (samplecolor * wsample);
++        rectboxweight += boxweight;
++    }
++    vec3 rightMid = fetchColor(InputPos + ivec2(1, 0));
++    {
++
++        vec3 samplecolor = rightMid;
++        vec2 baseoffset = srcpos_srcOutputPos + vec2(1.0, 0.0);
++        float baseoffset_dot = dot(baseoffset, baseoffset);
++        float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++        float weight = FastLanczos(base);
++        Upsampledcw += vec4(samplecolor * weight, weight);
++        float boxweight = exp(baseoffset_dot * curvebias);
++        rectboxmin = min(rectboxmin, samplecolor);
++        rectboxmax = max(rectboxmax, samplecolor);
++        vec3 wsample = samplecolor * boxweight;
++        rectboxcenter += wsample;
++        rectboxvar += (samplecolor * wsample);
++        rectboxweight += boxweight;
++    }
++    vec3 leftMid = fetchColor(InputPos + ivec2(-1, 0));
++    {
++
++        vec3 samplecolor = leftMid;
++        vec2 baseoffset = srcpos_srcOutputPos + vec2(-1.0, 0.0);
++        float baseoffset_dot = dot(baseoffset, baseoffset);
++        float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++        float weight = FastLanczos(base);
++        Upsampledcw += vec4(samplecolor * weight, weight);
++        float boxweight = exp(baseoffset_dot * curvebias);
++        rectboxmin = min(rectboxmin, samplecolor);
++        rectboxmax = max(rectboxmax, samplecolor);
++        vec3 wsample = samplecolor * boxweight;
++        rectboxcenter += wsample;
++        rectboxvar += (samplecolor * wsample);
++        rectboxweight += boxweight;
++    }
++    vec3 centerMid = fetchColor(InputPos + ivec2(0, 0));
++    {
++
++        vec3 samplecolor = centerMid;
++        vec2 baseoffset = srcpos_srcOutputPos;
++        float baseoffset_dot = dot(baseoffset, baseoffset);
++        float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++        float weight = FastLanczos(base);
++        Upsampledcw += vec4(samplecolor * weight, weight);
++        float boxweight = exp(baseoffset_dot * curvebias);
++        rectboxmin = min(rectboxmin, samplecolor);
++        rectboxmax = max(rectboxmax, samplecolor);
++        vec3 wsample = samplecolor * boxweight;
++        rectboxcenter += wsample;
++        rectboxvar += (samplecolor * wsample);
++        rectboxweight += boxweight;
++    }
++    vec3 btmMid = fetchColor(InputPos + ivec2(0, -1));
++    {
++
++        vec3 samplecolor = btmMid;
++        vec2 baseoffset = srcpos_srcOutputPos + vec2(0.0, -1.0);
++        float baseoffset_dot = dot(baseoffset, baseoffset);
++        float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++        float weight = FastLanczos(base);
++        Upsampledcw += vec4(samplecolor * weight, weight);
++        float boxweight = exp(baseoffset_dot * curvebias);
++        rectboxmin = min(rectboxmin, samplecolor);
++        rectboxmax = max(rectboxmax, samplecolor);
++        vec3 wsample = samplecolor * boxweight;
++        rectboxcenter += wsample;
++        rectboxvar += (samplecolor * wsample);
++        rectboxweight += boxweight;
++    }
++
++    //if (pc.sameCameraFrmNum!=0u)  //maybe disable this for ultra performance
++    if ((pc.flags & 32u) != 0u)  // nine-tap kernel (flag 32; upstream: off, or bSameCamera)
++    {
++        {
++            vec3 topRight = fetchColor(InputPos + ivec2(1, 1));
++            vec3 samplecolor = topRight;
++            vec2 baseoffset = srcpos_srcOutputPos + vec2(1.0, 1.0);
++            float baseoffset_dot = dot(baseoffset, baseoffset);
++            float base = clamp(baseoffset_dot * kernelbias2, 0.0, 1.0);
++            float weight = FastLanczos(base);
++            Upsampledcw += vec4(samplecolor * weight, weight);
++            float boxweight = exp(baseoffset_dot * curvebias);
++            rectboxmin = min(rectboxmin, samplecolor);
++            rectboxmax = max(rectboxmax, samplecolor);
++            vec3 wsample = samplecolor * boxweight;
++            rectboxcenter += wsample;
++            rectboxvar += (samplecolor * wsample);
++            rectboxweight += boxweight;
++        }
++        {
++            vec3 topLeft = fetchColor(InputPos + ivec2(-1, 1));
++            vec3 samplecolor = topLeft;
++            vec2 baseoffset = srcpos_srcOutputPos + vec2(-1.0, 1.0);
++            float baseoffset_dot = dot(baseoffset, baseoffset);
++            float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++            float weight = FastLanczos(base);
++            Upsampledcw += vec4(samplecolor * weight, weight);
++            float boxweight = exp(baseoffset_dot * curvebias);
++            rectboxmin = min(rectboxmin, samplecolor);
++            rectboxmax = max(rectboxmax, samplecolor);
++            vec3 wsample = samplecolor * boxweight;
++            rectboxcenter += wsample;
++            rectboxvar += (samplecolor * wsample);
++            rectboxweight += boxweight;
++        }
++        {
++            vec3 btmRight = fetchColor(InputPos + ivec2(1, -1));
++            vec3 samplecolor = btmRight;
++            vec2 baseoffset = srcpos_srcOutputPos + vec2(1.0, -1.0);
++            float baseoffset_dot = dot(baseoffset, baseoffset);
++            float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++            float weight = FastLanczos(base);
++            Upsampledcw += vec4(samplecolor * weight, weight);
++            float boxweight = exp(baseoffset_dot * curvebias);
++            rectboxmin = min(rectboxmin, samplecolor);
++            rectboxmax = max(rectboxmax, samplecolor);
++            vec3 wsample = samplecolor * boxweight;
++            rectboxcenter += wsample;
++            rectboxvar += (samplecolor * wsample);
++            rectboxweight += boxweight;
++        }
++
++        {
++            vec3 btmLeft = fetchColor(InputPos + ivec2(-1, -1));
++            vec3 samplecolor = btmLeft;
++            vec2 baseoffset = srcpos_srcOutputPos + vec2(-1.0, -1.0);
++            float baseoffset_dot = dot(baseoffset, baseoffset);
++            float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
++            float weight = FastLanczos(base);
++            Upsampledcw += vec4(samplecolor * weight, weight);
++            float boxweight = exp(baseoffset_dot * curvebias);
++            rectboxmin = min(rectboxmin, samplecolor);
++            rectboxmax = max(rectboxmax, samplecolor);
++            vec3 wsample = samplecolor * boxweight;
++            rectboxcenter += wsample;
++            rectboxvar += (samplecolor * wsample);
++            rectboxweight += boxweight;
++        }
++    }
++
++    rectboxweight = 1.0 / rectboxweight;
++    rectboxcenter *= rectboxweight;
++    rectboxvar *= rectboxweight;
++    rectboxvar = sqrt(abs(rectboxvar - rectboxcenter * rectboxcenter));
++
++    Upsampledcw.xyz =  clamp(Upsampledcw.xyz / Upsampledcw.w, rectboxmin-vec3(0.075), rectboxmax+vec3(0.075));
++    Upsampledcw.w = Upsampledcw.w * (1.0f / 3.0f) ;
++
++    float baseupdate = 1.0f - depthfactor;
++    baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w *10.0f, clamp(10.0f* motion_viewport_len, 0.0, 1.0)));
++    baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w, clamp(motion_viewport_len *0.05f, 0.0, 1.0)));
++    float basealpha = baseupdate;
++
++    const float EPSILON = 1.192e-07f;
++    float boxscale = max(depthfactor, clamp(motion_viewport_len * 0.05f, 0.0, 1.0));
++    float boxsize = mix(scalefactor, 1.0f, boxscale);
++    vec3 sboxvar = rectboxvar * boxsize;
++    vec3 boxmin = rectboxcenter - sboxvar;
++    vec3 boxmax = rectboxcenter + sboxvar;
++    rectboxmax = min(rectboxmax, boxmax);
++    rectboxmin = max(rectboxmin, boxmin);
++
++    vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
++    float startLerpValue = pc.minLerpContribution;
++    if ((abs(mda.x) + abs(mda.y)) > 0.000001) startLerpValue = 0.0;
++    float lerpcontribution = (any(greaterThan(rectboxmin, HistoryColor)) || any(greaterThan(HistoryColor, rectboxmax))) ? startLerpValue : 1.0f;
++
++    HistoryColor = mix(clampedcolor, HistoryColor, clamp(lerpcontribution, 0.0, 1.0));
++    float basemin = min(basealpha, 0.1f);
++    basealpha = mix(basemin, basealpha, clamp(lerpcontribution, 0.0, 1.0));
++
++    ////blend color
++    float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
++    float alpha = clamp(Upsampledcw.w / alphasum + ((pc.flags & 1u) != 0u ? 1.0 : 0.0), 0.0, 1.0);
++
++    Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
++
++    o_color = vec4(Upsampledcw.xyz, 1.0);
++    o_history = vec4(Upsampledcw.xyz, 0.0);
++}
+\ No newline at end of file

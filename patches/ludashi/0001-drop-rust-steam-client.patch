@@ -1,0 +1,18 @@
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 48274c9..a24ff97 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -308,11 +308,5 @@ target_link_libraries(vulkan_renderer
+ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/ludashix11
+                  ${CMAKE_CURRENT_BINARY_DIR}/ludashix11)
+ 
+-add_subdirectory(ludashi-steam-client)
+-add_dependencies(winlator ludashisteam_rust_build)
+-# Package the optional backend through a separate native target. The emulator core
+-# must not load Steam as a DT_NEEDED dependency when the feature is disabled.
+-add_library(steam_optional SHARED steam_optional.c)
+-target_link_options(steam_optional PRIVATE "-Wl,--no-as-needed")
+-target_link_libraries(steam_optional ludashisteam)
+-add_dependencies(steam_optional ludashisteam_rust_build)
++# Sekiro port: the Rust Steam store client (ludashisteam, steam_optional) is not built. The port has no Steam sign-in on the
++# device (our decision 2026-12-11, offline stub instead); the Kotlin store code only loads the library when the store is used.

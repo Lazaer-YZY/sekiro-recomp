@@ -1,0 +1,126 @@
+Sekiro port, 2026-12-24: a foreground service (SekGameService) while the game runs, so Android does not close it first
+(the launcher path had none saw the game killed at priority 102, visible but not on top). Swiping the app away ends the game.
+
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -134,6 +134,7 @@
+         </activity>
+         <service android:name="com.sekirorecomp.app.SekSetupService" android:foregroundServiceType="dataSync" android:exported="false" />
+         <service android:name="com.sekirorecomp.app.SekAotBuildService" android:foregroundServiceType="dataSync" android:exported="false" />
++        <service android:name="com.sekirorecomp.app.SekGameService" android:foregroundServiceType="specialUse" android:exported="false" />
+ 
+         <activity android:name="com.winlator.cmod.BigPictureActivity" android:theme="@style/Theme.AppCompat" android:exported="false" />
+ 
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -773,6 +773,8 @@
+                 .addAction(R.drawable.icon_exit, "Exit", com.winlator.cmod.services.NotificationService.exitPendingIntent(this));
+ 
+-        NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, builder.build());
++        // Sekiro port (patch 0055): our foreground service and its one notification ("Sekiro is running") instead of Winlator's
++        // plain one ("Winlator is running, do not kill or swipe this notification"): two notifications for one game before
++        com.sekirorecomp.app.SekGameService.start(this);
+ 
+         Runnable runnable = () -> {
+             if (exiting.get()) return;
+@@ -1132,6 +1134,7 @@
+ 
+     @Override
+     protected void onDestroy() {
++        com.sekirorecomp.app.SekGameService.stop(this);   // Sekiro port: patch 0055
+         if (sekSecond != null) { sekSecond.onDestroy(); sekSecond = null; }   // Sekiro port: the second screen
+         if (sekControls != null) { sekControls.destroy(); sekControls = null; }   // Sekiro port: the controls
+         if (sekPadReceiver != null) { unregisterReceiver(sekPadReceiver); sekPadReceiver = null; }   // Sekiro port
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+@@ -0,0 +1,90 @@
++package com.sekirorecomp.app;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Build;
++import android.os.IBinder;
++
++/**
++ * Sekiro port (patch 0055, 2026-12-24): a foreground service while the game runs (XServerDisplayActivity starts it in onCreate
++ * and stops it in onDestroy). Without it the launcher path had only a plain notification: the app's priority is 0 only while its
++ * activity is the system's top one; visible but not on top (the Thor's two screens) it was 102, below the launchers, and on 2026-12-22
++ * the game was killed so. With a foreground service a visible process gets 50, in the background 200 (perceptible). The game
++ * (Wine) is a child of the app's process and dies with it. Model: another port's GameService.
++ * Swiping the app away ends the game (our standard: quit when swiped away), as before when nothing held the process.
++ * Android 13+: a refused notification permission only hides the notification; the service still runs.
++ */
++public final class SekGameService extends Service {
++    static final String CHANNEL = "sek_game_running";
++    private static final int ID = 4109;
++    /** Game activities that asked for it: the Menu's "Restart game" starts the new activity, whose onCreate can come before the old
++     *  one's onDestroy; a plain flag would then let the old activity's stop end the service under the restarted game. */
++    private static final java.util.concurrent.atomic.AtomicInteger users = new java.util.concurrent.atomic.AtomicInteger();
++    static volatile boolean requested;
++
++    public static void start(Context c) { users.incrementAndGet(); requested = true; send(c); }
++
++    public static void stop(Context c) {
++        int left = users.decrementAndGet();
++        if (left > 0) return;               // another game activity still runs
++        if (left < 0) { users.set(0); return; }
++        requested = false;
++        send(c);
++    }
++
++    /** Start and stop both go through startForegroundService, in order: each onStartCommand shows the notification first and then
++     *  stops the service if it is no longer wanted (stopService before startForeground would make Android end the app). */
++    private static void send(Context c) {
++        try {
++            channel(c);
++            Intent i = new Intent(c, SekGameService.class);
++            if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
++        } catch (RuntimeException e) { SekLog.w("game service: " + e); }
++    }
++
++    private static void channel(Context c) {
++        if (Build.VERSION.SDK_INT < 26) return;
++        NotificationManager nm = (NotificationManager) c.getSystemService(NOTIFICATION_SERVICE);
++        if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
++            NotificationChannel ch = new NotificationChannel(CHANNEL, "Game running", NotificationManager.IMPORTANCE_MIN);
++            ch.setDescription("Shown while Sekiro runs: it keeps Android from closing the game first when memory runs low");
++            ch.setShowBadge(false);
++            nm.createNotificationChannel(ch);
++        }
++    }
++
++    @Override public IBinder onBind(Intent intent) { return null; }
++
++    @Override public int onStartCommand(Intent intent, int flags, int startId) {
++        channel(this);
++        startForeground(ID, notification());
++        if (!requested) stopSelf(startId);
++        else SekLog.i("game service: running (foreground while the game runs)");
++        return START_NOT_STICKY;
++    }
++
++    /** Swiped away from the recent apps: end the game and the app, as before this service existed. */
++    @Override public void onTaskRemoved(Intent rootIntent) {
++        SekLog.i("game service: the app was swiped away: ending the game");
++        try { com.winlator.cmod.core.ProcessHelper.terminateAllWineProcesses(); } catch (Throwable ignored) {}
++        requested = false; users.set(0);
++        stopForeground(true);
++        stopSelf();
++        android.os.Process.killProcess(android.os.Process.myPid());
++    }
++
++    private Notification notification() {
++        Intent open = new Intent(this, com.winlator.cmod.XServerDisplayActivity.class)
++            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
++        PendingIntent content = PendingIntent.getActivity(this, 2, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
++        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
++        b.setContentIntent(content).setOngoing(true).setShowWhen(false).setSmallIcon(android.R.drawable.ic_media_play)
++            .setContentTitle("Sekiro is running").setContentText("Tap to return to the game");
++        return b.build();
++    }
++}

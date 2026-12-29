@@ -1,0 +1,50 @@
+diff --git a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+index 3084a18..953c127 100644
+--- a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
++++ b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+@@ -184,6 +184,18 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
+             }
+         }
+ 
++        // Sekiro port: our FEX ARM64EC DLL (AOT units) replaces the container's when the container's environment has SEK_FEX=1
++        // and C:\sek\libarm64ecfex.dll exists (tools/device/sek_app_aot.sh puts it there). When it is no longer wanted, clearing
++        // the applied version below puts the stock DLL back.
++        File sekFexDll = new File(rootDir, "home/xuser/.wine/drive_c/sek/libarm64ecfex.dll");
++        boolean sekFexWanted = envVars != null && "1".equals(envVars.get("SEK_FEX")) && sekFexDll.isFile();
++        if ("1".equals(container.getExtra("sekFex")) && !sekFexWanted) {
++            container.putExtra("fexcoreVersion", null);
++            container.putExtra("sekFex", null);
++            containerDataChanged = true;
++            Log.i("SekiroRecomp", "SEK_FEX off: putting the stock FEX DLL back");
++        }
++
+         ContentProfile fexcoreProfile = resolveInstalledRuntimeProfile(
+                 ContentProfile.ContentType.CONTENT_TYPE_FEXCORE, fexcoreVersion);
+         boolean fexcoreFilesMissing = fexcoreProfile != null
+@@ -213,6 +225,16 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
+                 Log.e("GuestProgramLauncherComponent", "Unable to apply FEXCore version " + fexcoreVersion);
+             }
+         }
++        if (sekFexWanted) {
++            if (FileUtils.copy(sekFexDll, new File(system32dir, "libarm64ecfex.dll"))) {
++                container.putExtra("sekFex", "1");
++                containerDataChanged = true;
++                Log.i("SekiroRecomp", "SEK_FEX=1: our FEX DLL in use (" + sekFexDll.length() + " bytes), SEK_AOT_LIB="
++                        + envVars.get("SEK_AOT_LIB"));
++            } else {
++                Log.e("SekiroRecomp", "SEK_FEX=1 but our FEX DLL could not be copied");
++            }
++        }
+         if (containerDataChanged) container.saveData();
+     }
+ 
+@@ -538,6 +560,9 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
+             FileUtils.chmod(box64File, 0755);
+         }
+ 
++        // Sekiro port: SEK_WINELOG=1 (container environment) copies Wine's stdout/stderr to logcat (tag SekWine).
++        if ("1".equals(execEnvVars.get("SEK_WINELOG"))) ProcessHelper.addDebugCallback(line -> Log.i("SekWine", line));
++
+         return ProcessHelper.exec(command, execEnvVars.toStringArray(), rootDir, (status) -> {
+             synchronized (lock) {
+                 pid = -1;

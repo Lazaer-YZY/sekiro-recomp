@@ -1,0 +1,72 @@
+Sekiro port, 2026-12-23: the launcher shows no private log path; its error screens get "Save a report" (the Menu's masked report file),
+and the GPU-lost screen says what to try.
+
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -175,8 +175,10 @@
+     void gpuLostScreen(String line) {
+         show("The GPU stopped responding",
+                 "The game was closed because the phone's graphics driver stopped responding."
+-                        + (line.isEmpty() ? "" : "\n\nDetails: " + line), false);
++                        + (line.isEmpty() ? "" : "\n\nDetails: " + line)
++                        + "\n\nIf it happens again: in the game press Menu, then Performance > Preset > Low, or Advanced > GPU driver.", false);
+         button("Start the game again", v -> next());
++        button("Save a report", v -> saveReport("the GPU stopped responding: " + line));
+         button("Quit", v -> finish());
+     }
+ 
+@@ -208,8 +210,7 @@
+         show("Where is your sekiro.exe?",
+                 (problem != null ? problem + "\n\n" : "")
+                         + "Pick the sekiro.exe of your PC game folder (copied to this phone or its SD card). The folder it is in is the "
+-                        + "game folder; nothing else is needed.\n\n"
+-                        + "Log: " + SekLog.file(this).getPath(), false);
++                        + "game folder; nothing else is needed.", false);
+         button("Pick sekiro.exe", v -> {
+             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+             i.addCategory(Intent.CATEGORY_OPENABLE);
+@@ -357,9 +358,10 @@
+         busy = false;
+         show("The Windows runtime is not downloaded yet", why + "\n\n" + what
+                 + "\n\nTry again (a stopped download resumes), or pick each file if you already have it: the exact file from "
+-                + "the source listed in INSTALL.txt. Only the expected files are accepted.\n\nLog: " + SekLog.file(this).getPath(), false);
++                + "the source listed in INSTALL.txt. Only the expected files are accepted.", false);
+         button("Try again", v -> next());
+         button("Pick the files", v -> pickRuntime());
++        button("Save a report", v -> saveReport("download: " + why));
+         button("Quit", v -> finish());
+     }
+ 
+@@ -570,12 +572,31 @@
+         finish();
+     }
+ 
++    /** The launcher's "Save a report" (patch 0053): the Menu's report file (com.sekirorecomp.menu.SekReport, personal data masked)
++     *  in the game folder's reports folder, or Download before a game folder is known; its path is added to the screen. */
++    void saveReport(String what) {
++        detail.append("\n\nSaving a report...");
++        new Thread(() -> {
++            String line;
++            try { line = "Report saved: " + com.sekirorecomp.menu.SekReport.write(this, "launcher: " + what).getPath(); }
++            catch (Throwable t) { SekLog.w("report not saved: " + t); line = "The report could not be saved: " + t.getMessage(); }
++            final String shown = line;
++            ui.post(() -> {
++                CharSequence d = detail.getText();
++                String base = d.toString().replace("\n\nSaving a report...", "");
++                detail.setText(base + "\n\n" + shown);
++            });
++        }, "sek-report").start();
++    }
++
+     void fail(String msg) {
+         SekSetupService.stop(this);
+         busy = false;
+-        show("Sekiro cannot start", msg + "\n\nLog: " + SekLog.file(this).getPath(), false);
++        show("Sekiro cannot start", msg + "\n\nFor a problem report, Save a report writes this message and the app's log to a text file "
++                + "(personal data masked; nothing is sent).", false);
+         button("Try again", v -> next());
+         button("Pick sekiro.exe again", v -> askExe(null));
++        button("Save a report", v -> saveReport("cannot start: " + msg));
+         button("Advanced: Winlator screens", v -> openWinlator());
+         button("Quit", v -> finish());
+     }

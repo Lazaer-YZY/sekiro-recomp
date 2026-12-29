@@ -1,0 +1,29 @@
+--- a/src/jumptable.cpp
++++ b/src/jumptable.cpp
+@@ -148,13 +148,16 @@
+       k = m;
+       if (writeMask(ins[k]) & ((1u << rd) | (1u << rs))) { load = &ins[k]; break; }
+     }
+-    if (!load || load->kind != K::Movsxd || load->dst.k != Op::Reg || load->src.k != Op::Mem || load->src.rip || load->src.index < 0 || load->src.scale != 4 ||
++    // PS4 clang loads rel32 entries with movsxd; MSVC x64 loads image-base-relative RVAs with a 32-bit mov
++    // (`lea rB, [__ImageBase] ; mov ecx, [rB+idx*4+tableRVA] ; add rcx, rB ; jmp rcx`): the entries are unsigned.
++    if (!load || (load->kind != K::Movsxd && load->kind != K::Mov) || load->dst.k != Op::Reg || load->src.k != Op::Mem || load->src.rip || load->src.index < 0 || load->src.scale != 4 ||
+         load->src.base < 0 || (load->dst.reg != rd && load->dst.reg != rs) || load->src.base != (load->dst.reg == rd ? rs : rd)) {
+       j.why = Why::NoLoad; out.push_back(std::move(j)); continue;
+     }
+     uint8_t base = (uint8_t)load->src.base;
+     const uint8_t idx = (uint8_t)load->src.index;
+     const int64_t disp = load->src.imm;
++    const bool rvaEntries = load->kind == K::Mov; // MSVC: zero-extended 32-bit image offsets
+     uint32_t alias = 1u << idx;   // registers that hold the index value
+     bool haveBase = false, haveBound = false, aliasDead = false, broken = false;
+     uint64_t baseVal = 0;
+@@ -249,7 +252,7 @@
+       if (j.table + 4ull * e + 4 > stop) break;
+       int32_t v;
+       if (!env.readS32(j.table + 4ull * e, v)) break;
+-      const uint64_t target = baseVal + (int64_t)v;
++      const uint64_t target = rvaEntries ? baseVal + (uint64_t)(uint32_t)v : baseVal + (int64_t)v;
+       if (target < env.lo || target >= env.hi) break;
+       t.push_back(target); ++read;
+     }

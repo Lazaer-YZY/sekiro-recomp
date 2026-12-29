@@ -1,0 +1,308 @@
+Sekiro port: the first start without the wait. The game creates its 9,680 shaders at start and DXVK builds a pipeline
+library for each (880 to 960 thread seconds on the Thor); a session uses about 400. DXVK_SEK_PIPE_LAZYLIB=1 (0040) builds one at its first use.
+With DXVK_SEK_PIPE_FILL=<n> the others are built too, at most n at a time, only outside play and after the list: listed shaders first, then those
+created near a listed one, then the rest. Needs 0040 and 0047. Off unless set.
+
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index 95102c6..41d379f 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -65,6 +65,23 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkPipelineWorkers::fillPipelineLibrary(
++          DxvkShaderPipelineLibrary*      library,
++          DxvkSekPipeList*                list) {
++    std::unique_lock lock(m_lock);
++    this->startWorkers();
++
++    m_tasksTotal += 1;
++    m_libsTotal += 1;
++
++    PipelineEntry entry(library);
++    entry.prebuild = list;
++
++    m_buckets[uint32_t(DxvkPipelinePriority::Low)].queue.push(entry);
++    notifyWorkers(DxvkPipelinePriority::Low);
++  }
++
++
+   void DxvkPipelineWorkers::stopWorkers() {
+     { std::unique_lock lock(m_lock);
+ 
+@@ -184,6 +201,9 @@ namespace dxvk {
+       if (entry.pipelineLibrary) {
+         entry.pipelineLibrary->compilePipeline();
+         m_libsDone.fetch_add(1u, std::memory_order_release);
++
++        if (entry.prebuild)
++          entry.prebuild->notifyFilled();
+       } else if (entry.prebuild) {
+         try {
+           entry.graphicsPipeline->prebuildPipeline(entry.graphicsState);
+@@ -352,6 +372,8 @@ namespace dxvk {
+       // graphics shader's library waits for requestCompileShader, i.e. for the first time the game binds it.
+       if (!m_pipeList.lazyLibraries() || shader->info().stage == VK_SHADER_STAGE_COMPUTE_BIT)
+         m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
++      else
++        m_pipeList.addFill(library, shader);
+     }
+   }
+ 
+diff --git a/src/dxvk/dxvk_pipemanager.h b/src/dxvk/dxvk_pipemanager.h
+index 8839bed..9e3353c 100644
+--- a/src/dxvk/dxvk_pipemanager.h
++++ b/src/dxvk/dxvk_pipemanager.h
+@@ -114,6 +114,11 @@ namespace dxvk {
+       const DxvkGraphicsPipelineStateInfo&  state,
+             DxvkSekPipeList*                list);
+ 
++    /// Sekiro port (0049): builds a library nothing waits for; the low queue has the fewest workers
++    void fillPipelineLibrary(
++            DxvkShaderPipelineLibrary*      library,
++            DxvkSekPipeList*                list);
++
+     /// Sekiro port (0040): the log and recorder, for the workers' thread names
+     void setPipeList(DxvkSekPipeList* list) { m_list = list; }
+ 
+@@ -312,6 +317,11 @@ namespace dxvk {
+       const DxvkGraphicsPipelineStateInfo&  state) {
+       m_workers.prebuildGraphicsPipeline(createGraphicsPipeline(shaders), state, &m_pipeList);
+     }
++
++    /// Sekiro port (0049)
++    void fillPipelineLibrary(DxvkShaderPipelineLibrary* library) {
++      m_workers.fillPipelineLibrary(library, &m_pipeList);
++    }
+     
+   private:
+     
+diff --git a/src/dxvk/dxvk_sek_pipelist.cpp b/src/dxvk/dxvk_sek_pipelist.cpp
+index d9fca90..f6c8955 100755
+--- a/src/dxvk/dxvk_sek_pipelist.cpp
++++ b/src/dxvk/dxvk_sek_pipelist.cpp
+@@ -33,6 +33,8 @@ namespace dxvk {
+     m_playDraws = number("DXVK_SEK_PIPE_PLAYDRAWS", 150u);
+     m_threads   = std::max(number("DXVK_SEK_PIPE_THREADS",
+       clamp(dxvk::thread::hardware_concurrency() / 2u, 1u, 4u)), 1u);
++    m_fillThreads = m_lazyLib ? number("DXVK_SEK_PIPE_FILL", 0u) : 0u;
++    m_active      = m_active || m_fillThreads;
+   }
+ 
+ 
+@@ -69,7 +71,7 @@ namespace dxvk {
+     if (m_logging)
+       log('F', time(), str::format(count));
+ 
+-    if (!m_playDraws || m_prebuildPaths.empty())
++    if (!m_playDraws || (m_prebuildPaths.empty() && !m_fillThreads))
+       return;
+ 
+     bool full = count >= m_playDraws;
+@@ -289,6 +291,108 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkSekPipeList::addFill(DxvkShaderPipelineLibrary* library, const Rc<DxvkShader>& shader) {
++    if (!m_fillThreads)
++      return;
++
++    Entry e;
++    setShader(e, shader);
++    uint32_t slot = slotOf(shader->info().stage);
++
++    std::lock_guard lock(m_lock);
++    this->startLocked();
++
++    m_fill.push_back({ library, shader, m_waiting.find(shaderId(slot, e.sha[slot])) != m_waiting.end() });
++    m_fillAdded = time();
++
++    // A late shader: the ones not built yet are put in order again, the built ones are passed over quickly
++    m_fillOrder.clear();
++    m_fillNext = 0u;
++  }
++
++
++  void DxvkSekPipeList::notifyFilled() {
++    m_fillInFlight -= 1;
++    m_cond.notify_one();
++  }
++
++
++  bool DxvkSekPipeList::fillReadyLocked() const {
++    // The list goes first, and the game's start creates its shaders in one go
++    return m_fillThreads && m_ready.empty() && !m_inFlight.load() && m_fillInFlight.load() < m_fillThreads
++      && !m_fill.empty() && (m_fillOrder.empty() || m_fillNext < m_fillOrder.size()) && time() - m_fillAdded >= 1000000;
++  }
++
++
++  void DxvkSekPipeList::orderFillLocked() {
++    // The game creates the shaders of one bundle together, so a shader made near a listed one is likelier to be needed
++    constexpr uint32_t Far = ~0u;
++    std::vector<uint32_t> distance(m_fill.size(), Far);
++    uint32_t d = Far;
++
++    for (size_t i = 0; i < m_fill.size(); i++)
++      distance[i] = d = m_fill[i].listed ? 0u : (d == Far ? Far : d + 1u);
++
++    d = Far;
++
++    for (size_t i = m_fill.size(); i--; ) {
++      d = m_fill[i].listed ? 0u : (d == Far ? Far : d + 1u);
++      distance[i] = std::min(distance[i], d);
++    }
++
++    m_fillOrder.resize(m_fill.size());
++
++    for (uint32_t i = 0; i < m_fillOrder.size(); i++)
++      m_fillOrder[i] = i;
++
++    std::stable_sort(m_fillOrder.begin(), m_fillOrder.end(), [&distance] (uint32_t a, uint32_t b) {
++      return distance[a] < distance[b];
++    });
++
++    m_fillNext = 0u;
++  }
++
++
++  void DxvkSekPipeList::fillOne() {
++    DxvkShaderPipelineLibrary* library = nullptr;
++    size_t total = 0u;
++    bool last = false;
++
++    { std::lock_guard lock(m_lock);
++
++      if (!this->fillReadyLocked())
++        return;
++
++      if (m_fillOrder.empty())
++        this->orderFillLocked();
++
++      // Those the game has bound meanwhile, or a listed pipeline has brought along, are built or on their way
++      while (m_fillNext < m_fillOrder.size() && !library) {
++        const auto& f = m_fill[m_fillOrder[m_fillNext++]];
++
++        if (f.shader->needsLibraryCompile())
++          library = f.library;
++      }
++
++      if (library) {
++        m_fillBuilt += 1u;
++        m_fillInFlight += 1u;
++      }
++
++      total = m_fill.size();
++      last = m_fillNext == m_fillOrder.size();
++    }
++
++    if (library)
++      m_manager->fillPipelineLibrary(library);
++
++    if (last) {
++      Logger::info(str::format("SEK: shader libraries: none left to build, ", m_fillBuilt, " of ", total, " built ahead"));
++      this->log('A', this->now(), str::format(m_fillBuilt, " ", total));
++    }
++  }
++
++
+   void DxvkSekPipeList::stop() {
+     { std::lock_guard lock(m_lock);
+ 
+@@ -528,11 +632,11 @@ namespace dxvk {
+       { std::unique_lock lock(m_lock);
+ 
+         m_cond.wait_for(lock, std::chrono::milliseconds(paused || playing ? 1000 : 250), [this, paused, allowed] {
+-          return m_stop || (allowed && !paused && !m_play.load() && !m_ready.empty() && m_inFlight.load() < m_threads);
++          return m_stop || (!paused && !m_play.load() && ((allowed && !m_ready.empty() && m_inFlight.load() < m_threads) || this->fillReadyLocked()));
+         });
+ 
+         stop = m_stop;
+-        ready = !m_ready.empty();
++        ready = !m_ready.empty() || this->fillReadyLocked();
+       }
+ 
+       if (!stop) {
+@@ -561,6 +665,10 @@ namespace dxvk {
+           this->compile(index);
+           lastWork = dxvk::high_resolution_clock::now();
+         }
++
++        // Not part of the guard: the same libraries as without LAZYLIB, and it may still run when the player leaves the title
++        if (m_fillThreads && index == ~0u && !paused && !playing)
++          this->fillOne();
+       }
+ 
+       auto now = dxvk::high_resolution_clock::now();
+diff --git a/src/dxvk/dxvk_sek_pipelist.h b/src/dxvk/dxvk_sek_pipelist.h
+index 63295ab..6bd11fa 100755
+--- a/src/dxvk/dxvk_sek_pipelist.h
++++ b/src/dxvk/dxvk_sek_pipelist.h
+@@ -18,6 +18,7 @@
+ namespace dxvk {
+ 
+   class DxvkPipelineManager;
++  class DxvkShaderPipelineLibrary;
+   struct DxvkGraphicsPipelineShaders;
+ 
+   /**
+@@ -45,6 +46,8 @@ namespace dxvk {
+    *   DXVK_SEK_PIPE_GUARD=<file>      counts starts that ended while the list was compiling
+    *   DXVK_SEK_PIPE_LAZYLIB=1         with the pipeline library on: build a shader's library when it is first bound, not
+    *                                   for every shader the game creates
++   *   DXVK_SEK_PIPE_FILL=<n>          with LAZYLIB=1: build the other libraries ahead too, at most n at a time, only outside
++   *                                   play, after the list, listed shaders first, then those created near a listed one (default 0)
+    */
+   class DxvkSekPipeList {
+ 
+@@ -94,6 +97,12 @@ namespace dxvk {
+     /// A worker has finished one prebuild job
+     void notifyDone();
+ 
++    /// A shader whose library is not built yet (LAZYLIB): a candidate for FILL
++    void addFill(DxvkShaderPipelineLibrary* library, const Rc<DxvkShader>& shader);
++
++    /// A worker has built one of them
++    void notifyFilled();
++
+     void stop();
+ 
+     static std::string describe(const DxvkGraphicsPipelineShaders& shaders);
+@@ -112,6 +121,12 @@ namespace dxvk {
+       uint32_t missing = 0u;
+     };
+ 
++    struct Fill {
++      DxvkShaderPipelineLibrary* library;
++      Rc<DxvkShader>             shader;
++      bool                       listed;
++    };
++
+     DxvkPipelineManager*      m_manager;
+ 
+     std::string               m_logPath;
+@@ -141,6 +156,14 @@ namespace dxvk {
+     std::unordered_map<std::string, Rc<DxvkShader>>        m_shaders;
+     std::deque<uint32_t>      m_ready;
+ 
++    std::vector<Fill>         m_fill;                ///< in the order of creation
++    std::vector<uint32_t>     m_fillOrder;           ///< most likely ones first; empty while shaders still arrive
++    size_t                    m_fillNext = 0u;
++    int64_t                   m_fillAdded = 0;
++    uint32_t                  m_fillThreads = 0u;
++    uint32_t                  m_fillBuilt = 0u;
++    std::atomic<uint32_t>     m_fillInFlight = { 0u };
++
+     // presenting thread only
+     uint64_t                  m_lastDraws = 0u;
+     uint32_t                  m_fullFrames = 0u;
+@@ -167,6 +190,9 @@ namespace dxvk {
+     void loadLocked(const std::string& path);
+     void addRecord(Entry& e);
+     void compile(uint32_t index);
++    bool fillReadyLocked() const;
++    void orderFillLocked();
++    void fillOne();
+     void writeRecorded(const std::vector<Entry>& entries);
+     bool enoughMemory() const;
+     bool guardAllows();

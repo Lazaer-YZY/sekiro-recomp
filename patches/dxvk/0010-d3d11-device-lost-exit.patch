@@ -1,0 +1,74 @@
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index d8eadeb..62c51d6 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1,3 +1,5 @@
++#include <fstream>
++
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+ #include "d3d11_swapchain.h"
+@@ -249,6 +251,42 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11SwapChain::OnDeviceLost() {
++    // Sekiro port (patches/dxvk/pending/0010). Upstream stops flushing once the device is lost: Present returns
++    // DXGI_ERROR_DEVICE_RESET before PresentImage, which is where the frame's command list is flushed. A game that ignores
++    // the error (Sekiro does) keeps drawing into one command list that is never submitted, and every render pass adds a
++    // command buffer: about 1 GB in 20 s on the Galaxy S10 (2026-12-14). So flush here anyway (the submit thread drops
++    // the work on a lost device, and the list and its pools are freed), report the loss once, and by default end the
++    // process: nothing renders again on a lost device. DXVK_SEK_DEVICE_LOST=keep keeps it running (flushing only).
++    static std::atomic<bool> s_reported = { false };
++
++    m_parent->GetContext()->Flush();
++
++    if (s_reported.exchange(true))
++      return;
++
++    bool keep = env::getEnvVar("DXVK_SEK_DEVICE_LOST") == "keep";
++    std::string line = str::format(m_device->getDeviceStatus(), " present frame=", m_frameId);
++    Logger::err(str::format("SEK: Vulkan device lost (", line, "); ",
++      keep ? "DXVK_SEK_DEVICE_LOST=keep: running on without rendering" : "ending the process (exit code 0xDEAD)"));
++
++    // Marker for the app's launcher, which cannot see this process's exit code: one line, read and deleted by
++    // the launcher, which then tells the player that the GPU stopped responding. DXVK_SEK_GPU_LOST_FILE overrides the path.
++    std::string path = env::getEnvVar("DXVK_SEK_GPU_LOST_FILE");
++
++    if (path.empty())
++      path = "C:\\sek\\gpu_lost.txt";
++
++    std::ofstream marker(str::topath(path.c_str()).c_str(), std::ios::trunc);
++
++    if (marker)
++      marker << line << std::endl;
++
++    if (!keep)
++      TerminateProcess(GetCurrentProcess(), 0xDEADu);
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D11SwapChain::Present(
+           UINT                      SyncInterval,
+           UINT                      PresentFlags,
+@@ -267,6 +305,7 @@ namespace dxvk {
+     }
+ 
+     if (hr != S_OK) {
++      OnDeviceLost();
+       SyncFrameLatency();
+       return hr;
+     }
+diff --git a/src/d3d11/d3d11_swapchain.h b/src/d3d11/d3d11_swapchain.h
+index 99f0945..cbb26ff 100644
+--- a/src/d3d11/d3d11_swapchain.h
++++ b/src/d3d11/d3d11_swapchain.h
+@@ -131,6 +131,8 @@ namespace dxvk {
+ 
+     HRESULT PresentImage(UINT SyncInterval);
+ 
++    void OnDeviceLost();
++
+     void RotateBackBuffers(D3D11ImmediateContext* ctx);
+ 
+     void CreateFrameLatencyEvent();

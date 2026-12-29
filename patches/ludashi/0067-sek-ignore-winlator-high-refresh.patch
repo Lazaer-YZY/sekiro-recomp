@@ -1,0 +1,36 @@
+Sekiro port (0067, 2026-12-24): Winlator's "high refresh rate" setting (off by default, on Winlator's own settings page)
+is ignored. It opened two ways to the panel's top rate that nothing gave up on pause, Home or screen off:
+XServerDisplayActivity.onCreate (preferredRefreshRate) and NativeX11View.updateOptions (Surface.setFrameRate). The AYN Thor's
+hang of 2026-12-22 came at a screen-on at 120 Hz (our notes). The rate belongs to the panel guard
+(our notes, 0068); when the setting is on, the app logs one line saying it is ignored. Next version.
+
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -385,7 +385,12 @@
+         preloaderDialog = new PreloaderDialog(this);
+         preferences = PreferenceManager.getDefaultSharedPreferences(this);
+ 
+-        if (preferences.getBoolean("high_refresh_rate_mode", false)) {
++        // Sekiro port (0067, 2026-12-24): Winlator's "high refresh rate" setting is ignored. It asked for the panel's
++        // top rate for the whole activity and never gave it up on pause or screen off; on the AYN Thor the hang of 2026-12-22
++        // came at a screen-on at 120 Hz. The rate belongs to the panel guard (our notes).
++        if (preferences.getBoolean("high_refresh_rate_mode", false))
++            android.util.Log.i("SekiroRecomp", "panel: Winlator's high refresh rate setting is on: ignored (the panel guard sets the rate)");
++        if (false) {   // Sekiro port (0067): was preferences.getBoolean("high_refresh_rate_mode", false)
+             android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+             params.preferredRefreshRate = pickHighestRefreshRate();
+             refreshRate = params.preferredRefreshRate;
+--- a/app/src/main/java/com/winlator/cmod/widget/NativeX11View.java
++++ b/app/src/main/java/com/winlator/cmod/widget/NativeX11View.java
+@@ -156,8 +156,9 @@
+                          String driverPath, String libraryName, String nativeLibDir, int presentMode, boolean swapRB, int backend, int displayXFlags) {
+         super(context, inputProxy);
+         this.backend = backend == 1 || backend == 2 ? backend : 0;
+-        highRefreshRate = PreferenceManager.getDefaultSharedPreferences(context)
+-                .getBoolean("high_refresh_rate_mode", false);
++        // Sekiro port (0067, 2026-12-24): Winlator's "high refresh rate" setting is ignored here too (its Surface
++        // vote held the panel's top rate through pause and screen off); the panel guard sets the rate.
++        highRefreshRate = false;
+         displayManager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+         handle = nativeCreate(inputProxy.screenInfo.width, inputProxy.screenInfo.height, validationEnabled,
+                 driverPath, libraryName, nativeLibDir, presentMode, swapRB, this.backend, displayXFlags);

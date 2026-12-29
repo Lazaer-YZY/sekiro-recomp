@@ -1,0 +1,57 @@
+diff -u -r a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -33,6 +33,9 @@
+ set(BB_RECOMP_DEPS_PREFIX "" CACHE PATH "prefix with static zlib and zstd (BB_RECOMP_BUNDLED)")
+ option(BB_RECOMP_NO_X86 "Bundled build without the X86 code generator (only --target aarch64): the phone binary (arm64/build.sh)" OFF)
+ set(BB_RECOMP_VERSION "1.3.0" CACHE STRING "tool version written to libbbaot.json")
++# (Sekiro port patch 0026) the default place of the x87 helper sources is compiled in as text; a program that always gets --data (the phone's) never reads it, so a
++# package for others can carry a text without the builder's own folders. Empty: the real folder, as before.
++set(BB_RECOMP_HELPERS_TEXT "" CACHE STRING "text compiled in as the default helpers folder (default: this tree's helpers folder)")
+ # Windows (experimental, cross-compiled on Linux with llvm-mingw): -DBB_RECOMP_TOOLCHAIN_FILE=windows/toolchain-mingw-x86_64.cmake
+ # -DBB_MINGW_ROOT=<llvm-mingw dir>; LLVM_DIR and the deps prefix then name builds for mingw (windows/build.sh).
+ set(BB_RECOMP_TOOLCHAIN_FILE "" CACHE FILEPATH "CMake toolchain file for a cross build (Windows: windows/toolchain-mingw-x86_64.cmake)")
+@@ -126,7 +129,7 @@
+     -DTUNE_CPU=none -DTUNE_ARCH=${BB_RECOMP_MARCH} -DOVERRIDE_VERSION=FEX-2609.1 -DOVERRIDE_HASH=9fbdc00bd6401aff3b32d79e78ff98b8a13e4dcf
+     -DCMAKE_PROJECT_FEX_INCLUDE=${CMAKE_CURRENT_LIST_DIR}/fex_project.cmake
+     -DBB_RECOMP_DIR=${CMAKE_CURRENT_LIST_DIR}
+-    -DBB_RECOMP_NO_X86=${BB_RECOMP_NO_X86} -DBB_RECOMP_PLAYER=${BB_RECOMP_PLAYER} -DBB_RECOMP_BUNDLED=${BB_RECOMP_BUNDLED} -DBB_RECOMP_VERSION=${BB_RECOMP_VERSION}
++    -DBB_RECOMP_NO_X86=${BB_RECOMP_NO_X86} -DBB_RECOMP_PLAYER=${BB_RECOMP_PLAYER} -DBB_RECOMP_BUNDLED=${BB_RECOMP_BUNDLED} -DBB_RECOMP_VERSION=${BB_RECOMP_VERSION} "-DBB_RECOMP_HELPERS_TEXT=${BB_RECOMP_HELPERS_TEXT}"
+     "-DBB_RECOMP_LLVM_DIR=${BB_RECOMP_LLVM_DIR}" "-DBB_RECOMP_DEPS_PREFIX=${BB_RECOMP_DEPS_PREFIX}" "-DBB_RECOMP_LLD_INCLUDE=${BB_RECOMP_LLD_INCLUDE}" "-DBB_RECOMP_EARLY_LIBS_DIR=${BB_RECOMP_EARLY_LIBS_DIR}" "-DBB_RECOMP_SDL_PREFIX=${BB_RECOMP_SDL_PREFIX}" "-DBB_RECOMP_IMGUI_DIR=${BB_RECOMP_IMGUI_DIR}" "-DBB_RECOMP_MIMALLOC_DIR=${BB_RECOMP_MIMALLOC_DIR}"
+     -DBB_RECOMP_SANITIZE=${BB_RECOMP_SANITIZE} -DBB_RECOMP_LLVM=${BB_RECOMP_LLVM} -DBB_RECOMP_MARCH=${BB_RECOMP_MARCH} -DBB_RECOMP_NASM=${BB_RECOMP_NASM}
+   BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target ${BB_TARGETS} --parallel ${BB_RECOMP_JOBS}
+diff -u -r a/arm64/build.sh b/arm64/build.sh
+--- a/arm64/build.sh
++++ b/arm64/build.sh
+@@ -136,7 +136,7 @@
+ fi
+ 
+ mkdir -p out
+-run cmake -S . -B "$out" -G Ninja -DFEX_SOURCE_DIR="$fex" -DBB_RECOMP_BUNDLED=ON -DBB_RECOMP_VERSION="${BB_RECOMP_VERSION:-1.3.0}" \
++run cmake -S . -B "$out" -G Ninja -DFEX_SOURCE_DIR="$fex" -DBB_RECOMP_BUNDLED=ON -DBB_RECOMP_VERSION="${BB_RECOMP_VERSION:-1.3.0}" -DBB_RECOMP_HELPERS_TEXT="${BB_RECOMP_HELPERS_TEXT:-}" \
+     "${toolchain[@]}" "${earlyarg[@]}" -DBB_RECOMP_LLVM_DIR="$llvm/lib/cmake/llvm" -DBB_RECOMP_DEPS_PREFIX="$prefix" -DBB_RECOMP_MARCH="$march" \
+     -DBB_RECOMP_JOBS="$J" > "$out.cfg.log" 2>&1 || { tail -30 "$out.cfg.log"; exit 1; }
+ run cmake --build "$out" -j "$J"
+diff -u -r a/bbrecomp.cmake b/bbrecomp.cmake
+--- a/bbrecomp.cmake
++++ b/bbrecomp.cmake
+@@ -38,6 +38,10 @@
+ set(BBR_COMMON "${BBR}/elf_image.cpp" "${BBR}/fde_scan.cpp" "${BBR}/lifter.cpp" "${BBR}/jumptable.cpp" "${BBR}/eh_frame.cpp" "${BBR}/discover.cpp" "${BBR}/variants.cpp")
+ set(BBR_JIT "${BBR}/jit_host.cpp")
+ set(BBR_HELPERS "${BB_RECOMP_DIR}/helpers")
++set(BBR_HELPERS_TEXT "${BBR_HELPERS}")
++if(BB_RECOMP_HELPERS_TEXT)
++  set(BBR_HELPERS_TEXT "${BB_RECOMP_HELPERS_TEXT}")
++endif()
+ # The x87 helpers (plain C, one translation unit) are linked into every tool: the in-process JIT of the test tools calls them
+ # directly. The same file is compiled again for the target and linked into the generated .so (compile.cpp).
+ set_source_files_properties("${BBR_HELPERS}/bbr_x87_all.c" PROPERTIES LANGUAGE C COMPILE_OPTIONS "-O2;-fvisibility=hidden;-fno-stack-protector;-ffp-contract=off")
+@@ -91,7 +95,7 @@
+       set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_VISIBILITY_PRESET hidden)
+     endif()
+     target_sources(${t} PRIVATE ${BBR_LLVM_SRCS} "${BBR_HELPERS}/bbr_x87_all.c")
+-    target_compile_definitions(${t} PRIVATE BBR_HELPERS_DIR="${BBR_HELPERS}")
++    target_compile_definitions(${t} PRIVATE BBR_HELPERS_DIR="${BBR_HELPERS_TEXT}")
+     target_include_directories(${t} PRIVATE ${LLVM_INCLUDE_DIRS})
+     target_compile_definitions(${t} PRIVATE BB_RECOMP_LLVM=1 ${LLVM_DEFINITIONS})
+     if(TARGET LLVM)

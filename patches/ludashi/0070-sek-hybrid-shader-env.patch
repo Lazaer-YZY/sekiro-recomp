@@ -1,0 +1,50 @@
+Sekiro port, 2026-12-25: our hybrid shader build (DXVK 0049) for 0.2.3-test: DXVK_SEK_PIPE_LAZYLIB=1 and
+DXVK_SEK_PIPE_FILL=2 on Adreno 7xx/8xx only; a changed pipeline list resets its guard file (C:\sek\pipes_guard.txt).
+
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -87,6 +87,11 @@
+             if (line.isEmpty() || line.startsWith("#")) continue;
+             String[] t = line.split("\\s+", 2);   // sha256 path
+             File out = new File(dst, t[1]);
++            // patch 0070: a new pipeline list starts with a fresh guard (the guard counts starts that ended while the old list compiled)
++            if (t[1].equals("pipes.skp") && out.isFile() && !sha256(out).equals(t[0])) {
++                File guard = new File(dst, "pipes_guard.txt");
++                if (guard.isFile() && guard.delete()) SekLog.i("pipeline list changed: its guard file reset");
++            }
+             copyAsset(ASSETS + "/" + t[1], out);
+             String got = sha256(out);
+             if (!got.equals(t[0])) throw new Failure("The app's own file " + t[1] + " is damaged (reinstall the app).");
+@@ -376,7 +381,7 @@
+             mergeDxvkConfig(env, gpuDxvkOptions(adreno6));
+             mergeTuDebug(env, adreno6 ? Arrays.asList("noubwc", "syncdraw") : new ArrayList<>());
+         }
+-        applyPipelineList(c, env, stockDxvk);
++        applyPipelineList(c, env, stockDxvk, gpu);
+         c.setEnvVars(String.join(" ", env));
+         c.saveData();
+         SekLog.i("container " + c.id + " env: " + c.getEnvVars());
+@@ -388,15 +393,20 @@
+     /** The recorded pipeline list (assets/sek/pipes.skp: shader hashes and render states, no shader code), copied to C:\\sek with the
+      *  other pieces. DXVK (patch 0040) compiles it at the start and in loading screens, so that the first visit to a place does not
+      *  stutter; a DXVK without that patch does not read the variables. The guard file lets it leave the list out by itself after two
+-     *  starts that ended while it was compiling. SEK_PIPES=0: tests set (or leave out) the variables themselves. */
+-    void applyPipelineList(Container c, List<String> env, boolean stockDxvk) {
++     *  starts that ended while it was compiling. SEK_PIPES=0: tests set (or leave out) the variables themselves.
++     *  Patch 0070 (our hybrid, DXVK 0049; accepted for 0.2.3, 2026-12-25): on Adreno 7xx and 8xx the shader
++     *  libraries are built on first use and the rest in the background outside play, two at a time (LAZYLIB=1, FILL=2); not on 6xx
++     *  (no libraries there) nor on other GPUs. A DXVK without 0049 does not read them. */
++    void applyPipelineList(Container c, List<String> env, boolean stockDxvk, int gpu) {
+         if (env.contains("SEK_PIPES=0")) return;
+-        env.removeIf(e -> e.startsWith("DXVK_SEK_PIPE_PREBUILD=") || e.startsWith("DXVK_SEK_PIPE_GUARD="));
++        env.removeIf(e -> e.startsWith("DXVK_SEK_PIPE_PREBUILD=") || e.startsWith("DXVK_SEK_PIPE_GUARD=")
++            || e.startsWith("DXVK_SEK_PIPE_LAZYLIB=") || e.startsWith("DXVK_SEK_PIPE_FILL="));
+         boolean listed = false;   // by this app version, not a file an older one left behind
+         try { listed = (readAsset("manifest.txt") + "\n").contains(" pipes.skp\n"); } catch (IOException e) { SekLog.w("pipeline list: " + e); }
+         if (stockDxvk || !listed || !new File(driveC(c), "sek/pipes.skp").isFile()) return;
+         env.add("DXVK_SEK_PIPE_PREBUILD=C:\\sek\\pipes.skp");
+         env.add("DXVK_SEK_PIPE_GUARD=C:\\sek\\pipes_guard.txt");
++        if (gpu == 7 || gpu == 8) { env.add("DXVK_SEK_PIPE_LAZYLIB=1"); env.add("DXVK_SEK_PIPE_FILL=2"); }
+     }
+ 
+     /** The DXVK options this flow manages: set or removed at every launch by gpuDxvkOptions; other DXVK_CONFIG keys stay. */

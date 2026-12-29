@@ -1,0 +1,155 @@
+Sekiro port (0064, 2026-12-24): a recompile waiting for the game's end survives the app's close. we found it on the
+S10 with the 0.2.2 candidate: a rebuild asked for in the Menu (and stage 2 of the first build, which the launcher starts with the
+same pause at every launch) never ran after Quit Game, because GameWatch closes the app and SekGameService.onTaskRemoved killed
+the process with the waiting worker in it. Android restarted the service without an intent (START_NOT_STICKY): it stayed in the
+foreground with its wake lock and built nothing.
+- SekGameService.onTaskRemoved: no process kill while SekAotBuildService runs (its own foreground service holds the process; it
+  stops itself when done). The game's Wine processes still end as before.
+- SekAotBuildService: START_REDELIVER_INTENT for a started build, so a killed process resumes it from aot_build.ini; a start with
+  nothing to build stops itself instead of holding the foreground and the wake lock.
+- On the S10: a swipe with a build waiting left the game frozen, because the app had paused Wine (SIGSTOP) and a
+  stopped process never acts on SIGTERM. Now, with a recompile in the process, the swipe records this run's Wine processes (only
+  this app's uid is visible in /proc; each pid with its start time, so a reused pid or a game started again right after the
+  swipe is never touched; the recompiler, which the "wine or exe" list also matches, is left out), sends each SIGTERM and wakes
+  it, and SIGKILLs those still alive once the save folder has been quiet for 1 s and 2 s have passed, or after 5 s at most.
+  0.2.1 killed the stopped game at once, so no save is cut that 0.2.1 would have kept. Without a recompile the swipe is as before.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+index 49ccb13..dd841cb 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -91,7 +91,11 @@ public class SekAotBuildService extends Service {
+             wl = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sekiro:aotbuild");
+             wl.acquire(6 * 3600 * 1000L);
+         }
+-        if (intent == null || !ACTION_START.equals(intent.getAction()) || running) return START_NOT_STICKY;
++        if (intent == null || !ACTION_START.equals(intent.getAction()) || running) {
++            // 0064: a restart with nothing to do (no intent) must not stay in the foreground holding the wake lock
++            if (!running) { SekLog.i("AOT build: started with nothing to build: stopping"); stopSelf(startId); }
++            return START_NOT_STICKY;
++        }
+         final File exe = new File(intent.getStringExtra(EXTRA_EXE));
+         final String sha = intent.getStringExtra(EXTRA_SHA);
+         final File driveC = new File(intent.getStringExtra(EXTRA_DRIVE_C));
+@@ -104,7 +108,9 @@ public class SekAotBuildService extends Service {
+             finally { running = false; keepLib = false; child = null; stopSelf(); }
+         }, "SekAotBuild");
+         worker.start();
+-        return START_NOT_STICKY;
++        // 0064: if Android kills the process while the build waits or runs, the restart gets the same request (exe, hash,
++        // drive) and carries on from aot_build.ini; the worker's stopSelf() ends the redelivery once the build is done
++        return START_REDELIVER_INTENT;
+     }
+ 
+     @Override
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekGameService.java b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+index 0d4d980..9edbba3 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekGameService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+@@ -9,6 +9,7 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.os.Build;
+ import android.os.IBinder;
++import java.io.File;
+ 
+ /**
+  * Sekiro port (patch 0055, 2026-12-24): a foreground service while the game runs (XServerDisplayActivity starts it in onCreate
+@@ -71,13 +72,97 @@ public final class SekGameService extends Service {
+     /** Swiped away from the recent apps: end the game and the app, as before this service existed. */
+     @Override public void onTaskRemoved(Intent rootIntent) {
+         SekLog.i("game service: the app was swiped away: ending the game");
+-        try { com.winlator.cmod.core.ProcessHelper.terminateAllWineProcesses(); } catch (Throwable ignored) {}
++        // 0064: with a recompile in this process, the game's processes are ended one by one (endPausedWine): the "wine or exe"
++        // list also holds the recompiler (its command line names the exe), which must keep running
++        if (!SekAotBuildService.running) try { com.winlator.cmod.core.ProcessHelper.terminateAllWineProcesses(); } catch (Throwable ignored) {}
+         requested = false; users.set(0);
+         stopForeground(true);
+         stopSelf();
++        // 0064: a recompile waiting for the game's end (a rebuild asked for in the Menu, or stage 2 of the first build) or
++        // running lives in this process: keep it; its own foreground service and notification hold the process, and it
++        // stops itself when done. 2026-12-24: GameWatch's close after Quit Game killed a waiting rebuild for good.
++        if (SekAotBuildService.running) {
++            SekLog.i("game service: a recompile is waiting or running: the process stays for it");
++            endPausedWine(this);
++            return;
++        }
+         android.os.Process.killProcess(android.os.Process.myPid());
+     }
+ 
++    /** 0064 (S10): with this process kept for a recompile, Wine must still end after a swipe. The app paused it
++     *  (SIGSTOP) when it left the screen, and a stopped process never acts on the SIGTERM sent above. The processes of this run are
++     *  recorded now (/proc lists only this app's uid; each pid with its start time, so a reused pid or a game started again right
++     *  after the swipe is never touched), woken so the SIGTERM takes effect, and only those still alive are SIGKILLed: once the save
++     *  folder has been quiet for 1 s and at least 2 s have passed, or after 5 s at most. 0.2.1 killed the stopped game at once,
++     *  so this never cuts a save that 0.2.1 would have kept. */
++    static void endPausedWine(Context ctx) {
++        final java.util.Map<Integer, String> run = new java.util.HashMap<>();
++        for (String p : com.winlator.cmod.core.ProcessHelper.listRunningWineProcesses()) {
++            try {
++                int pid = Integer.parseInt(p);
++                if (pid == android.os.Process.myPid() || isRecompiler(pid)) continue;
++                String st = startTime(pid); if (st != null) run.put(pid, st);
++            } catch (Exception ignored) {}
++        }
++        if (run.isEmpty()) return;
++        for (int pid : run.keySet()) {   // SIGTERM, then wake: a stopped process acts on the pending SIGTERM only once resumed
++            com.winlator.cmod.core.ProcessHelper.terminateProcess(pid);
++            com.winlator.cmod.core.ProcessHelper.resumeProcess(pid);
++        }
++        String dc = SekSettings.get(ctx, SekAot.RUN_DRIVE_C, "");
++        final File saves = dc.isEmpty() ? null : new File(dc, "users/xuser/AppData/Roaming/Sekiro");
++        new Thread(() -> {
++            long t0 = System.currentTimeMillis(), last = savesState(saves), quietSince = t0;
++            while (System.currentTimeMillis() - t0 < 5000) {
++                try { Thread.sleep(250); } catch (InterruptedException e) { break; }
++                if (alive(run).isEmpty()) { SekLog.i("game service: Wine ended after the swipe in " + (System.currentTimeMillis() - t0) + " ms"); return; }
++                long now = savesState(saves);
++                if (now != last) { last = now; quietSince = System.currentTimeMillis(); }
++                else if (System.currentTimeMillis() - t0 >= 2000 && System.currentTimeMillis() - quietSince >= 1000) break;
++            }
++            java.util.List<Integer> left = alive(run);
++            for (int pid : left) com.winlator.cmod.core.ProcessHelper.killProcess(pid);
++            if (!left.isEmpty()) SekLog.i("game service: " + left.size() + " Wine process(es) of this run still there "
++                + (System.currentTimeMillis() - t0) + " ms after the swipe (saves quiet or 5 s): killed");
++        }, "SekSwipeEnd").start();
++    }
++
++    /** The recompiler (SekAotBuild.command: "<tool> --exe <path> --data ..."), which the "wine or exe" list also matches. */
++    static boolean isRecompiler(int pid) {
++        try {
++            String c = new String(java.nio.file.Files.readAllBytes(new File("/proc/" + pid + "/cmdline").toPath())).replace('\0', ' ');
++            return c.contains(" --exe ") || c.contains("libsekrecomp");
++        } catch (Exception e) { return false; }
++    }
++
++    /** /proc/<pid>/stat field 22 (start time in ticks since boot), or null when the process is gone. */
++    static String startTime(int pid) {
++        try {
++            String st = new String(java.nio.file.Files.readAllBytes(new File("/proc/" + pid + "/stat").toPath()));
++            String[] f = st.substring(st.lastIndexOf(')') + 2).split(" ");
++            return f[19];   // field 22 counted from the state field (3)
++        } catch (Exception e) { return null; }
++    }
++
++    static java.util.List<Integer> alive(java.util.Map<Integer, String> run) {
++        java.util.List<Integer> l = new java.util.ArrayList<>();
++        for (java.util.Map.Entry<Integer, String> e : run.entrySet()) if (e.getValue().equals(startTime(e.getKey()))) l.add(e.getKey());
++        return l;
++    }
++
++    /** The save folder's fingerprint (two levels: names, sizes, change times), as GameWatch's. */
++    static long savesState(File dir) {
++        if (dir == null) return 0;
++        long h = 17; File[] l = dir.listFiles();
++        if (l == null) return 0;
++        for (File f : l) {
++            h = h * 31 + f.getName().hashCode();
++            if (f.isDirectory()) { File[] k = f.listFiles(); if (k != null) for (File g : k) h = h * 31 + g.getName().hashCode() * 7 + g.length() * 13 + g.lastModified(); }
++            else h = h * 31 + f.length() * 13 + f.lastModified();
++        }
++        return h;
++    }
++
+     private Notification notification() {
+         Intent open = new Intent(this, com.winlator.cmod.XServerDisplayActivity.class)
+             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);

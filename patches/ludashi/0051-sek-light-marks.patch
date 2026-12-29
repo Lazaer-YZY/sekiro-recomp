@@ -1,0 +1,42 @@
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+index 03564aa..1a627b9 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -355,6 +355,7 @@ public final class SekSetup {
+         }
+         int gpu = adrenoClass();
+         applyGpuDriver(c, gpu);
++        applyLightMarks(env);
+         if (!env.contains("SEK_DXVK_AUTO=0")) {   // SEK_DXVK_AUTO=0: tests set DXVK_CONFIG and TU_DEBUG themselves
+             boolean adreno6 = gpu == 6;
+             mergeDxvkConfig(env, gpuDxvkOptions(adreno6));
+@@ -371,11 +372,29 @@ public final class SekSetup {
+     /** The DXVK options this flow manages: set or removed at every launch by gpuDxvkOptions; other DXVK_CONFIG keys stay. */
+     static final String[] DXVK_KEYS = { "dxvk.enableGraphicsPipelineLibrary" };
+ 
++    private String gpuName = "";   // as adrenoClass() read it
++
++    /** The stencil marks of the game's light volumes, DXVK patch 0042: left out where another volume paints over them anyway, 4 to 7 ms
++     *  of GPU time a frame on the Adreno 640 (our notes). By itself only on the GPU it was tested on. Settings key
++     *  gpu.light_marks: "auto" (default), "skip" (any GPU) or "draw" (as the game does). A DXVK without the patch does not read the
++     *  variable. SEK_DXVK_AUTO=0: tests set it themselves. */
++    void applyLightMarks(List<String> env) {
++        if (env.contains("SEK_DXVK_AUTO=0")) return;
++        env.removeIf(e -> e.startsWith("DXVK_SEK_LIGHT_MARKS="));
++        String pick = SekSettings.get(ctx, "gpu.light_marks", "auto");
++        boolean skip = "skip".equals(pick) || (!"draw".equals(pick) && lightMarksTested(gpuName));
++        if (skip) env.add("DXVK_SEK_LIGHT_MARKS=0");
++        SekLog.i("light volumes' stencil marks: " + (skip ? "left out" : "drawn") + " (gpu.light_marks " + pick + ")");
++    }
++
++    static boolean lightMarksTested(String gpu) { return gpu.matches(".*Adreno \\(TM\\) 640(\\D.*)?"); }
++
+     /** The Adreno generation by the GPU's name: 6, 7, 8, or 0 (not an Adreno). Logged with the rules it brings. */
+     int adrenoClass() {
+         String r = null;
+         try { r = com.winlator.cmod.core.GPUInformation.getRenderer(null, ctx); } catch (Throwable t) { SekLog.w("GPU name: " + t); }
+         if (r == null) r = "";
++        gpuName = r;
+         java.util.regex.Matcher m = java.util.regex.Pattern.compile("Adreno \\(TM\\) ([678])\\d\\d").matcher(r);
+         int g = m.find() ? m.group(1).charAt(0) - '0' : 0;
+         SekLog.i("GPU \"" + r + "\": " + (g == 6 ? "Adreno 6xx rule (GPL off, TU_DEBUG noubwc,syncdraw)"

@@ -1,0 +1,171 @@
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAot.java b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+new file mode 100644
+index 0000000..9f019d5
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+@@ -0,0 +1,114 @@
++package com.sekirorecomp.app;
++
++import android.content.Context;
++
++import java.io.File;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++/**
++ * Sekiro port: the AOT library's state and the way to (re)build it on the phone (our notes §11).
++ * The Menu reads {@link #statusFile} and calls {@link #requestBuild}; the build itself runs in a foreground
++ * service (SekAotBuildService, once the on-phone recompiler is in the APK).
++ *
++ * files/sek/aot_build.ini (key=value, written atomically):
++ *   state=built|building|none|stale|failed   built: a library for this exe; building: the build runs; none: no library (JIT);
++ *                                            stale: a library for another exe (changed functions run on the JIT); failed: last build failed
++ *   percent=0..100     while building
++ *   stage=<text>       while building (the tool's stage, in words)
++ *   exe_sha256=<hex>   the exe the state is about
++ *   lib=<C:\sek\libsekaot.so or empty>
++ *   source=phone|pc|none   where the library came from
++ *   error=<text>       for failed (or why a build cannot start)
++ *   tool=<version>     the recompiler that built the library on this phone ("compiler/tool sha/data hash"); empty for a PC library
++ *   tool_apk=<version> the recompiler this APK carries; the Menu offers "Rebuild (faster version available)" when
++ *                      source=phone and tool differs from tool_apk (both set). No forced rebuild.
++ */
++public final class SekAot {
++    private SekAot() {}
++
++    public static File statusFile(Context ctx) { return new File(SekPaths.dataDir(ctx), "aot_build.ini"); }
++
++    /** True when this APK can build the library on the phone (the recompiler is bundled). */
++    public static boolean canBuild(Context ctx) {
++        try {
++            String[] a = ctx.getAssets().list("aot");
++            return a != null && a.length > 0;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    /**
++     * Starts (or restarts, with rebuild = true) the on-phone build from the foreground UI. Returns null when it started, else
++     * the reason for the player (and the reason is also written as error= in the status file).
++     */
++    public static String requestBuild(Context ctx, boolean rebuild) {
++        if (!canBuild(ctx)) {
++            String why = "This build of the app cannot recompile the game on the phone yet (the recompiler is not included).";
++            Map<String, String> s = read(ctx);
++            s.put("error", why);
++            write(ctx, s);
++            SekLog.w("AOT build requested (rebuild=" + rebuild + "): " + why);
++            return why;
++        }
++        // SekAotBuildService.start(ctx, rebuild): arrives with our tool.
++        return "The phone build is not wired up yet.";
++    }
++
++    public static Map<String, String> read(Context ctx) {
++        Map<String, String> m = new LinkedHashMap<>();
++        try {
++            File f = statusFile(ctx);
++            if (f.isFile())
++                for (String line : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).split("\n")) {
++                    int e = line.indexOf('=');
++                    if (e > 0) m.put(line.substring(0, e).trim(), line.substring(e + 1).trim());
++                }
++        } catch (Exception ignored) {
++        }
++        return m;
++    }
++
++    public static void write(Context ctx, Map<String, String> m) {
++        StringBuilder b = new StringBuilder();
++        for (Map.Entry<String, String> e : m.entrySet()) b.append(e.getKey()).append('=').append(e.getValue() == null ? "" : e.getValue().replace('\n', ' ')).append('\n');
++        try { SekSetup.writeText(statusFile(ctx), b.toString()); } catch (Exception e) { SekLog.e("aot_build.ini not written", e); }
++    }
++
++    /** Called by SekSetup at every start: the state for this exe and library (no build running). */
++    /** This APK's recompiler version from assets aot/data/VERSION ("compiler/tool sha/data hash", short), or "" without one. */
++    public static String apkTool(Context ctx) {
++        String compiler = "", tool = "", data = "";
++        try (java.io.InputStream in = ctx.getAssets().open("aot/data/VERSION")) {
++            for (String l : new String(SekSetup.readFully(in), StandardCharsets.UTF_8).split("\n")) {
++                String[] w = l.trim().split("\\s+");
++                if (w.length >= 2 && w[0].equals("compiler")) compiler = w[1];
++                if (w.length >= 2 && w[0].equals("data")) data = w[1].substring(0, Math.min(8, w[1].length()));
++                if (w.length >= 4 && w[0].equals("tool") && w[2].equals("sha256")) tool = w[3].substring(0, Math.min(8, w[3].length()));
++            }
++        } catch (Exception e) {
++            return "";
++        }
++        return compiler + "/" + tool + "/" + data;
++    }
++
++    static void noteStart(Context ctx, String exeSha, String lib, String source, String libExeSha) {
++        Map<String, String> m = read(ctx);
++        m.put("tool_apk", apkTool(ctx));
++        if ("building".equals(m.get("state"))) return;   // the service owns the file while it runs
++        // a library this phone built stays "phone" (with its tool) while it is the one in use
++        if (lib != null && "phone".equals(m.get("source")) && lib.equals(m.get("lib"))) source = "phone";
++        else m.remove("tool");
++        m.put("state", lib == null ? "none" : (libExeSha != null && !libExeSha.equals(exeSha) ? "stale" : "built"));
++        m.put("percent", lib == null ? "0" : "100");
++        m.put("stage", "");
++        m.put("exe_sha256", exeSha == null ? "" : exeSha);
++        m.put("lib", lib == null ? "" : lib);
++        m.put("source", lib == null ? "none" : source);
++        if (!"failed".equals(m.get("state"))) m.remove("error");
++        write(ctx, m);
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index 165a76a..6fec496 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -311,6 +311,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+             JSONObject rep = s.analyse(exe, new File(SekSetup.launchDir(c), exe.getName()));
+             List<String> mods = s.buildLaunchDir(c, exe, rep);
+             String aot = s.importAot(c, exe.getParentFile());
++            SekAot.noteStart(this, rep.optString("sha256"), aot, "pc", null);   // the Menu's "Recompiled code" row (files/sek/aot_build.ini)
+             s.applyEnv(c, aot, mods);
+             s.firstGraphicsConfig(c, 1280, 720);
+             File desktop = s.writeShortcut(c, exe);
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekStatus.java b/app/src/main/java/com/sekirorecomp/app/SekStatus.java
+index c2b5661..fad5c09 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekStatus.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekStatus.java
+@@ -15,7 +15,8 @@ import java.util.Map;
+  * - files/sek/exe_analysis.ini (our format, key=value): build=, sha256=, wrapped=0|1, feature.<name>=found|missing,
+  *   aot_lib=, mods= (comma list). A feature is "found" only when every pattern it needs matched exactly once; a missing one
+  *   switches off only that feature (the Menu greys its row: "Not found in this game build").
+- * - files/sek/status.json: build, sha256, wrapped, features[] {name, ok, note}, patterns[] (per pattern), mods[], aot.
++ * - files/sek/status.json: build, sha256, wrapped, features[] {name, ok, note}, patterns[] (per pattern), mods[], aot,
++ *   dxvk (bundled build name), ui_assist, dxvk_switches[].
+  * Feature names are the steam_stub.ini keys they gate (patterns.txt, second column).
+  */
+ public final class SekStatus {
+@@ -57,6 +58,24 @@ public final class SekStatus {
+             s.put("features", fa);
+             s.put("mods", new JSONArray(mods));
+             s.put("aot", aot == null ? JSONObject.NULL : aot);
++            // The bundled DXVK and the DXVK_SEK_* switches compiled into it (assets/sek/dxvk_build.txt, tools/android/sek_app_assets.sh):
++            // the Menu uses scene_ui only when ui_assist is true.
++            String name = "", sw = "";
++            boolean assist = false;
++            try (java.io.InputStream in = ctx.getAssets().open("sek/dxvk_build.txt")) {
++                for (String line : new String(SekSetup.readFully(in), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
++                    line = line.trim();
++                    if (line.startsWith("name=")) name = line.substring(5);
++                    else if (line.startsWith("switches=")) sw = line.substring(9);
++                    else if (line.equals("ui_assist=1")) assist = true;
++                }
++            } catch (Exception ignored) {
++            }
++            s.put("dxvk", name);
++            s.put("ui_assist", assist);
++            JSONArray sws = new JSONArray();
++            for (String x : sw.split(" ")) if (!x.isEmpty()) sws.put(x);
++            s.put("dxvk_switches", sws);
+             SekSetup.writeText(file(ctx), s.toString(1));
+ 
+             StringBuilder b = new StringBuilder();

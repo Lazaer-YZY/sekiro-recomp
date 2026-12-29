@@ -1,0 +1,59 @@
+name: Report a problem
+description: A crash, a freeze, wrong graphics, low speed, controls or anything else that goes wrong. "It works on my phone" is welcome too.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting! Please look at the [known issues](https://github.com/Lazaer-YZY/sekiro-recomp/blob/main/docs/KNOWN_ISSUES.md) first.
+        **The report file helps most:** in the game, Menu > Advanced > **Save report** (or "Save report" on the error screen). It writes a text file to the `reports` folder in your game folder. Nothing is sent by itself.
+        **Never attach game files or your `sekiro.exe`.**
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: What you did, what you saw, what you expected. Where in the game? Every time, or only sometimes?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report file, pictures or a short video
+      description: Drag the sek_report_....txt file here. For graphics problems a screenshot or a photo of the screen says more than words.
+  - type: input
+    id: version
+    attributes:
+      label: Version of the app
+      description: The line under "== app" in the report file, or the file name of the APK you installed.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Phone or handheld, its chip, memory and Android version
+      placeholder: e.g. POCO F6, Snapdragon 8s Gen 3, 12 GB, Android 15
+    validations:
+      required: true
+  - type: dropdown
+    id: when
+    attributes:
+      label: When does it happen?
+      options:
+        - Before the game starts (install, choosing the exe, download, rebuilding the code)
+        - At the start or in the title menu
+        - While a save or an area loads
+        - While playing
+        - After quitting, or outside the game
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Preset, and what you changed in the Menu
+      placeholder: e.g. Auto (Medium), frame rate 30
+  - type: checkboxes
+    id: own
+    attributes:
+      label: Your game
+      options:
+        - label: I use my own copy of the PC game (Steam, version 1.06), without mods. If not, I said what is different above.
+          required: true

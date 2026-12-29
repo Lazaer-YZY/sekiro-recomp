@@ -1,0 +1,65 @@
+Sekiro port, 2026-12-24: the launcher lays the Menu's loading picture (com.sekirorecomp.menu.LoadingCover) over its own
+start steps, so from the tap on the icon to the game's first picture the start looks like one (cold Thor start: 0-8 s before the
+game activity). Opt-in until a Thor check passes: files/sek/loading_cover. Steps in plain words (LoadingCover.plainStep). The
+cover goes as soon as the launcher needs the player: a button, an error or any page without progress. Drop: this patch.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index 136cf92..ec78f4c 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -64,6 +64,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+     ProgressBar bar;
+     LinearLayout buttons;
+     boolean busy;
++    View cover;          // Sekiro port (0058): the Menu's loading picture over the start steps (opt-in: files/sek/loading_cover)
++    TextView coverStep;
+ 
+     @Override
+     protected void onCreate(Bundle b) {
+@@ -110,6 +112,30 @@ public class SekLauncherActivity extends AppCompatActivity {
+         sv.addView(root);
+         setContentView(sv);
+         immersive();
++        // 0058: from the tap on the icon, the same picture as the game activity's loading cover, so the start looks like one;
++        // dropped as soon as this screen needs the player (a button, an error, a page without progress)
++        try {
++            if (com.sekirorecomp.menu.LoadingCover.enabled(this, null)) {
++                cover = com.sekirorecomp.menu.LoadingCover.launcherCover(this);
++                coverStep = (TextView) cover.findViewWithTag("step");
++                addContentView(cover, new android.widget.FrameLayout.LayoutParams(-1, -1));
++                SekLog.i("loading cover over the start steps");
++            }
++        } catch (Throwable t) { cover = null; SekLog.i("loading cover not shown: " + t); }
++    }
++
++    /** 0058: the start steps on the cover; anything else (buttons, errors, plain pages) takes the cover away. */
++    void coverShow(String s, String more, boolean progress) {
++        if (cover == null) return;
++        if (progress && (more == null || more.isEmpty())) { coverStep.setText(com.sekirorecomp.menu.LoadingCover.plainStep(s)); return; }
++        dropCover();
++    }
++
++    void dropCover() {
++        if (cover == null) return;
++        android.view.ViewGroup p = (android.view.ViewGroup) cover.getParent();
++        if (p != null) p.removeView(cover);
++        cover = null;
+     }
+ 
+     /** Full screen like the game (common skill 03): bars hidden, swipe shows them for a moment; again on focus and after dialogs. */
+@@ -141,6 +167,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+ 
+     void show(String s, String more, boolean progress) {
+         ui.post(() -> {
++            coverShow(s, more, progress);   // 0058
+             status.setText(s);
+             detail.setText(more == null ? "" : more);
+             bar.setVisibility(progress ? View.VISIBLE : View.GONE);
+@@ -150,6 +177,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+ 
+     void button(String label, View.OnClickListener l) {
+         ui.post(() -> {
++            dropCover();   // 0058: the player is needed
+             Button bt = new Button(this);
+             bt.setText(label);
+             bt.setAllCaps(false);

@@ -1,0 +1,983 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 779594b..91bf4b9 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -133,6 +133,7 @@
+             </intent-filter>
+         </activity>
+         <service android:name="com.sekirorecomp.app.SekSetupService" android:foregroundServiceType="dataSync" android:exported="false" />
++        <service android:name="com.sekirorecomp.app.SekAotBuildService" android:foregroundServiceType="dataSync" android:exported="false" />
+ 
+         <activity android:name="com.winlator.cmod.BigPictureActivity" android:theme="@style/Theme.AppCompat" android:exported="false" />
+ 
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAot.java b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+index 9f019d5..0802535 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAot.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+@@ -25,22 +25,45 @@ import java.util.Map;
+  *   tool=<version>     the recompiler that built the library on this phone ("compiler/tool sha/data hash"); empty for a PC library
+  *   tool_apk=<version> the recompiler this APK carries; the Menu offers "Rebuild (faster version available)" when
+  *                      source=phone and tool differs from tool_apk (both set). No forced rebuild.
++ *   needs_rebuild=1    the runtime refused the library on the last run (its line ends in ": not used": ABI, flags, base...),
++ *                      so the game ran on the JIT: the Menu says "Rebuild needed". reason=<the runtime's line>
+  */
+ public final class SekAot {
+     private SekAot() {}
+ 
+     public static File statusFile(Context ctx) { return new File(SekPaths.dataDir(ctx), "aot_build.ini"); }
+ 
+-    /** True when this APK can build the library on the phone (the recompiler is bundled). */
++    /** Settings keys SekLauncherActivity writes after each setup: what a build needs (the runnable exe, its hash, drive_c). */
++    static final String RUN_EXE = "aot.runExe", RUN_SHA = "aot.exeSha", RUN_DRIVE_C = "aot.driveC";
++
++    /** True when this APK can build the library on the phone (the recompiler and its data are bundled). */
+     public static boolean canBuild(Context ctx) {
+         try {
+-            String[] a = ctx.getAssets().list("aot");
+-            return a != null && a.length > 0;
++            String[] a = ctx.getAssets().list("aot/data");
++            return a != null && a.length > 0 && SekAotBuildService.present(ctx);
+         } catch (Exception e) {
+             return false;
+         }
+     }
+ 
++    /** Two-stage build (hot units first, then the rest in the background): settings key aot.twoStage, "0" = off. On by default
++     *  since 2026-12-14: the stage-1 library boots and plays on the Thor (0 traps, 46.3 fps vs the JIT's 43.5). */
++    static boolean twoStage(Context ctx) { return !"0".equals(SekSettings.get(ctx, "aot.twoStage", "1")); }
++
++    /** Stage 1's library is installed for this exe and stage 2 has not finished. */
++    static boolean stage2Left(Context ctx, String exeSha) {
++        Map<String, String> m = read(ctx);
++        return "built".equals(m.get("state")) && "1".equals(m.get("build_stage")) && exeSha.equals(m.get("exe_sha256"));
++    }
++
++    /** True when the library for this exe still has to be built on the phone (a PC-built library also counts as present). */
++    static boolean needsBuild(Context ctx, String exeSha, File driveC) {
++        Map<String, String> m = read(ctx);
++        boolean lib = new File(driveC, "sek/libsekaot.so").isFile();
++        if (lib && "pc".equals(m.get("source"))) return false;
++        return !(lib && "built".equals(m.get("state")) && exeSha.equals(m.get("exe_sha256")));
++    }
++
+     /**
+      * Starts (or restarts, with rebuild = true) the on-phone build from the foreground UI. Returns null when it started, else
+      * the reason for the player (and the reason is also written as error= in the status file).
+@@ -54,8 +77,13 @@ public final class SekAot {
+             SekLog.w("AOT build requested (rebuild=" + rebuild + "): " + why);
+             return why;
+         }
+-        // SekAotBuildService.start(ctx, rebuild): arrives with our tool.
+-        return "The phone build is not wired up yet.";
++        if (SekAotBuildService.isRunning()) return "The build is already running.";
++        String exe = SekSettings.get(ctx, RUN_EXE, ""), sha = SekSettings.get(ctx, RUN_SHA, ""), dc = SekSettings.get(ctx, RUN_DRIVE_C, "");
++        if (exe.isEmpty() || sha.isEmpty() || dc.isEmpty()) return "Start the game once first, so the app knows the exe.";
++        if (rebuild) SekAotBuildService.deleteTree(new File(new File(SekPaths.dataDir(ctx), "aot-build"), sha));
++        SekLog.i("AOT build requested (rebuild=" + rebuild + ")");
++        SekAotBuildService.start(ctx, new File(exe), sha, new File(dc));
++        return null;
+     }
+ 
+     public static Map<String, String> read(Context ctx) {
+@@ -95,14 +123,68 @@ public final class SekAot {
+         return compiler + "/" + tool + "/" + data;
+     }
+ 
++    /** The runtime's load lines of the last run (SEK_AOT_STATUS=C:\sek\aot_status.txt): a line ending in
++     *  ": not used" means the library was refused (needs_rebuild=1), a "units at" line that it was used. The file is deleted
++     *  afterwards: the runtime appends per process. */
++    static void noteRuntime(Context ctx, File driveC) {
++        File f = new File(driveC, "sek/aot_status.txt");
++        if (!f.isFile()) return;
++        String refused = null;
++        boolean used = false;
++        try {
++            for (String l : new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).split("\n")) {
++                if (l.contains(": not used")) refused = l.trim();
++                if (l.contains(" units at ")) used = true;
++            }
++        } catch (Exception e) {
++            return;
++        }
++        f.delete();
++        Map<String, String> m = read(ctx);
++        if ("building".equals(m.get("state"))) return;
++        if (refused != null) { m.put("needs_rebuild", "1"); m.put("reason", refused); SekLog.w("AOT: the last run refused the library: " + refused); }
++        else if (used) { m.remove("needs_rebuild"); m.remove("reason"); }
++        write(ctx, m);
++    }
++
++    /** After a build finished in the launcher (setup ran before the library existed, with no AOT variables): the game is to
++     *  start on the library, with the runtime's status file. Replaces SEK_AOT_LIB and SEK_AOT_STATUS in the container env. */
++    static void setLibEnv(com.winlator.cmod.container.Container c, String lib) {
++        java.util.List<String> env = new java.util.ArrayList<>();
++        for (String e : c.getEnvVars().split(" ")) if (!e.isEmpty() && !e.startsWith("SEK_AOT_LIB=") && !e.startsWith("SEK_AOT_STATUS=")) env.add(e);
++        env.add("SEK_AOT_LIB=" + lib);
++        env.add("SEK_AOT_STATUS=C:\\sek\\aot_status.txt");
++        c.setEnvVars(String.join(" ", env));
++        c.saveData();
++        SekLog.i("AOT: the new library goes into this start: SEK_AOT_LIB=" + lib);
++    }
++
++    /** The compiler part of a tool string ("1-sek19b/d29d12cc/ea3b4009" -> "1-sek19b"). */
++    static String compilerOf(String tool) { if (tool == null) return ""; int i = tool.indexOf('/'); return i < 0 ? tool : tool.substring(0, i); }
++
+     static void noteStart(Context ctx, String exeSha, String lib, String source, String libExeSha) {
+         Map<String, String> m = read(ctx);
+         m.put("tool_apk", apkTool(ctx));
+         if ("building".equals(m.get("state"))) return;   // the service owns the file while it runs
+         // a library this phone built stays "phone" (with its tool) while it is the one in use
+-        if (lib != null && "phone".equals(m.get("source")) && lib.equals(m.get("lib"))) source = "phone";
+-        else m.remove("tool");
+-        m.put("state", lib == null ? "none" : (libExeSha != null && !libExeSha.equals(exeSha) ? "stale" : "built"));
++        boolean phoneLib = lib != null && "phone".equals(m.get("source")) && lib.equals(m.get("lib"));
++        if (phoneLib) {
++            source = "phone";
++            // which exe it was built for: kept in lib_exe_sha256 (exe_sha256 follows the exe being run)
++            String built = m.containsKey("lib_exe_sha256") ? m.get("lib_exe_sha256") : m.get("exe_sha256");
++            if (libExeSha == null && built != null && !built.isEmpty()) libExeSha = built;
++            if (libExeSha != null) m.put("lib_exe_sha256", libExeSha);
++            // built by another recompiler (an older or newer APK): still loads (the runtime checks every function), but the Menu
++            // shows "Rebuild needed"; a refusal by the runtime (noteRuntime) sets the same flag with its own reason
++            String libCompiler = compilerOf(m.get("tool")), apkCompiler = compilerOf(apkTool(ctx));
++            if (!libCompiler.isEmpty() && !apkCompiler.isEmpty() && !libCompiler.equals(apkCompiler) && !m.containsKey("needs_rebuild")) {
++                m.put("needs_rebuild", "1");
++                m.put("reason", "built by recompiler " + libCompiler + ", this app has " + apkCompiler);
++            }
++        } else { m.remove("tool"); m.remove("lib_exe_sha256"); }
++        boolean stale = libExeSha != null && exeSha != null && !libExeSha.equals(exeSha);
++        if (stale) SekLog.w("AOT: the library was built for exe " + libExeSha.substring(0, Math.min(16, libExeSha.length())) + ": stale for this exe");
++        m.put("state", lib == null ? "none" : (stale ? "stale" : "built"));
+         m.put("percent", lib == null ? "0" : "100");
+         m.put("stage", "");
+         m.put("exe_sha256", exeSha == null ? "" : exeSha);
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+new file mode 100644
+index 0000000..227b481
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+@@ -0,0 +1,217 @@
++package com.sekirorecomp.app;
++
++import java.io.File;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Locale;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * Sekiro port: the plain parts of the on-phone AOT build (no Android classes; `java SekAotBuild.java` runs its self-test on
++ * the PC). The contract with our tool (libsekrecomp.so): our notes §11.
++ */
++public final class SekAotBuild {
++    private SekAotBuild() {}
++
++    /** Stages in order and their share of the bar (the compile is ~95 % of the time). */
++    static final String[] STAGES = { "prepare", "scan", "discover", "lift", "compile", "link" };
++    static final double[] WEIGHTS = { 0.5, 1, 1.5, 1.5, 95, 0.5 };
++    static final int MAX_JOBS = 4;
++    /** Peak model when data/build.txt has no "mem" line: GB base + GB per job. */
++    static final double MEM_BASE_GB = 1.5, MEM_PER_JOB_GB = 1.0;
++    /** MemAvailable kept for the system and the app while the build runs. */
++    static final double MEM_MARGIN_GB = 1.0;
++    /** Storage for the work folder (shard objects) + the library; the tool's figure replaces this once measured. */
++    static final long STORAGE_NEED = 2L << 30, STORAGE_NEED_RESUME = 700L << 20;
++
++    // ---- the command line ----
++    static List<String> command(String tool, String exe, String data, String work, int jobs, double memCapGb, boolean cleanWork) {
++        return command(tool, exe, data, work, jobs, memCapGb, cleanWork, false);
++    }
++
++    /** onlyHot: stage 1 of the two-stage build (our contract, aot_on_phone.md "Hot units first"): only the hot list's
++     *  units; the library is complete and loadable, cold units go to the JIT. Stage 2 is the same command without it. */
++    static List<String> command(String tool, String exe, String data, String work, int jobs, double memCapGb, boolean cleanWork, boolean onlyHot) {
++        List<String> c = new ArrayList<>(Arrays.asList(tool, "--exe", exe, "--data", data, "--work", work, "--jobs", String.valueOf(jobs),
++                "--progress", "--resume", "--no-nice", "--host", "auto"));
++        if (onlyHot) c.add("--only-hot");
++        if (memCapGb > 0) c.addAll(Arrays.asList("--mem-cap", String.format(Locale.ROOT, "%.1f", memCapGb)));
++        if (cleanWork) c.add("--clean-work");
++        return c;
++    }
++
++    // ---- the plan: jobs from memory and cores ----
++    static final class Plan {
++        int jobs; double memCapGb; String refusal;
++        @Override public String toString() { return refusal != null ? "refused: " + refusal : "jobs " + jobs + ", mem cap " + memCapGb + " GB"; }
++    }
++
++    /** memModel = {base GB, GB per job} (data/build.txt "mem"), bigCores = cores that are not the little ones. */
++    static Plan plan(long memAvailableKb, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
++        Plan p = new Plan();
++        double base = memModel != null ? memModel[0] : MEM_BASE_GB, per = memModel != null ? memModel[1] : MEM_PER_JOB_GB;
++        double availGb = memAvailableKb / 1048576.0 - MEM_MARGIN_GB;
++        long need = resuming ? STORAGE_NEED_RESUME : STORAGE_NEED;
++        if (freeBytes < need) {
++            p.refusal = String.format(Locale.ROOT, "%d MB of free storage needed, %d MB free", need >> 20, freeBytes >> 20);
++            return p;
++        }
++        int byMem = (int) Math.floor((availGb - base) / per);
++        if (byMem < 1) {
++            p.refusal = String.format(Locale.ROOT, "%.1f GB of free memory needed, %.1f GB free (close other apps and try again)",
++                    base + per + MEM_MARGIN_GB, memAvailableKb / 1048576.0);
++            return p;
++        }
++        p.jobs = Math.max(1, Math.min(Math.min(MAX_JOBS, Math.max(1, bigCores)), byMem));
++        p.memCapGb = Math.floor(availGb * 10) / 10.0;
++        return p;
++    }
++
++    /** data/build.txt's "mem <base> <per job>" line, or null. */
++    /** The data package has a hot list (build.txt line "hot @data/..."): the tool can build in two stages. */
++    static boolean hasHot(File buildTxt) {
++        try {
++            for (String l : new String(java.nio.file.Files.readAllBytes(buildTxt.toPath()), java.nio.charset.StandardCharsets.UTF_8).split("\n"))
++                if (l.trim().startsWith("hot ")) return true;
++        } catch (Exception ignored) {
++        }
++        return false;
++    }
++
++    static double[] memModel(File buildTxt) {
++        try {
++            for (String line : new String(Files.readAllBytes(buildTxt.toPath()), StandardCharsets.UTF_8).split("\n")) {
++                String[] t = line.trim().split("\\s+");
++                if (t.length == 3 && t[0].equals("mem")) return new double[]{ Double.parseDouble(t[1]), Double.parseDouble(t[2]) };
++            }
++        } catch (Exception ignored) {
++        }
++        return null;
++    }
++
++    static long memAvailableKb(String meminfo) {
++        Matcher m = Pattern.compile("(?m)^MemAvailable:\\s+(\\d+)\\s+kB").matcher(meminfo);
++        return m.find() ? Long.parseLong(m.group(1)) : 0;
++    }
++
++    /** Cores whose max frequency is above the lowest one (the big and prime cores); all cores when they are equal, or
++     *  when even the slowest reaches 3.0 GHz (no little cores: Snapdragon 8 Elite 6 x 3.53 + 2 x 4.47 GHz). */
++    static int bigCores(long[] maxKhz) {
++        long min = Long.MAX_VALUE;
++        int n = 0;
++        for (long k : maxKhz) if (k > 0) min = Math.min(min, k);
++        if (min != Long.MAX_VALUE && min >= 3000000) return maxKhz.length;
++        for (long k : maxKhz) if (k > min) n++;
++        return n == 0 ? maxKhz.length : n;
++    }
++
++    static long[] maxFreqs(File cpuRoot) {
++        List<Long> l = new ArrayList<>();
++        for (int i = 0; i < 64; i++) {
++            File f = new File(cpuRoot, "cpu" + i + "/cpufreq/cpuinfo_max_freq");
++            if (!new File(cpuRoot, "cpu" + i).isDirectory()) break;
++            try { l.add(Long.parseLong(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim())); }
++            catch (Exception e) { l.add(0L); }
++        }
++        long[] a = new long[l.size()];
++        for (int i = 0; i < a.length; i++) a[i] = l.get(i);
++        return a;
++    }
++
++    // ---- the tool's lines ----
++    static final Pattern PROGRESS = Pattern.compile("^BBR-PROGRESS\\s+(\\S+)\\s+(\\d+)\\s+(\\d+)\\s*$");
++    static final Pattern DONE = Pattern.compile("^BBR-DONE\\s+(-?\\d+)\\s*$");
++    static final Pattern INFO = Pattern.compile("^BBR-INFO\\s+(.*)$");
++
++    static final class Progress { String stage; long done, total; }
++
++    static Progress parseProgress(String line) {
++        Matcher m = PROGRESS.matcher(line.trim());
++        if (!m.matches()) return null;
++        Progress p = new Progress(); p.stage = m.group(1); p.done = Long.parseLong(m.group(2)); p.total = Long.parseLong(m.group(3));
++        return p;
++    }
++
++    static String parseError(String line) { line = line.trim(); return line.startsWith("BBR-ERROR") ? line.substring(9).trim() : null; }
++
++    static Integer parseDone(String line) { Matcher m = DONE.matcher(line.trim()); return m.matches() ? Integer.valueOf(m.group(1)) : null; }
++
++    /** BBR-INFO key=value pairs as a long (e.g. peak_mb), or -1. */
++    static long infoValue(String line, String key) {
++        Matcher m = INFO.matcher(line.trim());
++        if (!m.matches()) return -1;
++        for (String kv : m.group(1).split("\\s+")) if (kv.startsWith(key + "=")) try { return Long.parseLong(kv.substring(key.length() + 1)); } catch (Exception ignored) {}
++        return -1;
++    }
++
++    /** The bar's fraction 0..1 for a progress line (earlier stages count as done). */
++    static double fraction(Progress p) {
++        double sum = 0, total = 0;
++        for (double w : WEIGHTS) total += w;
++        for (int i = 0; i < STAGES.length; i++) {
++            if (STAGES[i].equals(p.stage)) {
++                double part = p.total > 0 ? Math.min(1, (double) p.done / p.total) : 0;
++                return (sum + WEIGHTS[i] * part) / total;
++            }
++            sum += WEIGHTS[i];
++        }
++        return -1;   // a stage this app does not know: keep the bar where it is
++    }
++
++    static String stageWords(String stage) {
++        switch (stage) {
++            case "prepare": return "Reading the game";
++            case "scan": case "discover": return "Finding the game's code";
++            case "lift": return "Translating the game's code";
++            case "compile": return "Compiling for this phone";
++            case "link": return "Linking";
++            default: return stage;
++        }
++    }
++
++    /** Exit codes: 0 done; 130 / 143 stopped and 137 killed are resumable (the shards stay). */
++    static boolean resumable(int rc) { return rc == 130 || rc == 143 || rc == 137; }
++
++    static boolean isElf(File f) {
++        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
++            byte[] b = new byte[4];
++            return in.read(b) == 4 && b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F';
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    static String left(double seconds) {
++        if (seconds <= 0 || Double.isNaN(seconds)) return "";
++        long m = Math.max(1, Math.round(seconds / 60));
++        return "about " + m + " min left";
++    }
++
++    /** PC self-test: java SekAotBuild.java */
++    public static void main(String[] a) {
++        double[] mm = { 1.5, 1.0 };
++        check(plan(12L << 20, 20L << 30, 4, mm, false).jobs == 4, "Thor 12 GB free: 4 jobs");
++        check(plan((long) (4.2 * 1048576), 20L << 30, 4, mm, false).jobs == 1, "S10 4.2 GB free: 1 job");
++        check(plan((long) (5.6 * 1048576), 20L << 30, 4, mm, false).jobs == 3, "5.6 GB free: 3 jobs");
++        check(plan(2L << 20, 20L << 30, 4, mm, false).refusal != null, "2 GB free: refused");
++        check(plan(12L << 20, 1L << 30, 4, mm, false).refusal != null, "1 GB storage: refused");
++        check(plan(12L << 20, 1L << 30, 4, mm, true).refusal == null, "1 GB storage, resuming: ok");
++        Progress p = parseProgress("BBR-PROGRESS compile 256 512");
++        check(p != null && Math.abs(fraction(p) - (4.5 / 100 + 0.95 * 0.5)) < 1e-9, "compile half way");
++        check(parseDone("BBR-DONE 0") == 0 && parseDone("BBR-DONE x") == null, "done line");
++        check("out of memory".equals(parseError("BBR-ERROR out of memory")), "error line");
++        check(infoValue("BBR-INFO jobs=2 shards=512 peak_mb=4800", "peak_mb") == 4800, "info line");
++        check(memAvailableKb("MemTotal: 11 kB\nMemAvailable:    5242880 kB\n") == 5242880, "meminfo");
++        check(bigCores(new long[]{ 2016000, 2016000, 2016000, 2803200, 2803200, 2803200, 2803200, 3187200 }) == 5, "Thor big cores");
++        check(bigCores(new long[]{ 3532800, 3532800, 3532800, 3532800, 3532800, 3532800, 4473600, 4473600 }) == 8, "S25 (8 Elite) cores");
++        check(bigCores(new long[]{ 1785600, 1785600, 1785600, 1785600, 2419200, 2419200, 2419200, 2841600 }) == 4, "S10 big cores");
++        check(command("/t", "/e", "/d", "/w", 2, 4.5, false).contains("--mem-cap"), "command");
++        System.out.println("SekAotBuild self-test ok");
++    }
++
++    static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+new file mode 100644
+index 0000000..de1f601
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -0,0 +1,366 @@
++package com.sekirorecomp.app;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.content.res.AssetManager;
++import android.os.Build;
++import android.os.IBinder;
++import android.os.PowerManager;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.FileWriter;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.io.PrintWriter;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Sekiro port: builds the AOT library on the phone with our recompiler (libsekrecomp.so, jniLibs) from the player's own
++ * unwrapped exe (our notes §11). Foreground service + wake lock; state in files/sek/aot_build.ini (SekAot).
++ * Full speed before the first launch; "Play now" (the JIT) pauses it (the tool is stopped, its shards stay) until the game's
++ * Wine processes are gone, then it resumes by itself. Stopped (130/143) and killed (137, retried with one job fewer) runs resume.
++ * The library is installed to C:\sek\libsekaot.so by rename only after BBR-DONE 0 and an ELF check.
++ */
++public class SekAotBuildService extends Service {
++    static final String ACTION_START = "com.sekirorecomp.AOT_START", ACTION_PAUSE = "com.sekirorecomp.AOT_PAUSE",
++            ACTION_CANCEL = "com.sekirorecomp.AOT_CANCEL";
++    static final String EXTRA_EXE = "exe", EXTRA_SHA = "sha", EXTRA_DRIVE_C = "drive_c";
++    static final String CH = "sek_aot_build";
++    static final int ID = 4108;
++    static final String TOOL = "libsekrecomp.so";
++
++    static volatile boolean running, pauseForGame, cancel;
++    /** 0: one-stage build; 1: hot units (--only-hot); 2: the rest, in the background (stage 1's library already installed). */
++    static volatile int stage;
++    /** The tool's own word for the run that just ended ("BBR-INFO stage=hot|full ..."), null when it printed none. */
++    volatile String toolStage;
++    private static volatile Process child;
++    PowerManager.WakeLock wl;
++    Thread worker;
++
++    public static File toolFile(Context ctx) { return new File(ctx.getApplicationInfo().nativeLibraryDir, TOOL); }
++    public static boolean present(Context ctx) { return toolFile(ctx).isFile(); }
++    public static boolean isRunning() { return running; }
++
++    public static boolean inStage2() { return running && stage == 2; }
++
++    public static void start(Context ctx, File exe, String sha, File driveC) { start(ctx, exe, sha, driveC, false); }
++
++    /** pause: the game is about to start (stage 2 resumed at a launch): wait for it to end before running the tool. */
++    public static void start(Context ctx, File exe, String sha, File driveC, boolean pause) {
++        Intent i = new Intent(ctx, SekAotBuildService.class).setAction(ACTION_START)
++                .putExtra(EXTRA_EXE, exe.getPath()).putExtra(EXTRA_SHA, sha).putExtra(EXTRA_DRIVE_C, driveC.getPath()).putExtra("pause", pause);
++        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
++    }
++
++    /** "Play now" (the JIT): stop the tool now, resume when the game has ended. */
++    public static void pauseForGame(Context ctx) {
++        if (!running) return;
++        pauseForGame = true;
++        Process p = child;
++        if (p != null) p.destroy();
++        SekLog.i("AOT build: paused while the game runs");
++    }
++
++    public static void cancel(Context ctx) {
++        cancel = true;
++        Process p = child;
++        if (p != null) p.destroy();
++    }
++
++    @Override
++    public int onStartCommand(Intent intent, int flags, int startId) {
++        startForeground(ID, note(this, "Recompiling the game for this phone", -1, ""));
++        if (wl == null) {
++            wl = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sekiro:aotbuild");
++            wl.acquire(6 * 3600 * 1000L);
++        }
++        if (intent == null || !ACTION_START.equals(intent.getAction()) || running) return START_NOT_STICKY;
++        final File exe = new File(intent.getStringExtra(EXTRA_EXE));
++        final String sha = intent.getStringExtra(EXTRA_SHA);
++        final File driveC = new File(intent.getStringExtra(EXTRA_DRIVE_C));
++        running = true; cancel = false;
++        pauseForGame = intent.getBooleanExtra("pause", false) || gameRunning();   // the game runs or is starting: it starts when the game ends
++        if (pauseForGame) SekLog.i("AOT build: asked for while the game runs: it starts when the game ends");
++        worker = new Thread(() -> {
++            try { build(exe, sha, driveC); }
++            catch (Throwable t) { SekLog.e("AOT build", t); fail("The build stopped: " + t.getMessage()); }
++            finally { running = false; child = null; stopSelf(); }
++        }, "SekAotBuild");
++        worker.start();
++        return START_NOT_STICKY;
++    }
++
++    @Override
++    public void onDestroy() {
++        Process p = child;
++        if (p != null) p.destroy();
++        if (wl != null && wl.isHeld()) wl.release();
++        stopForeground(true);
++        super.onDestroy();
++    }
++
++    @Override public IBinder onBind(Intent i) { return null; }
++
++    // ---- the build ----
++    void build(File exe, String sha, File driveC) throws Exception {
++        File base = new File(SekPaths.dataDir(this), "aot-build"), work = new File(base, sha), data = installData();
++        base.mkdirs();
++        String[] others = base.list();
++        for (int i = 0; others != null && i < others.length; i++)   // work folders of other exes go (ours only, app-private)
++            if (!others[i].equals(sha) && !others[i].equals("build.log") && new File(base, others[i]).isDirectory()) deleteTree(new File(base, others[i]));
++        work.mkdirs();
++        File logFile = new File(base, "build.log");
++        if (logFile.length() > (2L << 20)) logFile.delete();
++        try (PrintWriter log = new PrintWriter(new FileWriter(logFile, true), true)) {
++            log.println("---- " + new java.util.Date() + " " + Build.MANUFACTURER + " " + Build.MODEL + ", exe " + sha);
++            int jobsCap = SekAotBuild.MAX_JOBS, attempts = 0;
++            File stage1Done = new File(work, ".stage1_installed");
++            stage = !(SekAot.twoStage(this) && SekAotBuild.hasHot(new File(data, "build.txt"))) ? 0 : stage1Done.isFile() ? 2 : 1;
++            log.println(stage == 0 ? "one-stage build" : "two-stage build, stage " + stage);
++            while (true) {
++                if (cancel) { state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return; }
++                if (pauseForGame) { waitForGameEnd(log); pauseForGame = false; }
++                boolean resuming = work.list() != null && work.list().length > 0;
++                SekAotBuild.Plan plan = SekAotBuild.plan(SekAotBuild.memAvailableKb(read(new File("/proc/meminfo"))), work.getUsableSpace(),
++                        SekAotBuild.bigCores(SekAotBuild.maxFreqs(new File("/sys/devices/system/cpu"))),
++                        SekAotBuild.memModel(new File(data, "build.txt")), resuming);
++                plan.jobs = Math.min(plan.jobs, jobsCap);
++                log.println("plan: " + plan);
++                if (plan.refusal != null) { fail("Not enough room to recompile now: " + plan.refusal + ". The game runs meanwhile, slower."); return; }
++                int rc = runTool(exe, data, work, plan, log);
++                if (rc == 0 && stage == 1 && !"hot".equals(toolStage)) {   // the tool did not run the hot stage: it built everything
++                    log.println("stage 1 asked, the tool reported stage=" + toolStage + ": installing as a full build");
++                    stage = 0;
++                }
++                if (rc == 0 && stage == 1) {   // hot units built: play at their speed now, the rest follows in the background
++                    installStage1(work, sha, driveC, log);
++                    SekSetup.writeText(stage1Done, sha);
++                    stage = 2; attempts = 0; jobsCap = SekAotBuild.MAX_JOBS;
++                    continue;
++                }
++                if (rc == 0) { install(work, sha, driveC, log); return; }
++                if (pauseForGame || cancel) continue;                                  // stopped on purpose: wait or end
++                if (rc == 137 && jobsCap > 1 && attempts++ < 3) { jobsCap = Math.max(1, plan.jobs - 1); log.println("killed: retrying with " + jobsCap + " jobs"); continue; }
++                if (SekAotBuild.resumable(rc) && attempts++ < 3) { log.println("stopped (" + rc + "): resuming"); continue; }
++                return;   // runTool already wrote the failure
++            }
++        }
++    }
++
++    /** Runs the tool once; returns its exit code (0 only with BBR-DONE 0). */
++    int runTool(File exe, File data, File work, SekAotBuild.Plan plan, PrintWriter log) throws Exception {
++        List<String> cmd = SekAotBuild.command(toolFile(this).getPath(), exe.getPath(), data.getPath(), work.getPath(), plan.jobs, plan.memCapGb,
++                work.getUsableSpace() < SekAotBuild.STORAGE_NEED + (1L << 30), stage == 1);
++        log.println(String.join(" ", cmd));
++        SekLog.i("AOT build: " + String.join(" ", cmd));
++        ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
++        Map<String, String> env = pb.environment();
++        env.clear();
++        File tmp = new File(getFilesDir(), "tmp");
++        tmp.mkdirs();
++        env.put("PATH", "/system/bin"); env.put("TMPDIR", tmp.getPath()); env.put("HOME", getFilesDir().getPath()); env.put("LANG", "C.UTF-8");
++        long t0 = System.currentTimeMillis(), tCompile = -1;
++        double frac = 0, fracCompile0 = 0;
++        Integer done = null;
++        String error = null, last = "";
++        state("building", 0, "Starting", null);
++        toolStage = null;
++        Process p = pb.start();
++        child = p;
++        if (pauseForGame || cancel) { p.destroy(); log.println("paused or cancelled as the tool started"); }   // a pause asked between the loop's check and here
++        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
++            for (String line; (line = r.readLine()) != null; ) {
++                log.println(line);
++                if (!line.trim().isEmpty()) last = line.trim();
++                SekAotBuild.Progress pr = SekAotBuild.parseProgress(line);
++                if (pr != null) {
++                    double f = SekAotBuild.fraction(pr);
++                    if (f >= 0) frac = f;
++                    if ("compile".equals(pr.stage) && tCompile < 0) { tCompile = System.currentTimeMillis(); fracCompile0 = frac; }
++                    String eta = "";
++                    if (tCompile > 0 && frac > fracCompile0 + 0.02) {
++                        double rate = (frac - fracCompile0) / ((System.currentTimeMillis() - tCompile) / 1000.0);
++                        eta = SekAotBuild.left((1 - frac) / rate);
++                    }
++                    String words = SekAotBuild.stageWords(pr.stage);
++                    state("building", (int) Math.floor(frac * 100), words, null);
++                    notifyNow((int) Math.floor(frac * 100), words + (eta.isEmpty() ? "" : " · " + eta));
++                    continue;
++                }
++                String e = SekAotBuild.parseError(line);
++                if (e != null) error = e;
++                Integer d = SekAotBuild.parseDone(line);
++                if (d != null) done = d;
++                if (line.startsWith("BBR-INFO ") && line.contains(" stage=")) {
++                    java.util.regex.Matcher sm = java.util.regex.Pattern.compile(" stage=(\\w+)").matcher(line);
++                    if (sm.find()) toolStage = sm.group(1);
++                }
++                long peak = SekAotBuild.infoValue(line, "peak_mb");
++                if (peak > 0) SekLog.i("AOT build: " + line.trim());
++            }
++        } catch (java.io.IOException e) {   // p.destroy() for a pause or cancel interrupts the read: that is the stop, not a failure
++            if (!pauseForGame && !cancel) throw e;
++        }
++        int rc = p.waitFor();
++        child = null;
++        long s = (System.currentTimeMillis() - t0) / 1000;
++        log.println("exit " + rc + " after " + s + " s");
++        SekLog.i("AOT build: exit " + rc + ", BBR-DONE " + done + ", " + s + " s");
++        if (rc == 0 && done != null && done == 0) return 0;
++        if (pauseForGame) { state("building", (int) Math.floor(frac * 100), "Paused while you play", null); return rc == 0 ? 143 : rc; }
++        if (!SekAotBuild.resumable(rc) || rc == 0)
++            fail("The recompiler stopped (exit " + rc + "): " + (error != null ? error : last) + ". The game still runs, slower. Log: "
++                    + new File(work.getParentFile(), "build.log").getPath());
++        return rc == 0 ? 1 : rc;
++    }
++
++    /** Stage 1: the work folder's library (hot units compiled, cold ones sent to the JIT) is copied, not moved: stage 2 rewrites
++     *  it in place. The status says built (the launcher starts the game) with build_stage=1. */
++    void installStage1(File work, String sha, File driveC, PrintWriter log) throws IOException {
++        File so = new File(work, "libsekaot.so"), dst = new File(driveC, "sek/libsekaot.so");
++        if (!so.isFile() || !SekAotBuild.isElf(so)) throw new IOException("stage 1 finished but its library is missing or not an ELF file");
++        dst.getParentFile().mkdirs();
++        File tmp = new File(dst.getPath() + ".new");
++        tmp.delete();
++        Files.copy(so.toPath(), tmp.toPath());
++        if (!tmp.renameTo(dst)) { dst.delete(); if (!tmp.renameTo(dst)) throw new IOException("rename to " + dst); }
++        log.println("stage 1 installed " + dst + " (" + dst.length() + " bytes)");
++        SekLog.i("AOT build: stage 1 (hot units) installed " + dst + " (" + dst.length() + " bytes) for exe " + sha.substring(0, 16));
++        Map<String, String> m = SekAot.read(this);
++        m.put("state", "built"); m.put("percent", "100"); m.put("stage", ""); m.put("exe_sha256", sha); m.put("lib", "C:\\sek\\libsekaot.so");
++        m.put("source", "phone"); m.remove("error"); m.put("lib_exe_sha256", sha); m.put("build_stage", "1");
++        m.put("tool", SekAot.apkTool(this)); m.put("tool_apk", SekAot.apkTool(this)); m.remove("needs_rebuild"); m.remove("reason");
++        SekAot.write(this, m);
++        notifyNow(-1, "Ready to play: the rest of the game keeps recompiling");
++    }
++
++    void install(File work, String sha, File driveC, PrintWriter log) throws IOException {
++        File so = new File(work, "libsekaot.so"), dst = new File(driveC, "sek/libsekaot.so");
++        if (!so.isFile() || !SekAotBuild.isElf(so)) { fail("The recompiler finished but its library is missing or not an ELF file."); return; }
++        dst.getParentFile().mkdirs();
++        File tmp = new File(dst.getPath() + ".new");
++        tmp.delete();
++        if (!so.renameTo(tmp)) { Files.copy(so.toPath(), tmp.toPath()); so.delete(); }
++        if (!tmp.renameTo(dst)) { dst.delete(); if (!tmp.renameTo(dst)) throw new IOException("rename to " + dst); }
++        log.println("installed " + dst + " (" + dst.length() + " bytes)");
++        SekLog.i("AOT build: installed " + dst + " (" + dst.length() + " bytes) for exe " + sha.substring(0, 16));
++        Map<String, String> m = SekAot.read(this);
++        m.put("state", "built"); m.put("percent", "100"); m.put("stage", ""); m.put("exe_sha256", sha); m.put("lib", "C:\\sek\\libsekaot.so");
++        m.put("source", "phone"); m.remove("error"); m.put("lib_exe_sha256", sha);
++        m.put("tool", SekAot.apkTool(this)); m.put("tool_apk", SekAot.apkTool(this)); m.remove("needs_rebuild"); m.remove("reason");
++        if (stage == 2) m.put("build_stage", "2"); else m.remove("build_stage");
++        m.remove("stage2_percent"); m.remove("stage2_stage"); m.remove("stage2_error");
++        SekAot.write(this, m);
++        notifyNow(100, "Done: the next start uses the recompiled code");
++    }
++
++    /** Copies assets aot/data to files/sek/aot-data once per data/VERSION. */
++    File installData() throws IOException {
++        File dst = new File(SekPaths.dataDir(this), "aot-data");
++        String want = readAsset("aot/data/VERSION");
++        File stamp = new File(dst, ".installed");
++        if (stamp.isFile() && want.equals(read(stamp))) return dst;
++        deleteTree(dst);
++        copyAssetTree(getAssets(), "aot/data", dst);
++        SekSetup.writeText(stamp, want);
++        return dst;
++    }
++
++    void copyAssetTree(AssetManager am, String path, File dst) throws IOException {
++        String[] kids = am.list(path);
++        if (kids == null || kids.length == 0) {   // a file
++            dst.getParentFile().mkdirs();
++            try (InputStream in = am.open(path); OutputStream o = new FileOutputStream(dst)) { SekSetup.copy(in, o); }
++            return;
++        }
++        dst.mkdirs();
++        for (String k : kids) copyAssetTree(am, path + "/" + k, new File(dst, k));
++    }
++
++    String readAsset(String p) throws IOException { try (InputStream in = getAssets().open(p)) { return new String(SekSetup.readFully(in), StandardCharsets.UTF_8); } }
++
++    /** Waits until no Wine process of this app runs (the game ended), checking every 10 s. */
++    void waitForGameEnd(PrintWriter log) throws InterruptedException {
++        state("building", -1, "Paused while you play", null);
++        notifyNow(-1, "Paused while you play: continues when the game ends");
++        for (int i = 0; i < 18 && !cancel && !gameRunning(); i++) Thread.sleep(5000);   // the game starts (up to 90 s)
++        while (!cancel && gameRunning()) Thread.sleep(10000);
++        log.println("game ended: resuming");
++        SekLog.i("AOT build: the game ended, resuming");
++    }
++
++    static boolean gameRunning() {
++        File[] procs = new File("/proc").listFiles((d, n) -> n.matches("\\d+"));
++        if (procs == null) return false;
++        for (File p : procs) {
++            try {
++                String cmd = new String(Files.readAllBytes(new File(p, "cmdline").toPath()), StandardCharsets.UTF_8);
++                if (cmd.contains("wineserver") || cmd.toLowerCase(java.util.Locale.ROOT).contains("sekiro.exe")) return true;
++            } catch (Exception ignored) {
++            }
++        }
++        return false;
++    }
++
++    // ---- state and notification ----
++    void state(String st, int pct, String stage, String error) {
++        Map<String, String> m = SekAot.read(this);
++        if (SekAotBuildService.stage == 2) {   // stage 1's library stays "built": stage 2's progress has keys of its own
++            if (pct >= 0) m.put("stage2_percent", String.valueOf(pct));
++            m.put("stage2_stage", stage == null ? "" : stage);
++            if (error != null) m.put("stage2_error", error); else m.remove("stage2_error");
++            SekAot.write(this, m);
++            return;
++        }
++        m.put("state", st);
++        if (pct >= 0) m.put("percent", String.valueOf(pct));
++        m.put("stage", stage == null ? "" : stage);
++        if (error != null) m.put("error", error); else m.remove("error");
++        SekAot.write(this, m);
++    }
++
++    void fail(String why) {
++        SekLog.w("AOT build failed: " + why);
++        state("failed", -1, "", why);
++        notifyNow(-1, "Recompiling failed: the game still runs, slower");
++    }
++
++    void notifyNow(int pct, String text) {
++        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
++        if (nm != null) nm.notify(ID, note(this, text, pct, ""));
++    }
++
++    static Notification note(Context ctx, String text, int pct, String sub) {
++        Notification.Builder b;
++        if (Build.VERSION.SDK_INT >= 26) {
++            NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
++            if (nm != null && nm.getNotificationChannel(CH) == null)
++                nm.createNotificationChannel(new NotificationChannel(CH, "Recompiling", NotificationManager.IMPORTANCE_LOW));
++            b = new Notification.Builder(ctx, CH);
++        } else b = new Notification.Builder(ctx);
++        b.setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("Sekiro Recomp: recompiling").setContentText(text).setOngoing(true);
++        b.setProgress(100, Math.max(pct, 0), pct < 0);
++        return b.build();
++    }
++
++    static String read(File f) { try { return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8); } catch (Exception e) { return ""; } }
++
++    static void deleteTree(File f) {
++        if (java.nio.file.Files.isSymbolicLink(f.toPath())) { f.delete(); return; }
++        File[] k = f.listFiles();
++        if (k != null) for (File c : k) deleteTree(c);
++        f.delete();
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekGpuLost.java b/app/src/main/java/com/sekirorecomp/app/SekGpuLost.java
+new file mode 100644
+index 0000000..2a78255
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekGpuLost.java
+@@ -0,0 +1,74 @@
++package com.sekirorecomp.app;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.Intent;
++import android.util.Log;
++
++import com.winlator.cmod.container.Container;
++import com.winlator.cmod.core.FileUtils;
++
++import java.io.File;
++
++/**
++ * Sekiro port: the game ended because the GPU stopped responding. Our DXVK (our patch 0010) writes
++ * C:\sek\gpu_lost.txt, one line "<VkResult> present frame=<n>", just before it ends sekiro.exe on a lost Vulkan device
++ * (Winlator's termination callback only sees wine explorer's exit, not the game's exit code).
++ * A watcher closes the game activity when the file appears; the activity's last step reopens the launcher when it is there; the launcher says what happened,
++ * keeps the line in files/sek/last_gpu_lost.txt (for bug reports) and removes the marker.
++ */
++public final class SekGpuLost {
++    private SekGpuLost() {}
++
++    static File marker(File driveC) { return new File(driveC, "sek/gpu_lost.txt"); }
++
++    /** Hook where the game activity sets up Wine (next to SekLaunch.applyDxvk): Wine's desktop stays up after sekiro.exe ends,
++     *  so the activity never exits by itself; when DXVK writes a marker newer than this launch, call the activity's exit. */
++    public static void watch(Activity a, Container c, Runnable exit) {
++        if (c == null) return;
++        File m = marker(new File(c.getRootDir(), ".wine/drive_c"));
++        long t0 = System.currentTimeMillis() - 2000;   // file times can be whole seconds
++        Thread t = new Thread(() -> {
++            while (!a.isFinishing() && !a.isDestroyed()) {
++                if (m.isFile() && m.lastModified() >= t0) {
++                    Log.w(SekLog.TAG, "DXVK reports a lost GPU: closing the game");
++                    a.runOnUiThread(exit);
++                    return;
++                }
++                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
++            }
++        }, "SekGpuLostWatch");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    /** Hook in XServerDisplayActivity.finishGameActivity: true when it reopened the launcher (the activity is finished). */
++    public static boolean reopenLauncher(Activity a, Container c) {
++        try {
++            if (c == null || !marker(new File(c.getRootDir(), ".wine/drive_c")).isFile()) return false;
++            Log.w(SekLog.TAG, "the game ended on a lost GPU: reopening the launcher");
++            Intent i = new Intent(a.getApplicationContext(), SekLauncherActivity.class);
++            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
++            a.finish();
++            a.getApplicationContext().startActivity(i);
++            return true;
++        } catch (Throwable t) {
++            Log.e(SekLog.TAG, "reopenLauncher", t);
++            return false;
++        }
++    }
++
++    /** The marker's line, or null when there is none; the marker is removed and the line kept in files/sek/last_gpu_lost.txt. */
++    static String take(Context ctx, File driveC) {
++        File m = marker(driveC);
++        if (!m.isFile()) return null;
++        String line = FileUtils.readString(m);
++        line = line == null ? "" : line.trim();
++        File dir = new File(ctx.getFilesDir(), "sek");
++        dir.mkdirs();
++        FileUtils.writeString(new File(dir, "last_gpu_lost.txt"), System.currentTimeMillis() / 1000 + " " + line + "\n");
++        if (!m.delete()) SekLog.w("could not remove " + m);
++        SekLog.w("the last run ended on a lost GPU: " + line);
++        return line;
++    }
++}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index 6fec496..2a040a9 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -105,8 +105,28 @@ public class SekLauncherActivity extends AppCompatActivity {
+         buttons.setOrientation(LinearLayout.VERTICAL);
+         root.addView(title); root.addView(status); root.addView(bar, new LinearLayout.LayoutParams(-1, -2)); root.addView(buttons); root.addView(detail);
+         ScrollView sv = new ScrollView(this);
++        sv.setFillViewport(true);                          // the dark background fills the screen below short pages
++        sv.setBackgroundColor(Color.rgb(16, 14, 12));
+         sv.addView(root);
+         setContentView(sv);
++        immersive();
++    }
++
++    /** Full screen like the game (common skill 03): bars hidden, swipe shows them for a moment; again on focus and after dialogs. */
++    void immersive() {
++        View v = getWindow().getDecorView();
++        v.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
++                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
++        if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
++            getWindow().getInsetsController().hide(android.view.WindowInsets.Type.systemBars());
++            getWindow().getInsetsController().setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
++        }
++    }
++
++    @Override
++    public void onWindowFocusChanged(boolean hasFocus) {
++        super.onWindowFocusChanged(hasFocus);
++        if (hasFocus) immersive();
+     }
+ 
+     TextView text(int sp, int color) {
+@@ -145,9 +165,21 @@ public class SekLauncherActivity extends AppCompatActivity {
+         if (!hasFileAccess()) { askFileAccess(); return; }
+         String exe = SekSettings.get(this, SekSettings.EXE_PATH, "");
+         if (exe.isEmpty()) { askExe(null); return; }
++        String driveC = SekSettings.get(this, SekAot.RUN_DRIVE_C, "");
++        String gpuLost = driveC.isEmpty() ? null : SekGpuLost.take(this, new File(driveC));
++        if (gpuLost != null) { gpuLostScreen(gpuLost); return; }
+         runSetup(new File(exe));
+     }
+ 
++    /** The last run ended because the GPU stopped responding (our DXVK wrote C:\sek\gpu_lost.txt and closed the game). */
++    void gpuLostScreen(String line) {
++        show("The GPU stopped responding",
++                "The game was closed because the phone's graphics driver stopped responding."
++                        + (line.isEmpty() ? "" : "\n\nDetails: " + line), false);
++        button("Start the game again", v -> next());
++        button("Quit", v -> finish());
++    }
++
+     boolean hasFileAccess() {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return Environment.isExternalStorageManager();
+         return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+@@ -196,7 +228,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+         in.setText(SekSettings.get(this, SekSettings.EXE_PATH, Environment.getExternalStorageDirectory().getPath() + "/Games/Sekiro/sekiro.exe"));
+         new AlertDialog.Builder(this).setTitle("Path of sekiro.exe").setView(in)
+                 .setPositiveButton("OK", (d, w) -> picked(in.getText().toString().trim()))
+-                .setNegativeButton("Cancel", null).show();
++                .setNegativeButton("Cancel", null).setOnDismissListener(x -> immersive()).show();
+     }
+ 
+     void picked(String path) {
+@@ -308,15 +340,30 @@ public class SekLauncherActivity extends AppCompatActivity {
+             SekSetup s = new SekSetup(this, (what, pct) -> { show(what, null, true); SekSetupService.update(this, what, pct); });
+             long t0 = System.currentTimeMillis();
+             s.installPieces(c);
+-            JSONObject rep = s.analyse(exe, new File(SekSetup.launchDir(c), exe.getName()));
++            JSONObject rep = s.analyse(exe, new File(SekSetup.launchDir(c), SekSetup.RUN_EXE));
+             List<String> mods = s.buildLaunchDir(c, exe, rep);
+             String aot = s.importAot(c, exe.getParentFile());
++            SekAot.noteRuntime(this, SekSetup.driveC(c));   // the runtime's verdict on the library from the last run
+             SekAot.noteStart(this, rep.optString("sha256"), aot, "pc", null);   // the Menu's "Recompiled code" row (files/sek/aot_build.ini)
+             s.applyEnv(c, aot, mods);
+             s.firstGraphicsConfig(c, 1280, 720);
+             File desktop = s.writeShortcut(c, exe);
+             SekStatus.write(this, rep, mods, aot);
+-            SekLog.i("setup done in " + (System.currentTimeMillis() - t0) + " ms; starting the game");
++            File runExe = new File(SekSetup.launchDir(c), SekSetup.RUN_EXE), driveC = SekSetup.driveC(c);
++            String sha = rep.optString("sha256");
++            SekSettings.put(this, SekAot.RUN_EXE, runExe.getPath());
++            SekSettings.put(this, SekAot.RUN_SHA, sha);
++            SekSettings.put(this, SekAot.RUN_DRIVE_C, driveC.getPath());
++            SekLog.i("setup done in " + (System.currentTimeMillis() - t0) + " ms");
++            if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()) {
++                SekLog.i("AOT build: stage 2 continues in the background (paused while the game runs)");
++                SekAotBuildService.start(this, runExe, sha, driveC, true);
++            }
++            if (SekAot.canBuild(this) && ((SekAotBuildService.isRunning() && !SekAotBuildService.inStage2()) || SekAot.needsBuild(this, sha, driveC))) {
++                ui.post(() -> buildScreen(c, desktop, runExe, sha, driveC));
++                return;
++            }
++            SekLog.i("starting the game");
+             ui.post(() -> launch(c, desktop));
+         } catch (SekSetup.Failure f) {
+             SekLog.w("setup stopped: " + f.getMessage());
+@@ -327,8 +374,37 @@ public class SekLauncherActivity extends AppCompatActivity {
+         }
+     }
+ 
++    /** The on-phone build before the first launch (full speed), with "Play now" (the JIT; pauses the build while the game runs). */
++    void buildScreen(Container c, File desktop, File runExe, String sha, File driveC) {
++        SekSetupService.stop(this);
++        if (!SekAotBuildService.isRunning()) SekAotBuildService.start(this, runExe, sha, driveC);
++        show("Recompiling the game for this phone", "Once per game version: about 1 to 2.5 hours, depending on the phone. It continues if you leave the app. "
++                + "You can play now: the game runs slower until the build finishes, and the build continues when you quit the game.", true);
++        button("Play now (slower until the build finishes)", v -> { SekAotBuildService.pauseForGame(this); launch(c, desktop); });
++        button("Quit (the build continues)", v -> finish());
++        Runnable[] poll = new Runnable[1];
++        poll[0] = () -> {
++            if (isFinishing()) return;
++            java.util.Map<String, String> m = SekAot.read(this);
++            String st = m.getOrDefault("state", ""), pct = m.getOrDefault("percent", "0");
++            if ("built".equals(st) && sha.equals(m.get("exe_sha256"))) {
++                SekLog.i("AOT build done: starting the game");
++                SekAot.setLibEnv(c, "C:\\sek\\libsekaot.so");
++                launch(c, desktop);
++                return;
++            }
++            if ("failed".equals(st)) { status.setText("Recompiling failed"); detail.setText(m.getOrDefault("error", "") + "\n\nThe game still runs, slower."); bar.setVisibility(View.GONE); return; }
++            bar.setIndeterminate(false);
++            try { bar.setProgress(Integer.parseInt(pct)); } catch (NumberFormatException ignored) {}
++            status.setText("Recompiling the game for this phone: " + pct + " %");
++            ui.postDelayed(poll[0], 1000);
++        };
++        ui.postDelayed(poll[0], 1000);
++    }
++
+     void launch(Container c, File desktop) {
+         SekSetupService.stop(this);
++        if (SekAotBuildService.isRunning()) SekAotBuildService.pauseForGame(this);   // stage 2 (or a build) waits for the game to end
+         Intent i = new Intent(this, XServerDisplayActivity.class);
+         i.putExtra("container_id", c.id);
+         i.putExtra("shortcut_path", desktop.getPath());
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 5c32345..8e05e65 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1099,6 +1099,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+             getApplicationContext().startActivity(again);
+             return;
+         }
++        if (com.sekirorecomp.app.SekGpuLost.reopenLauncher(this, container)) return;   // Sekiro port: the game ended on a lost GPU
+         Uri referrer = getReferrer();
+         boolean externalLaunch = referrer != null
+                 && "android-app".equals(referrer.getScheme())
+@@ -1240,6 +1241,7 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         }
+         // Sekiro port: our ARM64EC DXVK over the container's when its environment has SEK_DXVK=1.
+         com.sekirorecomp.app.SekLaunch.applyDxvk(container, new File(container.getRootDir(), ".wine/drive_c/windows"));
++        com.sekirorecomp.app.SekGpuLost.watch(this, container, this::exit);   // Sekiro port: DXVK ended the game on a lost GPU
+ 
+         String wincomponents = shortcut != null ? shortcut.getExtra("wincomponents", container.getWinComponents())
+                 : container.getWinComponents();

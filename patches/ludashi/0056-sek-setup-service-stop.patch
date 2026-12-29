@@ -1,0 +1,43 @@
+Sekiro port, 2026-12-24: the setup service no longer ends the app when a setup fails at once (stop before startForeground);
+start and stop both go through startForegroundService (Thor check: a wrong exe path crashed the app instead of "Sekiro cannot start").
+
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetupService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetupService.java
+@@ -20,7 +20,14 @@
+     static final int ID = 4107;
+     PowerManager.WakeLock wl;
+ 
++    /** Patch 0056: whether the service should run. A setup that failed at once (a wrong exe path) called
++     *  stop() before onStartCommand had called startForeground, and Android ended the app ("did not then call startForeground")
++     *  instead of showing "Sekiro cannot start". Start and stop now both go through startForegroundService, in order: each
++     *  onStartCommand shows the notification first and then stops the service if it is no longer wanted (another port's pattern). */
++    static volatile boolean requested;
++
+     public static void start(Context ctx, String what) {
++        requested = true;
+         Intent i = new Intent(ctx, SekSetupService.class).putExtra("what", what).putExtra("pct", -1);
+         if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+     }
+@@ -30,7 +37,13 @@
+         if (nm != null) nm.notify(ID, build(ctx, what, pct));
+     }
+ 
+-    public static void stop(Context ctx) { ctx.stopService(new Intent(ctx, SekSetupService.class)); }
++    public static void stop(Context ctx) {
++        if (!requested) return;   // never started, or already stopped
++        requested = false;
++        Intent i = new Intent(ctx, SekSetupService.class).putExtra("what", "Getting Sekiro ready").putExtra("pct", -1);
++        try { if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i); }
++        catch (RuntimeException e) { ctx.stopService(new Intent(ctx, SekSetupService.class)); }
++    }
+ 
+     static Notification build(Context ctx, String what, int pct) {
+         Notification.Builder b;
+@@ -49,6 +62,7 @@
+     public int onStartCommand(Intent i, int flags, int startId) {
+         String what = i != null ? i.getStringExtra("what") : "Getting Sekiro ready";
+         startForeground(ID, build(this, what != null ? what : "", -1));
++        if (!requested) { stopForeground(true); stopSelf(startId); return START_NOT_STICKY; }   // a stop: shown, then gone
+         if (wl == null) {
+             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+             wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sekiro:setup");

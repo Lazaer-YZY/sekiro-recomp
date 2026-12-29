@@ -1,0 +1,15 @@
+Sekiro port (0083, 2026-12-27; after 0.2.3, needs 0074/0078): files/sek/stub_log_on on a release now sets log=1 for that
+start. 0074 used putIfAbsent, which keeps a log=0 already in C:\sek\game\steam_stub.ini: a test phone holds 0.2.1's log=0, so 0.2.3's twin
+would have written no stub log at its checked start (found while preparing that install; on the S10 test6 had left log=1, so it passed).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -259,6 +259,7 @@ public final class SekSetup {
+         // release check's first start of the debug twin (same stub DLL) turns it on for that start with files/sek/stub_log_on, which only run-as
+         // on a debuggable build can create, so that it can prove the DLL logs no "TEST:" line. A player's release never has it.
+         if (isRelease(ctx) && !new File(ctx.getFilesDir(), "sek/stub_log_on").exists()) kv.put("log", "0");
++        else if (isRelease(ctx)) kv.put("log", "1");   // patch 0083: stub_log_on on a release: on for this start, also over an ini that holds log=0 (putIfAbsent kept it)
+         else if (logOnInstall) kv.put("log", "1");   // patch 0078: a test build's first start after an install or update (applyEnv)
+         else kv.putIfAbsent("log", "1");
+         int mf = SekLibWire.mtFast(ctx);   // 0081: mt_fast follows the library (a listed trio of a complete library, FEX DLL and stub)

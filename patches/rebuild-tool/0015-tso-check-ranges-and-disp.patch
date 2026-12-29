@@ -1,0 +1,322 @@
+diff --git a/src/lifter.h b/src/lifter.h
+--- a/src/lifter.h
++++ b/src/lifter.h
+@@ -45,6 +45,10 @@
+   // The level of the function [start, end). A function above Off is lifted with FEX's forced TSO ops (LoadMemTSO/StoreMemTSO for every
+   // operand that is not RSP-based); an Off function is lifted exactly as without any of this.
+   TsoLevel tsoLevelOf(uint64_t start, uint64_t end) const { TsoLevel l = tso; if (tsoRanges) tsoRanges->lookup(start, end, l); return l; }
++  // --tso-check-ranges (lever 7 hybrid): functions whose ordered accesses keep the alignment test under --tso-unaligned=trap (the game's faulting
++  // ones). Same line syntax as --tso-ranges; a line's level word `off` takes a function out again, any other (or none) puts it in.
++  const TsoRanges* tsoCheckRanges = nullptr;
++  bool alignCheckOf(uint64_t start, uint64_t end) const { TsoLevel l = TsoLevel::Off; return tsoCheckRanges && tsoCheckRanges->lookup(start, end, l) && l != TsoLevel::Off; }
+   bool tsoAllOff() const { return tso == TsoLevel::Off && !(tsoRanges && tsoRanges->anyAbove); }
+   bool gapUnits = true;       // lift code the entry unit does not reach (switch case bodies) as extra units
+   bool switchTables = true;   // resolve jump tables: case targets become blocks of the unit, the jump a `switch`
+@@ -126,6 +130,7 @@
+   uint64_t end = 0; /* image vaddr just past the last decoded byte of the unit (0: unknown) */
+   bool granular = false;          // the unit gets an entry at every instruction boundary it holds (insts)
+   TsoLevel tso = TsoLevel::Off;   // the memory ordering level of the unit's function
++  bool alignCheck = false;        // its ordered accesses keep the alignment test under --tso-unaligned=trap (LiftOptions::alignCheckOf)
+   std::vector<uint64_t> insts;    // image vaddrs of the instruction boundaries the unit decoded (granular units only), sorted, unique
+ };
+ 
+diff --git a/src/lifter.cpp b/src/lifter.cpp
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -751,6 +751,7 @@
+         UnitMeta meta;
+         meta.granular = impl_->granular;
+         meta.tso = impl_->tso;
++        meta.alignCheck = impl_->opt.alignCheckOf(f.start, f.end);
+         if (meta.granular) {
+           // Each instruction boundary belongs to one unit of the function, the first that decoded it (the entry unit, then the gap and secondary
+           // units): the units duplicate code (a secondary entry repeats what follows it), and a switch entry and a block split for every copy would
+diff --git a/src/lower_impl.h b/src/lower_impl.h
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -79,6 +79,8 @@
+   // stores to (made on first need): mem2reg turns it back into phis, undefined on the switch edges.
+   bool granularUnit = false;
+   TsoLevel tso = TsoLevel::Off;          // memory ordering level of the unit (UnitMeta::tso)
++  bool alignCheckUnit = false;           // UnitMeta::alignCheck: this unit keeps the alignment tests under --tso-unaligned=trap
++  bool needAlignCheck(Value* addr, unsigned al) const; // the ordered access at addr (alignment al) gets the test (lever 7 hybrid)
+   uint32_t curRegion = 0;
+   std::vector<uint32_t> regionOf;        // node id -> region of its definition
+   std::vector<llvm::AllocaInst*> slotOf; // node id -> the alloca holding a value that is used from another region
+diff --git a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -62,7 +62,7 @@
+   regionOf.assign(IR.GetSSACount() + 2, 0);
+   slotOf.assign(IR.GetSSACount() + 2, nullptr);
+   granularUnit = um && um->granular;
+-  if (um) tso = um->tso;
++  if (um) { tso = um->tso; alignCheckUnit = um->alignCheck; }
+ }
+ 
+ AllocaInst* Lower::newAlloca(Type* t, const char* name) {
+diff --git a/src/lower_llvm.h b/src/lower_llvm.h
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -47,6 +47,8 @@
+   std::string defPrefix;                        // prefix of the functions defined here ("bbr_" when empty); variants use "bbrv<k>_"
+   const HookSites* hookSites = nullptr;         // native hook sites (every unit that holds the instruction gets the slot test)
+   // Memory ordering (LiftOptions::tso; the level itself comes with each unit, UnitMeta::tso):
++  bool tsoCheckDisp = false;                    // with tsoAlignCheck false: still test an access at base + C when C is not a multiple of its size (the
++                                                // displacement of a packed field: lever 7's static rule)
+   bool tsoAlignCheck = true;                    // an ordered access of 2, 4 or 8 bytes tests its address first; unaligned: a plain access with a barrier (the FEX half
+                                                 // barrier). false (--tso-unaligned=trap): no test, the runtime must emulate the faulting ldapr/stlr
+   bool lockDmb = false;                         // --lock-dmb: a full barrier after every `lock` operation
+diff --git a/src/lower_ops.cpp b/src/lower_ops.cpp
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -64,6 +64,27 @@
+   ++res->tsoFences;
+ }
+ 
++// Whether an ordered access gets the alignment test: always with --tso-unaligned=check; under trap only in the functions --tso-check-ranges
++// names (the game's faulting ones), and with --tso-check-disp at an address `base + C` whose constant part C is not a multiple of the
++// alignment (a packed field: the base is aligned far more often than not, so the field is not). The constant part is summed through
++// a chain of adds (memAddr adds the inline displacement to an address FEX may itself have computed with an add).
++bool Lower::needAlignCheck(Value* addr, unsigned al) const {
++  if (m.O.tsoAlignCheck || alignCheckUnit) return true;
++  if (!m.O.tsoCheckDisp) return false;
++  uint64_t k = 0;
++  Value* v = addr;
++  for (int depth = 0; depth < 4; ++depth) {
++    if (auto* c = dyn_cast<ConstantInt>(v)) { k += c->getZExtValue(); break; }
++    auto* bo = dyn_cast<BinaryOperator>(v);
++    if (!bo || bo->getOpcode() != Instruction::Add) break;
++    auto* c = dyn_cast<ConstantInt>(bo->getOperand(1));
++    if (!c) break;
++    k += c->getZExtValue();
++    v = bo->getOperand(0);
++  }
++  return (k & (al - 1)) != 0;
++}
++
+ // An ordered load. An acquire load must be naturally aligned: LLVM turns an under-aligned atomic into a library call, and ldapr faults on an
+ // address that is not (without LSE2: any unaligned one; with it: one that crosses 16 bytes). So the address is tested first; the unaligned
+ // path is FEX's half barrier, a plain load followed by `dmb ishld`.
+@@ -92,7 +113,7 @@
+     Value* hi = atomicLoad(I64, B.CreateIntToPtr(B.CreateAdd(addr, c64(8)), Ptr), 8, AtomicOrdering::Acquire);
+     return B.CreateInsertElement(B.CreateInsertElement(PoisonValue::get(V128), lo, (uint64_t)0), hi, (uint64_t)1);
+   };
+-  if (al == 1 || !m.O.tsoAlignCheck) return fast();
++  if (al == 1 || !needAlignCheck(addr, al)) return fast();
+   ++res->tsoChecks;
+   auto* fastBB = newBB("ldord");
+   auto* slowBB = newBB("ldhalf");
+@@ -131,7 +152,7 @@
+     atomicStore(B.CreateExtractElement(v, (uint64_t)0), p, 8, AtomicOrdering::Release);
+     atomicStore(B.CreateExtractElement(v, (uint64_t)1), B.CreateIntToPtr(B.CreateAdd(addr, c64(8)), Ptr), 8, AtomicOrdering::Release);
+   };
+-  if (al == 1 || !m.O.tsoAlignCheck) { fast(); return; }
++  if (al == 1 || !needAlignCheck(addr, al)) { fast(); return; }
+   ++res->tsoChecks;
+   auto* fastBB = newBB("stord");
+   auto* slowBB = newBB("sthalf");
+diff --git a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -719,6 +719,7 @@
+   lo.abiCallee = [&abiStarts](uint64_t v) { return std::binary_search(abiStarts.begin(), abiStarts.end(), v); };
+   lo.dirtyCheck = opt.dirtyCheck;
+   lo.tsoAlignCheck = opt.tsoAlignCheck;
++  lo.tsoCheckDisp = opt.tsoCheckDisp;
+   lo.lockDmb = opt.lockDmb;
+   if (const char* pf = getenv("BBR_PREFETCH"); pf && strcmp(pf, "1") == 0) lo.prefetch = true; // rebuild-tool 0010 (variants inherit it through vj.lower)
+   if (!hookSites.empty()) lo.hookSites = &hookSites;
+@@ -765,6 +766,7 @@
+     // Memory ordering: the levels are per function and go into the shard keys below, so a changed range file only rebuilds the shards it touches. A build
+     // that is Off everywhere keeps the key it had before the levels existed.
+     if (!liftOpt.tsoAllOff() || opt.lockDmb || opt.target.rcpcImmo) { h.str("tso"); h.u64(opt.tsoAlignCheck | opt.lockDmb << 1 | opt.target.rcpcImmo << 2 | !liftOpt.tsoAllOff() << 3); }
++    if (!opt.tsoAlignCheck && opt.tsoCheckDisp) h.str("tso-check-disp"); // (a build without the hybrid keeps its key)
+     h.u64(liftOpt.multiblock | 0 << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+@@ -802,6 +804,7 @@
+       h.u64(k); h.u64(bound[k]); h.u64(bound[k + 1]);
+       for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64(todo[j]);
+       if (!liftOpt.tsoAllOff()) for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64((uint64_t)liftOpt.tsoLevelOf(funcs[todo[j]].start, funcs[todo[j]].end));
++      if (liftOpt.tsoCheckRanges && !opt.tsoAlignCheck) { h.str("check"); for (size_t j = bound[k]; j < bound[k + 1]; ++j) h.u64(liftOpt.alignCheckOf(funcs[todo[j]].start, funcs[todo[j]].end)); }
+       auto in = [&](uint64_t v) { return v >= hullLo[k] && v < hullHi[k]; };
+       for (const auto& [va, hs] : hookSites) {
+         bool hit = in(va);
+@@ -1191,6 +1194,11 @@
+         opt.lockDmb ? ", lock-dmb" : "", opt.tsoAlignCheck ? "check" : "trap", opt.target.aarch64 ? targetFeatures(opt.target).c_str() : "(x86-64 host)",
+         tot.tsoFuncs[0], tot.tsoFuncs[1], tot.tsoFuncs[2], tot.tsoFuncs[3]);
+     say("  atomic loads %" PRIu64 ", atomic stores %" PRIu64 ", alignment tests %" PRIu64 ", barriers %" PRIu64 "\n", tot.tsoLoads, tot.tsoStores, tot.tsoChecks, tot.tsoFences);
++    if (!opt.tsoAlignCheck && (liftOpt.tsoCheckRanges || opt.tsoCheckDisp)) {
++      uint64_t n = 0;
++      if (liftOpt.tsoCheckRanges) for (const auto& f : funcs) n += liftOpt.alignCheckOf(f.start, f.end);
++      say("  hybrid trap: %" PRIu64 " functions keep the tests (--tso-check-ranges%s%s), displacement rule %s\n", n, liftOpt.tsoCheckRanges ? " sha256 " : " none", liftOpt.tsoCheckRanges ? opt.tsoCheckRangesSha.c_str() : "", opt.tsoCheckDisp ? "on" : "off");
++    }
+   }
+   if (tot.granularUnits) say("granular entries: %" PRIu64 " units (%" PRIu64 " functions), %" PRIu64 " entry points in their dispatch switches\n", tot.granularUnits, granularAll ? tot.funcs : (uint64_t)granular.size(), tot.granularCases);
+   if (opt.resumeEntries) say("resume entries: %" PRIu64 " call-return blocks reachable through the unit-entry resume switch\n", tot.resumeCases);
+diff --git a/src/compile.h b/src/compile.h
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -36,6 +36,8 @@
+   bool dirtyCheck = true;         // every unit tests bbr_dirty[its index] first (--no-dirty-check)
+   bool resumeEntries = false;     // see LowerOptions
+   bool tsoAlignCheck = true;      // see LowerOptions (--tso-unaligned=check|trap)
++  bool tsoCheckDisp = false;      // see LowerOptions (--tso-check-disp)
++  std::string tsoCheckRangesSha;  // SHA-256 of the --tso-check-ranges file
+   bool lockDmb = false;           // see LowerOptions (--lock-dmb)
+   std::string tsoRangesSha;       // SHA-256 of the --tso-ranges file (the summary and libbbaot.json name it)
+   // Granular entries (docs/RECOMP_ABI.md, "Granular entries"): units that can be entered at every instruction boundary. Jumps (default): the functions
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -67,7 +67,9 @@
+         "  --tso-ranges <file>  per-function levels: lines `[miss] +<hex>[-+<hex>] [off|mono|full|paranoid]` (no word: full; '#' comments). An address names\n"
+         "                       the function holding it, a range the functions starting in it; the last matching line wins\n"
+         "  --tso-unaligned=check|trap   an ordered 2/4/8-byte access tests its address and takes a plain access with a barrier when unaligned (check, the\n"
+-        "                       default), or is emitted without the test (trap: the runtime must emulate the faulting instruction; nothing does yet)\n"
++        "                       default), or is emitted without the test (trap: the runtime must emulate the faulting instruction: FEX's unaligned handler)\n"
++        "  --tso-check-ranges <file>  with trap: the functions that keep the test (the game's faulting ones), lines as --tso-ranges (`off`: out again)\n"
++        "  --tso-check-disp     with trap: keep the test at an address base + C whose constant C is not a multiple of the access size (packed fields)\n"
+         "  --lock-dmb           a full barrier after every lock-prefixed operation (diagnostic)\n"
+         "  --no-gap-units       do not lift code the entry unit does not reach as extra units\n"
+         "  --no-switch-tables   do not resolve jump tables (indirect jmps go through the dispatcher)\n"
+@@ -188,8 +190,9 @@
+   uint64_t base = kDefaultLiftBase;  // see elf_image.h
+   bool scanOnly = false, nice = true, dump = false, noSecondary = false, noDiscovery = false;
+   CensusOptions co;
+-  static TsoRanges tsoRanges;
+-  std::string tsoRangesFile;
++  static TsoRanges tsoRanges, tsoCheckRanges;
++  std::string tsoRangesFile, tsoCheckRangesFile;
++  bool tsoCheckDisp = false;
+   bool rcpcImmo = false, tsoAlignCheck = true, lockDmb = false;
+ #ifdef BB_RECOMP_LLVM
+   CompileOptions cc;
+@@ -228,6 +231,8 @@
+     else if (is("--tso")) co.lift.tso = TsoLevel::Full;
+     else if (!strncmp(argv[i], "--tso=", 6)) { if (!parseTsoLevel(argv[i] + 6, co.lift.tso)) usageExit(); }
+     else if (is("--tso-ranges")) tsoRangesFile = arg();
++    else if (is("--tso-check-ranges")) tsoCheckRangesFile = arg();
++    else if (is("--tso-check-disp")) tsoCheckDisp = true;
+     else if (is("--tso-unaligned=check")) tsoAlignCheck = true;
+     else if (is("--tso-unaligned=trap")) tsoAlignCheck = false;
+     else if (is("--lock-dmb")) lockDmb = true;
+@@ -304,7 +309,14 @@
+     printf("memory ordering: default %s, %zu range lines from %s\n", tsoLevelName(co.lift.tso), tsoRanges.lines, tsoRangesFile.c_str());
+   }
+ #ifdef BB_RECOMP_LLVM
+-  cc.target.rcpcImmo = rcpcImmo; cc.tsoAlignCheck = tsoAlignCheck; cc.lockDmb = lockDmb;
++  if (!tsoCheckRangesFile.empty()) {
++    std::string e;
++    if (!tsoCheckRanges.read(tsoCheckRangesFile.c_str(), e)) { bbrError("--tso-check-ranges: %s", e.c_str()); return 1; }
++    co.lift.tsoCheckRanges = &tsoCheckRanges;
++    printf("memory ordering: %zu alignment-check lines from %s\n", tsoCheckRanges.lines, tsoCheckRangesFile.c_str());
++  }
++  cc.target.rcpcImmo = rcpcImmo; cc.tsoAlignCheck = tsoAlignCheck; cc.lockDmb = lockDmb; cc.tsoCheckDisp = tsoCheckDisp;
++  if (!tsoCheckRangesFile.empty()) cc.tsoCheckRangesSha = bbrSha256OfFile(tsoCheckRangesFile);
+   if (!tsoRangesFile.empty()) cc.tsoRangesSha = bbrSha256OfFile(tsoRangesFile);
+ #ifdef BB_RECOMP_PLAYER
+   {
+@@ -314,6 +326,8 @@
+       x = "  \"tso\": " + jsonStr(tsoLevelName(co.lift.tso)) + ",\n";
+       if (!tsoRangesFile.empty()) x += "  \"tso_ranges_sha256\": " + jsonStr(cc.tsoRangesSha) + ",\n";
+       x += std::string("  \"tso_unaligned\": ") + jsonStr(tsoAlignCheck ? "check" : "trap") + ",\n";
++      if (!tsoCheckRangesFile.empty()) x += "  \"tso_check_ranges_sha256\": " + jsonStr(cc.tsoCheckRangesSha) + ",\n";
++      if (tsoCheckDisp) x += "  \"tso_check_disp\": true,\n";
+       if (lockDmb) x += "  \"lock_dmb\": true,\n";
+       x += "  \"target_features\": " + jsonStr(targetFeatures(cc.target)) + ",\n";
+     }
+diff --git a/src/asmtest.cpp b/src/asmtest.cpp
+--- a/src/asmtest.cpp
++++ b/src/asmtest.cpp
+@@ -441,26 +441,34 @@
+ // program may put them anywhere. Each is lowered with the alignment test (check: the unaligned path is a plain access + barrier) or without it
+ // (trap: a plain acquire / release access; on an LSE2 host only one that crosses 16 bytes faults and the runtime emulates it). The values must be
+ // the same either way; on this x86 host nothing faults, so this checks the lowering's values, the Thor's fault handler is checked by the bench.
+-//   mov rbx, D ; rax = [rbx+0x0f] (8 bytes over 16) ; ecx = [rbx+0x1e] (4 over 32) ; edx = word [rbx+0x2f] (2 over 48) ; rsi = [rbx+0x41]
++//   mov rbx, D ; mov rbx, [rbx+0xf8] (D again, now a loaded value) ; rax = [rbx+0x0f] (8 bytes over 16) ; ecx = [rbx+0x1e] (4 over 32) ; edx = word [rbx+0x2f] (2 over 48) ; rsi = [rbx+0x41]
+ //   (8, unaligned inside a 16-byte block) ; [rbx+0x5d] = rax (8 over 0x60) ; [rbx+0x6e] = ecx (4 over 0x70) ; rdi = [rbx+0x5d] ; r8d = [rbx+0x6e]
+ //   r9 = movsx word [rbx+0x7f] (2 over 0x80, sign-extended) ; add rbx, 0x80 ; xmm0 = movdqu [rbx+7] (16 over 0x90) ; movdqu [rbx+0x29] = xmm0
+-//   (16 over 0xb0) ; r10 = [rbx+0x29] ; r11 = [rbx+0x31] ; hlt
++//   (16 over 0xb0) ; r10 = [rbx+0x29] ; r11 = [rbx+0x31] ; r12 = [rbx+0x10] (aligned) ; hlt
++// Modes: check (13 tests), trap (none), trap + --tso-check-disp (11: all but the two aligned displacements; the 16-byte accesses are not ordered
++// at --tso=full), trap + --tso-check-ranges naming every function (13).
+ std::string runTsoUnalignedTest(int opt) {
+   constexpr uint64_t D = 0xe0000000;
+   std::vector<uint8_t> code = {0x48, 0xbb};
+   for (int i = 0; i < 8; ++i) code.push_back(uint8_t(D >> (8 * i)));
+-  const uint8_t rest[] = {0x48, 0x8b, 0x43, 0x0f,  0x8b, 0x4b, 0x1e,  0x0f, 0xb7, 0x53, 0x2f,  0x48, 0x8b, 0x73, 0x41,  0x48, 0x89, 0x43, 0x5d,
++  const uint8_t rest[] = {0x48, 0x8b, 0x9b, 0xf8, 0, 0, 0,  // mov rbx, [rbx+0xf8] (= D: the base is a loaded value, not a constant)
++                          0x48, 0x8b, 0x43, 0x0f,  0x8b, 0x4b, 0x1e,  0x0f, 0xb7, 0x53, 0x2f,  0x48, 0x8b, 0x73, 0x41,  0x48, 0x89, 0x43, 0x5d,
+                           0x89, 0x4b, 0x6e,  0x48, 0x8b, 0x7b, 0x5d,  0x44, 0x8b, 0x43, 0x6e,  0x4c, 0x0f, 0xbf, 0x4b, 0x7f,
+                           0x48, 0x81, 0xc3, 0x80, 0, 0, 0,  0xf3, 0x0f, 0x6f, 0x43, 0x07,  0xf3, 0x0f, 0x7f, 0x43, 0x29,  0x4c, 0x8b, 0x53, 0x29,
+-                          0x4c, 0x8b, 0x5b, 0x31,  0xf4};
++                          0x4c, 0x8b, 0x5b, 0x31,  0x4c, 0x8b, 0x63, 0x10,  0xf4};
+   code.insert(code.end(), rest, rest + sizeof rest);
+   uint8_t pat[256];
+   for (int i = 0; i < 256; ++i) pat[i] = uint8_t(i * 37 + 11);
++  memcpy(pat + 0xf8, &D, 8);
+   auto ld = [&](unsigned o, unsigned n) { uint64_t v = 0; memcpy(&v, pat + o, n); return v; };
+   const uint64_t wRax = ld(0x0f, 8), wRcx = ld(0x1e, 4), wRdx = ld(0x2f, 2), wRsi = ld(0x41, 8), wR9 = (uint64_t)(int64_t)(int16_t)ld(0x7f, 2);
+-  const uint64_t wLo = ld(0x87, 8), wHi = ld(0x8f, 8);
+-  for (bool check : {true, false}) {
+-    const std::string mode = check ? "check" : "trap";
++  const uint64_t wLo = ld(0x87, 8), wHi = ld(0x8f, 8), wR12 = ld(0x90, 8);
++  static TsoRanges everything;
++  if (!everything.lines) everything.addSpan(0, ~0ull, TsoLevel::Full);
++  const struct { const char* name; bool check, disp, ranges; uint64_t tests; } modes[] = {
++    {"check", true, false, false, 13}, {"trap", false, false, false, 0}, {"trap+disp", false, true, false, 11}, {"trap+ranges", false, false, true, 13}};
++  for (const auto& md : modes) {
++    const std::string mode = md.name;
+     mapFixed(0xe8000000 - PageSz, PageSz * 2);
+     mapFixed(D, PageSz);
+     memcpy((void*)D, pat, sizeof pat);
+@@ -469,10 +477,12 @@
+     memcpy((void*)CodeBase, code.data(), code.size());
+     static ElfImage img; img.base = 0;
+     LiftOptions lo; lo.gapUnits = false; lo.multiblock = true; lo.tso = TsoLevel::Full;
++    if (md.ranges) lo.tsoCheckRanges = &everything;
+     TargetSpec ts; ts.aarch64 = false; ts.opt = opt;
+     Jit jit(img, lo, ts);
+     g_jit = &jit;
+-    jit.tsoAlignCheck = check;
++    jit.tsoAlignCheck = md.check;
++    jit.tsoCheckDisp = md.disp;
+     const uint64_t hi = CodeBase + code.size();
+     jit.rangeEnd = [hi](uint64_t t) -> uint64_t { return t >= CodeBase && t < hi ? hi : 0; };
+     if (!jit.err.empty()) return "FAIL jit init: " + jit.err;
+@@ -498,12 +508,13 @@
+     if (sigsetjmp(g_halt, 1) == 0) entry(&st);
+     alarm(0);
+     if (g_haltKind != 1) return "FAIL " + mode + ": the unit did not reach hlt (halt kind " + std::to_string(g_haltKind) + ")";
++    if (jit.tsoChecks != md.tests) return "FAIL " + mode + ": " + std::to_string(jit.tsoChecks) + " alignment tests, want " + std::to_string(md.tests);
+     const struct { const char* what; uint64_t got, want; } r[] = {
+       {"rax (8 bytes over 16)", st.gregs[0], wRax}, {"rcx (4 over 32)", st.gregs[1], wRcx}, {"rdx (2 over 48)", st.gregs[2], wRdx},
+       {"rsi (8, unaligned inside 16)", st.gregs[6], wRsi}, {"rdi (store + load over 0x60)", st.gregs[7], wRax},
+       {"r8 (store + load over 0x70)", st.gregs[8], wRcx}, {"r9 (sign-extended 2 over 0x80)", st.gregs[9], wR9},
+       {"xmm0 low (16 over 0x90)", st.xmm.sse.data[0][0], wLo}, {"xmm0 high", st.xmm.sse.data[0][1], wHi},
+-      {"r10 (16-byte store over 0xb0, low)", st.gregs[10], wLo}, {"r11 (high)", st.gregs[11], wHi},
++      {"r10 (16-byte store over 0xb0, low)", st.gregs[10], wLo}, {"r11 (high)", st.gregs[11], wHi}, {"r12 (aligned)", st.gregs[12], wR12},
+     };
+     for (auto& x : r)
+       if (x.got != x.want) return "FAIL " + mode + ": " + x.what + ": got " + hex(x.got) + ", want " + hex(x.want);
+diff --git a/src/jit_host.h b/src/jit_host.h
+--- a/src/jit_host.h
++++ b/src/jit_host.h
+@@ -45,2 +45,4 @@
+   uint32_t callExits = 0;               // call exits (ExitFunction/Call) in the units of the last compile
++  uint64_t tsoChecks = 0;               // alignment tests emitted so far (LowerResult::tsoChecks, all compiles)
++  bool tsoCheckDisp = false;            // LowerOptions::tsoCheckDisp (lever 7 hybrid)
+   bool resumeEntries = false;           // lower with resume entries (call-return blocks re-enterable with the resume flag)
+diff --git a/src/jit_host.cpp b/src/jit_host.cpp
+--- a/src/jit_host.cpp
++++ b/src/jit_host.cpp
+@@ -120,2 +120,3 @@
+       lo.tsoAlignCheck = j.tsoAlignCheck; lo.lockDmb = j.lockDmb;
++      lo.tsoCheckDisp = j.tsoCheckDisp;
+       lo.stableHookRefs = true;
+@@ -126,2 +127,3 @@
+       j.callExits += lr.callExits;
++      j.tsoChecks += lr.tsoChecks;
+       for (auto& u : lr.unsupported) unsup.push_back(u);

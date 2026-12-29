@@ -1,0 +1,30 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 91bf4b9..8269da5 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -22,6 +22,7 @@
+     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.REORDER_TASKS" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 69a1fd5..8cf4df2 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1203,6 +1203,13 @@ public class XServerDisplayActivity extends AppCompatActivity {
+                 .show();
+     }
+ 
++    /** Sekiro port: on two displays only the top activity gets the pad (SecondScreen.onTop). */
++    @Override
++    public void onTopResumedActivityChanged(boolean top) {
++        super.onTopResumedActivityChanged(top);
++        if (sekSecond != null) sekSecond.onTop(top);
++    }
++
+     @Override
+     public void onWindowFocusChanged(boolean hasFocus) {
+         super.onWindowFocusChanged(hasFocus);

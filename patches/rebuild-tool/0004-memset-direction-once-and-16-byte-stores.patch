@@ -1,0 +1,85 @@
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -857,19 +857,71 @@
+     // the block, the block before what follows).
+     const bool barriers = tso >= TsoLevel::Full;
+     if (barriers) tsoFence(true);
+-    auto* pre = curBB();
+-    auto* loop = newBB("msloop");
++    // Sekiro port patch 0004: the direction is tested once, not per element, and a forward block is written 32 bytes per step from a 16-byte
++    // splat of the value (then one 16-byte step and the remaining elements). Before, every element paid a select on the direction flag and a
++    // 1-, 2-, 4- or 8-byte store: MSVC /RTCs frames fill their locals with `rep stosd` 0xCCCCCCCC on every call, and the CRT memset takes
++    // `rep stosb` above 128 bytes (2026-12-12 profile: 8 of the 12 hottest units were in that loop).
+     auto* done = newBB("msdone");
+-    B.CreateCondBr(B.CreateICmpEQ(n, c64(0)), done, loop);
+-    B.SetInsertPoint(loop);
++    auto* chk = newBB("mschk");
++    auto* fwd = newBB("msfwd");
++    auto* bwd = newBB("msbwd");
++    B.CreateCondBr(B.CreateICmpEQ(n, c64(0)), done, chk);
++    B.SetInsertPoint(chk);
++    B.CreateCondBr(back, bwd, fwd);
++    // forward
++    B.SetInsertPoint(fwd);
++    Value* v16 = B.CreateBitCast(B.CreateVectorSplat(16 / es, val), V128);
++    Value* blocks = B.CreateLShr(bytes, c64(5));
++    auto* l32 = newBB("ms32");
++    auto* t16 = newBB("ms16");
++    B.CreateCondBr(B.CreateICmpEQ(blocks, c64(0)), t16, l32);
++    B.SetInsertPoint(l32);
++    PHINode* j = B.CreatePHI(I64, 2);
++    j->addIncoming(c64(0), fwd);
++    Value* pj = B.CreateAdd(base, B.CreateShl(j, c64(5)));
++    B.CreateAlignedStore(v16, B.CreateIntToPtr(pj, Ptr), Align(1));
++    B.CreateAlignedStore(v16, B.CreateIntToPtr(B.CreateAdd(pj, c64(16)), Ptr), Align(1));
++    Value* j1 = B.CreateAdd(j, c64(1));
++    j->addIncoming(j1, curBB());
++    B.CreateCondBr(B.CreateICmpNE(j1, blocks), l32, t16);
++    B.SetInsertPoint(t16);
++    Value* p0 = B.CreateAdd(base, B.CreateAnd(bytes, c64(~31ull)));
++    Value* r0 = B.CreateAnd(bytes, c64(31));
++    auto* s16 = newBB("ms16s");
++    auto* tail = newBB("mstail");
++    B.CreateCondBr(B.CreateICmpUGE(r0, c64(16)), s16, tail);
++    B.SetInsertPoint(s16);
++    B.CreateAlignedStore(v16, B.CreateIntToPtr(p0, Ptr), Align(1));
++    Value* p16 = B.CreateAdd(p0, c64(16));
++    Value* r16 = B.CreateSub(r0, c64(16));
++    B.CreateBr(tail);
++    B.SetInsertPoint(tail);
++    PHINode* p1 = B.CreatePHI(I64, 2);
++    p1->addIncoming(p0, t16);
++    p1->addIncoming(p16, s16);
++    PHINode* r1 = B.CreatePHI(I64, 2);
++    r1->addIncoming(r0, t16);
++    r1->addIncoming(r16, s16);
++    auto* el = newBB("msel");
++    B.CreateCondBr(B.CreateICmpEQ(r1, c64(0)), done, el);
++    B.SetInsertPoint(el);
++    PHINode* k = B.CreatePHI(I64, 2);
++    k->addIncoming(c64(0), tail);
++    B.CreateAlignedStore(val, B.CreateIntToPtr(B.CreateAdd(p1, k), Ptr), Align(1));
++    Value* k1 = B.CreateAdd(k, c64(es));
++    k->addIncoming(k1, curBB());
++    B.CreateCondBr(B.CreateICmpNE(k1, r1), el, done);
++    // backward (DF set): element by element, highest first
++    B.SetInsertPoint(bwd);
++    auto* bl = newBB("msbl");
++    B.CreateBr(bl);
++    B.SetInsertPoint(bl);
+     PHINode* i = B.CreatePHI(I64, 2);
+-    i->addIncoming(c64(0), pre);
+-    Value* off = B.CreateMul(i, c64(es));
+-    Value* p = B.CreateSelect(back, B.CreateSub(base, off), B.CreateAdd(base, off));
+-    B.CreateAlignedStore(val, B.CreateIntToPtr(p, Ptr), Align(1));
+-    Value* i1 = B.CreateAdd(i, c64(1));
+-    i->addIncoming(i1, loop);
+-    B.CreateCondBr(B.CreateICmpNE(i1, n), loop, done);
++    i->addIncoming(c64(0), bwd);
++    B.CreateAlignedStore(val, B.CreateIntToPtr(B.CreateSub(base, i), Ptr), Align(1));
++    Value* i1 = B.CreateAdd(i, c64(es));
++    i->addIncoming(i1, curBB());
++    B.CreateCondBr(B.CreateICmpNE(i1, bytes), bl, done);
+     B.SetInsertPoint(done);
+     if (barriers) tsoFence(true);
+     def(node, B.CreateSelect(back, B.CreateSub(base, bytes), B.CreateAdd(base, bytes)));

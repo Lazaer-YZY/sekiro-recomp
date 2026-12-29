@@ -1,0 +1,166 @@
+Sekiro port (0082, 2026-12-27; after 0.2.3, test builds on branch after-0.2.3/app; needs 0081): two of the library update's
+missing pieces:
+- the time left: a background build (stage 2 or a rebuild) keeps its active seconds (pauses not counted, stage2_active_s) and writes
+  stage2_left from SekLibUpdate.minutesLeft (from 10 % and 5 min, rounded to 5 min above 10); the Menu row shows "Rebuilding 42 %, about 50 min left";
+- after a roll-back the launcher says once, in plain words: the new library did not start properly, the previous one is back, nothing is
+  lost, Save report (aot_build.ini rolled_back_told); the Menu row says it until the next rebuild ("Built (previous version)").
+  test4 (after the S10 round: the first form, a Toast, showed for about 4 s, too short for the text): a dialog shown once and closed by the
+  player (OK, A, B, Start, Enter or Back; the OK button has the pad's focus); the launcher's worker waits for it before the game starts.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -60,6 +60,8 @@ public class SekAotBuildService extends Service {
+     static volatile boolean gatePaused;
+     /** 0081: the tool's first "host: <profile> ..." line (the CPU profile for the md5 table). */
+     static volatile String toolHost;
++    /** 0082: seconds this background build has really run before the current tool run (pauses not counted), and when that run began. */
++    static volatile long activeBase, runStart;
+ 
+     /** A build in the background while a library is in use (stage 2, or a rebuild over a complete library): no build screen. */
+     public static boolean inStage2() { return running && (stage == 2 || keepLib); }
+@@ -151,6 +153,13 @@ public class SekAotBuildService extends Service {
+                 log.println("rebuild over a complete library: one stage, the current library stays in use until the new one is installed");
+             }
+             log.println(stage == 0 ? "one-stage build" : "two-stage build, stage " + stage);
++            {   // 0082: the active time of this background build, for the time left (a fresh work folder starts at 0)
++                Map<String, String> am = SekAot.read(this);
++                String[] wl = work.list();
++                if (wl == null || wl.length == 0) am.remove("stage2_active_s");
++                long ab = 0; try { ab = Long.parseLong(am.getOrDefault("stage2_active_s", "0")); } catch (NumberFormatException ignored) {}
++                activeBase = ab; am.remove("stage2_left"); SekAot.write(this, am);
++            }
+             { Map<String, String> bm = SekAot.read(this); bm.put("build_tool", SekAot.apkTool(this)); SekAot.write(this, bm); }   // 0081: who began it
+             while (true) {
+                 if (cancel) { state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return; }
+@@ -205,6 +214,7 @@ public class SekAotBuildService extends Service {
+         tmp.mkdirs();
+         env.put("PATH", "/system/bin"); env.put("TMPDIR", tmp.getPath()); env.put("HOME", getFilesDir().getPath()); env.put("LANG", "C.UTF-8");
+         long t0 = System.currentTimeMillis(), tCompile = -1;
++        runStart = t0;   // 0082
+         double frac = 0, fracCompile0 = 0;
+         Integer done = null;
+         String error = null, last = "";
+@@ -262,6 +272,8 @@ public class SekAotBuildService extends Service {
+         }
+         int rc = p.waitFor();
+         child = null;
++        activeBase += (System.currentTimeMillis() - t0) / 1000; runStart = 0;   // 0082
++        if (stage == 2 || keepLib) { Map<String, String> am = SekAot.read(this); am.put("stage2_active_s", String.valueOf(activeBase)); SekAot.write(this, am); }
+         if (gw != null) gw.interrupt();
+         long s = (System.currentTimeMillis() - t0) / 1000;
+         log.println("exit " + rc + " after " + s + " s");
+@@ -329,9 +341,10 @@ public class SekAotBuildService extends Service {
+                 m.put("prev_build_stage", m0.containsKey("build_stage") ? m0.get("build_stage") : "");
+                 m.put("prev_lib_id", SekLibWire.installedLibId(m0));
+             }
+-            m.remove("rolled_back");
++            m.remove("rolled_back"); m.remove("rolled_back_told");
+         }
+         m.remove("stage2_percent"); m.remove("stage2_stage"); m.remove("stage2_error");
++        m.remove("stage2_active_s"); m.remove("stage2_left");   // 0082
+         SekAot.write(this, m);
+         notifyNow(100, "Done: the next start uses the recompiled code");
+     }
+@@ -389,6 +402,12 @@ public class SekAotBuildService extends Service {
+         Map<String, String> m = SekAot.read(this);
+         if (SekAotBuildService.stage == 2 || keepLib) {   // the library in use stays "built": this build's progress has keys of its own
+             if (pct >= 0) m.put("stage2_percent", String.valueOf(pct));
++            if (pct >= 0 && runStart > 0) {   // 0082: the Menu row's time left (SekLibUpdate.minutesLeft: from 10 % and 5 min, rounded to 5 min above 10)
++                long act = activeBase + (System.currentTimeMillis() - runStart) / 1000;
++                int ml = SekLibUpdate.minutesLeft(pct, act);
++                m.put("stage2_active_s", String.valueOf(act));
++                if (ml > 0) m.put("stage2_left", String.valueOf(ml)); else m.remove("stage2_left");
++            }
+             m.put("stage2_stage", stage == null ? "" : stage);
+             if (error != null) m.put("stage2_error", error); else m.remove("stage2_error");
+             SekAot.write(this, m);
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -521,6 +521,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+             List<String> mods = s.buildLaunchDir(c, exe, rep);
+             String aot = s.importAot(c, exe.getParentFile());
+             SekLibWire.afterRun(this, SekSetup.driveC(c));   // 0081: the first run on a new library decides (before the status file is kept)
++            if (SekLibWire.takeRollbackNote(this))   // 0082: once, in plain words, as a dialog the player closes; the Menu row keeps saying it until the next rebuild
++                SekLibWire.showRollbackNoteAndWait(this);
+             SekAot.noteRuntime(this, SekSetup.driveC(c));   // the runtime's verdict on the library from the last run
+             SekAot.noteStart(this, rep.optString("sha256"), aot, "pc", null);   // the Menu's "Recompiled code" row (files/sek/aot_build.ini)
+             aot = sekPairCheck(s, c, aot);   // Sekiro port (0042): the FEX DLL and the library belong together, else the JIT
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+@@ -133,6 +133,56 @@ public final class SekLibWire {
+                 && "1".equals(m.get("build_stage")) && !SekAot.apkTool(c).equals(m.get("tool"));
+     }
+ 
++    // ---- the player's message after a roll-back (0082, 12-27: plain words) ----
++    static final String ROLLBACK_TEXT = "The faster version did not start properly on this phone, so the previous one is used again. "
++            + "Nothing is lost: your game and saves are as before. If you want to tell us, Menu > Advanced > Save report writes a file to send.";
++
++    /** True once after a roll-back (rolled_back= in aot_build.ini without rolled_back_told=): the launcher shows the message then. */
++    static boolean takeRollbackNote(Context c) {
++        Map<String, String> m = SekAot.read(c);
++        if (!m.containsKey("rolled_back") || m.containsKey("rolled_back_told")) return false;
++        m.put("rolled_back_told", "1");
++        SekAot.write(c, m);
++        return true;
++    }
++
++    /**
++     * test4 (12-27, after the S10 round: a 4-second note was too short for this text): the message as a dialog, shown once, closed
++     * by the player (OK, A, B, Start, Enter or Back; with a pad the OK button has the focus). The caller's thread (the launcher's worker, before
++     * the game starts) waits until it is closed or the activity ends, so the game does not cover it.
++     */
++    static void showRollbackNoteAndWait(final android.app.Activity a) {
++        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
++        a.runOnUiThread(() -> {
++            try {
++                final android.app.AlertDialog d = new android.app.AlertDialog.Builder(a)
++                        .setTitle("The previous version is used")
++                        .setMessage(ROLLBACK_TEXT)
++                        .setPositiveButton("OK", (di, w) -> {})
++                        .setCancelable(true)
++                        .create();
++                d.setCanceledOnTouchOutside(false);
++                d.setOnDismissListener(di -> done.countDown());
++                d.setOnKeyListener((di, code, e) -> {
++                    boolean ours = code == android.view.KeyEvent.KEYCODE_BUTTON_A || code == android.view.KeyEvent.KEYCODE_BUTTON_B
++                            || code == android.view.KeyEvent.KEYCODE_BUTTON_START;
++                    if (!ours) return false;   // Enter, D-pad centre and Back: the dialog's own handling (OK / cancel)
++                    if (e.getAction() == android.view.KeyEvent.ACTION_UP) d.dismiss();
++                    return true;
++                });
++                d.show();
++                android.widget.Button ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
++                if (ok != null) { ok.setFocusable(true); ok.requestFocus(); }
++            } catch (Throwable t) {
++                SekLog.w("library update: the roll-back message could not be shown: " + t);
++                done.countDown();
++            }
++        });
++        try {
++            while (!done.await(1, java.util.concurrent.TimeUnit.SECONDS)) if (a.isFinishing() || a.isDestroyed()) return;
++        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
++    }
++
+     // ---- the first run on a new library ----
+     /** At a launch, before the game starts: a pending new library gets a run record (its end comes from gameEnded). */
+     static void noteLaunch(Context c, File driveC) {
+@@ -189,7 +239,7 @@ public final class SekLibWire {
+         Map<String, String> m = SekAot.read(c);
+         if ("ok".equals(res)) {
+             SekLog.i("library update: the new library proved itself (" + secs + " s, every function matched): the fallback removed");
+-            m.remove("prev_tool"); m.remove("prev_build_stage"); m.remove("prev_lib_id"); m.remove("rolled_back");
++            m.remove("prev_tool"); m.remove("prev_build_stage"); m.remove("prev_lib_id"); m.remove("rolled_back"); m.remove("rolled_back_told");
+         } else {
+             SekLog.w("library update: " + res);
+             if (new File(sek, "libsekaot.so").isFile() && m.containsKey("prev_tool")) {   // the old library is back: its own values too
+@@ -201,6 +251,7 @@ public final class SekLibWire {
+             }
+             m.remove("prev_tool"); m.remove("prev_build_stage"); m.remove("prev_lib_id");
+             m.put("rolled_back", res.replace('\n', ' '));
++            m.remove("rolled_back_told");
+         }
+         SekAot.write(c, m);
+     }

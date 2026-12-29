@@ -1,0 +1,145 @@
+diff -ruN a/llvm/include/llvm/IR/CallingConv.h b/llvm/include/llvm/IR/CallingConv.h
+--- a/llvm/include/llvm/IR/CallingConv.h
++++ b/llvm/include/llvm/IR/CallingConv.h
+@@ -13,6 +13,9 @@
+ #ifndef LLVM_IR_CALLINGCONV_H
+ #define LLVM_IR_CALLINGCONV_H
+ 
++// bb-recomp's register unit ABI is available (CallingConv::BBRUnit; Sekiro port patches/llvm/0001)
++#define LLVM_CALLINGCONV_BBRUNIT 1
++
+ namespace llvm {
+ 
+ /// CallingConv Namespace - This namespace contains an enum with a value for
+@@ -297,6 +300,10 @@
+     /// stateless compartment.
+     CHERIoT_LibraryCall = 127,
+ 
++    /// bb-recomp's register unit ABI (Sekiro port, rebuild-tool patch 0011): an AOT-recompiled x86-64 unit with every guest register in a
++    /// fixed host register on entry and on return; nothing callee-saved but FP and LR. AArch64 only.
++    BBRUnit = 128,
++
+     /// The highest possible ID. Must be some 2^k - 1.
+     MaxID = 1023
+   };
+diff -ruN a/llvm/lib/Target/AArch64/AArch64CallingConvention.h b/llvm/lib/Target/AArch64/AArch64CallingConvention.h
+--- a/llvm/lib/Target/AArch64/AArch64CallingConvention.h
++++ b/llvm/lib/Target/AArch64/AArch64CallingConvention.h
+@@ -58,6 +58,12 @@
+                                       CCValAssign::LocInfo LocInfo,
+                                       ISD::ArgFlagsTy ArgFlags, Type *OrigTy,
+                                       CCState &State);
++bool CC_AArch64_BBR(unsigned ValNo, MVT ValVT, MVT LocVT,
++                    CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
++                    Type *OrigTy, CCState &State);
++bool RetCC_AArch64_BBR(unsigned ValNo, MVT ValVT, MVT LocVT,
++                       CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
++                       Type *OrigTy, CCState &State);
+ bool CC_AArch64_GHC(unsigned ValNo, MVT ValVT, MVT LocVT,
+                     CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
+                     Type *OrigTy, CCState &State);
+diff -ruN a/llvm/lib/Target/AArch64/AArch64CallingConvention.td b/llvm/lib/Target/AArch64/AArch64CallingConvention.td
+--- a/llvm/lib/Target/AArch64/AArch64CallingConvention.td
++++ b/llvm/lib/Target/AArch64/AArch64CallingConvention.td
+@@ -534,6 +534,30 @@
+   CCIfType<[i64], CCAssignToReg<[X19, X20, X21, X22, X23, X24, X25, X26, X27, X28]>>
+ ]>;
+ 
++// bb-recomp register unit ABI (CallingConv::BBRUnit, Sekiro port rebuild-tool patch 0011). The same assignment for arguments and returns,
++// so a value a unit doesn't touch stays in its register through every call: guest rax..r15 in X0-X15, then the next four i64 / pointer
++// values in X20-X23 (bb-recomp passes rip, the image base, the CPUState pointer and an auxiliary value: the target of an indirect call or
++// jump handed to the runtime), guest xmm0-15 in Q0-Q15. X16/X17 are never used: PLT stubs and the linker's range-extension thunks overwrite
++// them between a `bl` and its target. Nor are X18 (platform; the TEB under ARM64EC), X19, X24-X28, X29 and X30. Every argument and result
++// must fit: there is no stack fallback.
++let Entry = 1 in
++def CC_AArch64_BBR : CallingConv<[
++  CCIfType<[iPTR], CCBitConvertToType<i64>>,
++  CCIfType<[v4i32, v8i16, v16i8, v4f32, v2f64, f128], CCBitConvertToType<v2i64>>,
++  CCIfType<[i8, i16, i32], CCPromoteToType<i64>>,
++  CCIfType<[i64], CCAssignToReg<[X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X20, X21, X22, X23]>>,
++  CCIfType<[v2i64], CCAssignToReg<[Q0, Q1, Q2, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15]>>
++]>;
++
++let Entry = 1 in
++def RetCC_AArch64_BBR : CallingConv<[
++  CCIfType<[iPTR], CCBitConvertToType<i64>>,
++  CCIfType<[v4i32, v8i16, v16i8, v4f32, v2f64, f128], CCBitConvertToType<v2i64>>,
++  CCIfType<[i8, i16, i32], CCPromoteToType<i64>>,
++  CCIfType<[i64], CCAssignToReg<[X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X20, X21, X22, X23]>>,
++  CCIfType<[v2i64], CCAssignToReg<[Q0, Q1, Q2, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15]>>
++]>;
++
+ let Entry = 1 in
+ def CC_AArch64_Preserve_None : CallingConv<[
+   // VarArgs are only supported using the C calling convention.
+diff -ruN a/llvm/lib/Target/AArch64/AArch64FrameLowering.cpp b/llvm/lib/Target/AArch64/AArch64FrameLowering.cpp
+--- a/llvm/lib/Target/AArch64/AArch64FrameLowering.cpp
++++ b/llvm/lib/Target/AArch64/AArch64FrameLowering.cpp
+@@ -923,7 +923,8 @@
+   // preserve_none functions may be using X9 to pass arguments,
+   // so prefer to pick an available register below.
+   if (&MF->front() == MBB &&
+-      MF->getFunction().getCallingConv() != CallingConv::PreserveNone)
++      MF->getFunction().getCallingConv() != CallingConv::PreserveNone &&
++      MF->getFunction().getCallingConv() != CallingConv::BBRUnit)
+     return AArch64::X9;
+ 
+   const AArch64Subtarget &Subtarget = MF->getSubtarget<AArch64Subtarget>();
+diff -ruN a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+--- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
++++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+@@ -8946,6 +8946,8 @@
+     reportFatalUsageError("unsupported calling convention");
+   case CallingConv::GHC:
+     return CC_AArch64_GHC;
++  case CallingConv::BBRUnit:
++    return CC_AArch64_BBR;
+   case CallingConv::PreserveNone:
+     // The VarArg implementation makes assumptions about register
+     // argument passing that do not hold for preserve_none, so we
+@@ -9006,6 +9008,8 @@
+   switch (CC) {
+   default:
+     return RetCC_AArch64_AAPCS;
++  case CallingConv::BBRUnit:
++    return RetCC_AArch64_BBR;
+   case CallingConv::ARM64EC_Thunk_X64:
+     return RetCC_AArch64_Arm64EC_Thunk;
+   case CallingConv::CFGuard_Check:
+@@ -9690,6 +9694,7 @@
+   case CallingConv::PreserveMost:
+   case CallingConv::PreserveAll:
+   case CallingConv::PreserveNone:
++  case CallingConv::BBRUnit:
+   case CallingConv::Swift:
+   case CallingConv::SwiftTail:
+   case CallingConv::Tail:
+diff -ruN a/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp b/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp
+--- a/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp
+@@ -94,6 +94,7 @@
+     return CSR_AArch64_NoRegs_SaveList;
+ 
+   case CallingConv::PreserveNone:
++  case CallingConv::BBRUnit:
+     // FIXME: Windows likely need this to be altered for properly unwinding.
+     return CSR_AArch64_NoneRegs_SaveList;
+ 
+@@ -274,7 +275,7 @@
+   if (CC == CallingConv::GHC)
+     // This is academic because all GHC calls are (supposed to be) tail calls
+     return SCS ? CSR_AArch64_NoRegs_SCS_RegMask : CSR_AArch64_NoRegs_RegMask;
+-  if (CC == CallingConv::PreserveNone)
++  if (CC == CallingConv::PreserveNone || CC == CallingConv::BBRUnit)
+     return SCS ? CSR_AArch64_NoneRegs_SCS_RegMask
+                : CSR_AArch64_NoneRegs_RegMask;
+   if (CC == CallingConv::AnyReg)
+@@ -685,6 +686,8 @@
+     report_fatal_error("Unsupported calling convention.");
+   case CallingConv::GHC:
+     return HasReg(CC_AArch64_GHC_ArgRegs, Reg);
++  case CallingConv::BBRUnit:
++    return HasReg(CC_AArch64_BBR_ArgRegs, Reg);
+   case CallingConv::PreserveNone:
+     if (!MF.getFunction().isVarArg())
+       return HasReg(CC_AArch64_Preserve_None_ArgRegs, Reg);

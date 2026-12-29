@@ -1,0 +1,33 @@
+Sekiro port, 2026-12-24 (our design after our review of 0059): the game's real exit code. With
+SEK_EXITWAIT=1 in the container and C:\sek\sek_exitwait.exe present (tools/exitwait), that program runs as a second Wine process
+next to the game, 5 s after it, and writes sekiro.exe's full exit code to C:\sek\sek_exitwait.log. The game's own command is
+unchanged. Off by default.
+
+diff --git a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+index c5893f3..d4024fb 100644
+--- a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
++++ b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+@@ -563,6 +563,23 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
+         // Sekiro port: SEK_WINELOG=1 (container environment) copies Wine's stdout/stderr to logcat (tag SekWine).
+         if ("1".equals(execEnvVars.get("SEK_WINELOG"))) ProcessHelper.addDebugCallback(line -> Log.i("SekWine", line));
+ 
++        // Sekiro port (0061, 2026-12-24): the game's real exit code. With SEK_EXITWAIT=1 in the container and C:\sek\sek_exitwait.exe
++        // present, that small program runs as a second Wine process next to the game (the game's own command is unchanged): it finds
++        // sekiro.exe by name, waits on it with SYNCHRONIZE and query rights only, and writes the full exit code to
++        // C:\sek\sek_exitwait.log. It ends with the game (or after 3 minutes without one). Started 5 s later, so Wine's own start
++        // is not raced. Off by default.
++        if ("1".equals(execEnvVars.get("SEK_EXITWAIT")) && overriddenCommand.isEmpty() && command.endsWith(guestExecutable)
++                && new File(rootDir, "home/xuser/.wine/drive_c/sek/sek_exitwait.exe").isFile()) {
++            final String waitCommand = command.substring(0, command.length() - guestExecutable.length()) + "wine C:\\sek\\sek_exitwait.exe";
++            final String[] waitEnv = execEnvVars.toStringArray();
++            final File waitDir = rootDir;
++            new Thread(() -> {
++                try { Thread.sleep(5000); } catch (InterruptedException ignored) {}
++                int waitPid = ProcessHelper.exec(waitCommand, waitEnv, waitDir, null);
++                Log.i("SekExitWait", "exit waiter started (pid " + waitPid + "): " + waitCommand);
++            }, "SekExitWait").start();
++        }
++
+         return ProcessHelper.exec(command, execEnvVars.toStringArray(), rootDir, (status) -> {
+             synchronized (lock) {
+                 pid = -1;

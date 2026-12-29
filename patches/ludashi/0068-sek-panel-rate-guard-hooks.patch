@@ -1,0 +1,34 @@
+Sekiro port (0068, 2026-12-24): the 120 Hz guard's hooks in the activity (our notes). onPause,
+onUserLeaveHint (Home, recents) and entering picture-in-picture tell com.sekirorecomp.menu.PanelRate first, so the panel goes
+back to 60 Hz before anything else there. Resume, destroy, the screen, the display mode, the first picture and the game end reach
+the guard without the activity (lifecycle callbacks, a receiver, a display listener, GameWatch). The guard is off unless
+files/sek/panel120 exists: then these calls return at once. Never changes a system setting. A test APK after 0.2.3-test1.
+
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -947,6 +947,7 @@
+ 
+     @Override
+     public void onPause() {
++        com.sekirorecomp.menu.PanelRate.leaving(this, "pause");   // Sekiro port (0068): the 120 Hz guard names 60 first
+         if (sekControls != null) sekControls.release();   // Sekiro port: the controls
+         if (taskManagerSidebar != null) taskManagerSidebar.stop();
+         if (sekSecond != null) sekSecond.onPause();   // Sekiro port: the second screen
+@@ -983,9 +984,17 @@
+         enterPictureInPictureMode(builder.build());
+     }
+ 
++    // Sekiro port (0068): Home or recents: the 120 Hz guard names 60 before anything else (off unless files/sek/panel120)
++    @Override
++    protected void onUserLeaveHint() {
++        com.sekirorecomp.menu.PanelRate.leaving(this, "leave hint");
++        super.onUserLeaveHint();
++    }
++
+     @Override
+     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode,
+             Configuration newConfig) {
++        if (isInPictureInPictureMode) com.sekirorecomp.menu.PanelRate.leaving(this, "picture-in-picture");   // Sekiro port (0068)
+         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+         if (xServerView == null) return;
+         xServerView.setPipMode(isInPictureInPictureMode);

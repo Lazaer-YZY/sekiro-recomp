@@ -1,0 +1,391 @@
+Sekiro port (0088): what a public version of the app needs, together with the longer file list in 0012 and the texts in 0005, 0079 to 0081.
+- "About and licences" (com.sekirorecomp.menu.AboutPage) below the buttons of every page of the launcher; the download page names the licence
+  of each file.
+- Winlator's Steam entry and its shop pages are no longer reachable: of no use here, and one of them downloads a Steam emulator. The report
+  button on Winlator's own About page leads to this project.
+- The recompiler package: a line "same-libraries-as <sha256>" in its VERSION makes it count as that older tool, whose libraries it was proven to
+  make byte for byte; no phone builds its library again because of it.
+- An open build of another package that does not go on takes its progress with it, and over a library that holds only a part of the game this
+  package's build of the whole game starts (before: nothing built, and the part stayed for good).
+- A build that goes on in the background no longer shows the first build's page for a second (seen on the Thor: the service was quicker than the check).
+- The recompiler no longer counts as one of the game's processes (its command line names sekiro.exe): quitting the game killed or froze a
+  build that had started in the same moment; a frozen one stood still until the next start of the game.
+- A game started right after another one ended pauses the background build (before: the recompiler ran beside it); a running build looks for a
+  game every 30 s as well.
+- Right after a game the background build waits for its memory to come free instead of giving up.
+Upstream's launcher pictures (res/mipmap-*dpi) leave the work copy through patches/ludashi/remove.txt.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAot.java b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+index 9e1c46f..1159ba5 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAot.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAot.java
+@@ -126,18 +126,11 @@ public final class SekAot {
+     /** Called by SekSetup at every start: the state for this exe and library (no build running). */
+     /** This APK's recompiler version from assets aot/data/VERSION ("compiler/tool sha/data hash", short), or "" without one. */
+     public static String apkTool(Context ctx) {
+-        String compiler = "", tool = "", data = "";
+         try (java.io.InputStream in = ctx.getAssets().open("aot/data/VERSION")) {
+-            for (String l : new String(SekSetup.readFully(in), StandardCharsets.UTF_8).split("\n")) {
+-                String[] w = l.trim().split("\\s+");
+-                if (w.length >= 2 && w[0].equals("compiler")) compiler = w[1];
+-                if (w.length >= 2 && w[0].equals("data")) data = w[1].substring(0, Math.min(8, w[1].length()));
+-                if (w.length >= 4 && w[0].equals("tool") && w[2].equals("sha256")) tool = w[3].substring(0, Math.min(8, w[3].length()));
+-            }
++            return SekLibUpdate.toolOf(new String(SekSetup.readFully(in), StandardCharsets.UTF_8));   // 0088: with "same-libraries-as"
+         } catch (Exception e) {
+             return "";
+         }
+-        return compiler + "/" + tool + "/" + data;
+     }
+ 
+     /** The runtime's load lines of the last run (SEK_AOT_STATUS=C:\sek\aot_status.txt): a line ending in
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+index bba362c..1556f9d 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -75,8 +75,12 @@ public class SekAotBuildService extends Service {
+         if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+     }
+ 
++    /** 0088: when the last start of a game was announced (ms since boot). */
++    static volatile long launchSeen;
++
+     /** "Play now" (the JIT): stop the tool now, resume when the game has ended. */
+     public static void pauseForGame(Context ctx) {
++        launchSeen = android.os.SystemClock.elapsedRealtime();   // 0088: before the flag: a wait for an older game's end begins again
+         if (!running) return;
+         pauseForGame = true;
+         Process p = child;
+@@ -142,7 +146,7 @@ public class SekAotBuildService extends Service {
+         if (logFile.length() > (2L << 20)) logFile.delete();
+         try (PrintWriter log = new PrintWriter(new FileWriter(logFile, true), true)) {
+             log.println("---- " + new java.util.Date() + " " + Build.MANUFACTURER + " " + Build.MODEL + ", exe " + sha);
+-            int jobsCap = SekAotBuild.MAX_JOBS, attempts = 0;
++            int jobsCap = SekAotBuild.MAX_JOBS, attempts = 0, memWaits = 0;
+             File stage1Done = new File(work, ".stage1_installed");
+             stage = !(SekAot.twoStage(this) && SekAotBuild.hasHot(new File(data, "build.txt"))) ? 0 : stage1Done.isFile() ? 2 : 1;
+             // 0081: over a stage-1 library of another package the new build runs in one stage too; that stage 1 stays in use
+@@ -163,7 +167,9 @@ public class SekAotBuildService extends Service {
+             { Map<String, String> bm = SekAot.read(this); bm.put("build_tool", SekAot.apkTool(this)); SekAot.write(this, bm); }   // 0081: who began it
+             while (true) {
+                 if (cancel) { state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return; }
+-                if (pauseForGame) { waitForGameEnd(log); pauseForGame = false; }
++                // 0088: a start announced while an older game's end is awaited counts too: its process is not there yet at that look (S10, 2026-12-28:
++                // Quit Game and at once a new start: the recompiler ran beside the game)
++                while (pauseForGame && !cancel) { long seen = waitForGameEnd(log); pauseForGame = false; if (launchSeen > seen) pauseForGame = true; else resumeNote(log); }
+                 gatePaused = false;
+                 if (!SekLibWire.off(this) && (stage == 2 || keepLib)) {   // 0081: a build in the background waits for the power and heat limits
+                     String why;
+@@ -180,6 +186,16 @@ public class SekAotBuildService extends Service {
+                         SekAotBuild.memModel(new File(data, "build.txt")), resuming);
+                 plan.jobs = Math.min(plan.jobs, jobsCap);
+                 log.println("plan: " + plan);
++                // 0088: right after a game its memory is not free yet (S10, 2026-12-28: 2.1 GB at the quit, 5.1 GB 20 s later): wait for it, in the
++                // background up to 10 min, on the first build's page up to 1 min, before giving up with the message
++                if (plan.refusal != null && plan.refusal.contains("free memory") && memWaits < (stage == 2 || keepLib ? 40 : 4)) {
++                    if (memWaits++ == 0) SekLog.i("AOT build: waiting for free memory: " + plan.refusal);
++                    state("building", -1, "Paused: waiting for free memory", null);
++                    notifyNow(-1, "Paused: waiting for free memory");
++                    for (int i = 0; i < 15 && !cancel && !pauseForGame; i++) Thread.sleep(1000);
++                    continue;
++                }
++                memWaits = 0;
+                 if (plan.refusal != null) { fail("Not enough room to recompile now: " + plan.refusal + ". The game runs meanwhile, slower."); return; }
+                 int rc = runTool(exe, data, work, plan, log);
+                 if (rc == 0 && stage == 1 && !"hot".equals(toolStage)) {   // the tool did not run the hot stage: it built everything
+@@ -228,6 +244,10 @@ public class SekAotBuildService extends Service {
+                 try {
+                     while (true) {
+                         Thread.sleep(30000);
++                        if (gameRunning()) {   // 0088: the safety net: never beside a game, however it was started
++                            SekLog.w("AOT build: a game runs beside it: paused");
++                            pauseForGame = true; Process q = child; if (q != null) q.destroy(); return;
++                        }
+                         String w = SekLibWire.gateNow(this, true);
+                         if (w != null) { gatePaused = true; SekLog.i("AOT build: paused (" + w + ")"); Process q = child; if (q != null) q.destroy(); return; }
+                     }
+@@ -375,11 +395,18 @@ public class SekAotBuildService extends Service {
+     String readAsset(String p) throws IOException { try (InputStream in = getAssets().open(p)) { return new String(SekSetup.readFully(in), StandardCharsets.UTF_8); } }
+ 
+     /** Waits until no Wine process of this app runs (the game ended), checking every 10 s. */
+-    void waitForGameEnd(PrintWriter log) throws InterruptedException {
++    /** Waits until no game runs; returns when one was last seen (ms since boot), or when the wait began if none came. 0088: a start announced
++     *  after that is of a newer game, whose process may not be there yet (launchSeen). */
++    long waitForGameEnd(PrintWriter log) throws InterruptedException {
++        long seen = android.os.SystemClock.elapsedRealtime();
+         state("building", -1, "Paused while you play", null);
+         notifyNow(-1, "Paused while you play: continues when the game ends");
+         for (int i = 0; i < 18 && !cancel && !gameRunning(); i++) Thread.sleep(5000);   // the game starts (up to 90 s)
+-        while (!cancel && gameRunning()) Thread.sleep(10000);
++        while (!cancel && gameRunning()) { seen = android.os.SystemClock.elapsedRealtime(); Thread.sleep(10000); }
++        return seen;
++    }
++
++    private void resumeNote(PrintWriter log) {
+         log.println("game ended: resuming");
+         SekLog.i("AOT build: the game ended, resuming");
+     }
+@@ -390,6 +417,7 @@ public class SekAotBuildService extends Service {
+         for (File p : procs) {
+             try {
+                 String cmd = new String(Files.readAllBytes(new File(p, "cmdline").toPath()), StandardCharsets.UTF_8);
++                if (cmd.contains("libsekrecomp")) continue;   // 0088: our own recompiler names sekiro.exe on its command line
+                 if (cmd.contains("wineserver") || cmd.toLowerCase(java.util.Locale.ROOT).contains("sekiro.exe")) return true;
+             } catch (Exception ignored) {
+             }
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index f92bbbe..e31a315 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -86,6 +86,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+     @Override
+     protected void onDestroy() {
+         worker.shutdown();
++        if (aboutPage != null) try { aboutPage.dismiss(); } catch (Exception ignored) {}   // 0088
+         super.onDestroy();
+     }
+ 
+@@ -185,9 +186,18 @@ public class SekLauncherActivity extends AppCompatActivity {
+             bt.setOnClickListener(l);
+             buttons.addView(bt, new LinearLayout.LayoutParams(-1, -2));
+             if (buttons.getChildCount() == 1) bt.requestFocus();   // pad: the first button has the focus
++            if (label.startsWith("Quit") && com.sekirorecomp.menu.AboutPage.available(this)) {   // 0088: the last button of every page: this one below it
++                Button about = new Button(this);
++                about.setText("About and licences");
++                about.setAllCaps(false);
++                about.setOnClickListener(v -> aboutPage = com.sekirorecomp.menu.AboutPage.show(this));
++                buttons.addView(about, new LinearLayout.LayoutParams(-1, -2));
++            }
+         });
+     }
+ 
++    android.app.Dialog aboutPage;   // 0088: closed with this screen
++
+     // ---- the flow ----
+     void next() {
+         if (busy) return;
+@@ -244,7 +254,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+ 
+     void askFileAccess() {
+         show("The game runs from your own files, in place.",
+-                "Sekiro Recomp needs access to all files to read your game folder (nothing in it is changed).", false);
++                "Sekiro Recomp needs access to all files to read your game folder. The game's files are not changed; the app adds the folders saves and reports beside them. "
++                        + "If Android shows a list of apps: switch on Sekiro Recomp there, then come back.", false);
+         button("Allow access", v -> {
+             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                 try {
+@@ -344,7 +355,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+ 
+     String sources(List<SekDownloads.Item> items) {
+         StringBuilder sb = new StringBuilder();
+-        for (SekDownloads.Item it : items) sb.append("\n• ").append(it.label).append(", ").append(mb(it.size()));
++        for (SekDownloads.Item it : items) sb.append("\n• ").append(it.label).append(", ").append(mb(it.size())).append(" (licence: ").append(it.licence).append(")");
+         return sb.toString();
+     }
+ 
+@@ -536,15 +547,24 @@ public class SekLauncherActivity extends AppCompatActivity {
+             SekSettings.put(this, SekAot.RUN_SHA, sha);
+             SekSettings.put(this, SekAot.RUN_DRIVE_C, driveC.getPath());
+             SekLog.i("setup done in " + (System.currentTimeMillis() - t0) + " ms");
++            boolean behind = false;   // 0088: a build in the background was just asked for: never the first build's page, whatever the service has set by now
+             if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()
+-                    && "drop".equals(SekLibWire.openBuild(this, SekAot.read(this)))) SekLibWire.dropOldBuild(this, sha);   // 0081
++                    && "drop".equals(SekLibWire.openBuild(this, SekAot.read(this)))) {   // 0081
++                SekLibWire.dropOldBuild(this, sha);
++                if (SekLibWire.oldStage1(this, sha, driveC)) {   // 0088: only a part of the game is recompiled: this package makes all of it, in one stage over that part
++                    SekLog.i("AOT build: the whole game is built with this app's recompiler in the background (paused while the game runs); the part in use stays until then");
++                    SekAotBuildService.start(this, runExe, sha, driveC, true);
++                    behind = true;
++                }
++            }
+             if (SekAot.canBuild(this) && SekAot.stage2Left(this, sha) && !SekAotBuildService.isRunning()
+                     && !"drop".equals(SekLibWire.openBuild(this, SekAot.read(this)))) {
+                 SekLog.i("AOT build: " + ("1".equals(SekAot.read(this).get("rebuild_left")) ? "the rebuild" : "stage 2")
+                         + " continues in the background (paused while the game runs)");
+                 SekAotBuildService.start(this, runExe, sha, driveC, true);
++                behind = true;
+             }
+-            if (SekAot.canBuild(this) && ((SekAotBuildService.isRunning() && !SekAotBuildService.inStage2()) || SekAot.needsBuild(this, sha, driveC))) {
++            if (!behind && SekAot.canBuild(this) && ((SekAotBuildService.isRunning() && !SekAotBuildService.inStage2()) || SekAot.needsBuild(this, sha, driveC))) {
+                 ui.post(() -> buildScreen(c, desktop, runExe, sha, driveC));
+                 return;
+             }
+@@ -602,9 +622,10 @@ public class SekLauncherActivity extends AppCompatActivity {
+     void buildScreen(Container c, File desktop, File runExe, String sha, File driveC) {
+         SekSetupService.stop(this);
+         if (!SekAotBuildService.isRunning()) SekAotBuildService.start(this, runExe, sha, driveC);
+-        show("Recompiling the game for this phone", "Once per game version: about 1 to 2.5 hours, depending on the phone. It continues if you leave the app. "
+-                + "You can play now: the game runs slower until the build finishes, and the build continues when you quit the game.", true);
+-        button("Play now (slower until the build finishes)", v -> { SekAotBuildService.pauseForGame(this); launch(c, desktop); });
++        show("Recompiling the game for this phone", "Once per game version. After the first part, about 10 to 30 minutes, the game starts by itself; the rest is done while you are not playing "
++                + "(1 to 2.5 hours in all, depending on the phone). It continues if you leave the app. "
++                + "You can play now: the game runs slower until the first part is done, and the build continues when you quit the game.", true);
++        button("Play now (slower until the first part is done)", v -> { SekAotBuildService.pauseForGame(this); launch(c, desktop); });
+         button("Quit (the build continues)", v -> finish());
+         Runnable[] poll = new Runnable[1];
+         poll[0] = () -> {
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+index 67f046a..003767f 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+@@ -35,17 +35,31 @@ public final class SekLibUpdate {
+     }
+ 
+     /** The installed library's identity: tool sha and data hash of the package that built it (assets/aot/data/VERSION, read there and
+-     *  stored at install), e.g. "7745ea0f/1b06df10"; "" when either is missing. */
++     *  stored at install), e.g. "7745ea0f/1b06df10"; "" when either is missing.
++     *  0088: a package with the line "same-libraries-as <sha256>" was proven to make the same libraries as that older tool, byte for byte; it
++     *  counts as that tool everywhere, so no phone builds its library again because of it. */
+     public static String libId(String versionText) {
+-        String tool = "", data = "";
++        String tool = "", same = "", data = "";
+         if (versionText != null) for (String l : versionText.split("\n")) {
+             String[] w = l.trim().split("\\s+");
+             if (w.length >= 4 && w[0].equals("tool") && w[2].equals("sha256")) tool = w[3].substring(0, Math.min(8, w[3].length()));
++            if (w.length >= 2 && w[0].equals("same-libraries-as") && w[1].matches("[0-9a-fA-F]{8,64}")) same = w[1].substring(0, 8).toLowerCase(Locale.ROOT);
+             if (w.length >= 2 && w[0].equals("data")) data = w[1].substring(0, Math.min(8, w[1].length()));
+         }
++        if (!tool.isEmpty() && !same.isEmpty()) tool = same;
+         return tool.isEmpty() || data.isEmpty() ? "" : tool + "/" + data;
+     }
+ 
++    /** 0088: the tool string of a package ("compiler/tool sha/data hash", SekAot.apkTool) from its VERSION text, with the same rule as libId. */
++    public static String toolOf(String versionText) {
++        String compiler = "", id = libId(versionText);
++        if (versionText != null) for (String l : versionText.split("\n")) {
++            String[] w = l.trim().split("\\s+");
++            if (w.length >= 2 && w[0].equals("compiler")) compiler = w[1];
++        }
++        return id.isEmpty() ? "" : compiler + "/" + id;
++    }
++
+     /** The first start's proof: aot_status.txt has "functions N: matched N, changed 0" with N > 0. */
+     public static boolean firstStartGood(String status) {
+         if (status == null) return false;
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+index 9456a78..9bc0e5c 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+@@ -150,7 +150,9 @@ public final class SekLibWire {
+         boolean had = work.isDirectory();
+         SekAotBuildService.deleteTree(work);
+         Map<String, String> m = SekAot.read(c);
+-        if (m.remove("rebuild_left") != null | m.remove("build_tool") != null) SekAot.write(c, m);
++        boolean ch = false;
++        for (String k : new String[] {"rebuild_left", "build_tool", "stage2_percent", "stage2_stage", "stage2_error", "stage2_active_s", "stage2_left"}) ch |= m.remove(k) != null;   // 0088: its progress too
++        if (ch) SekAot.write(c, m);
+         if (had) SekLog.i("AOT build: the open build of another recompiler package does not go on (its work folder removed); the library in use stays");
+     }
+ 
+diff --git a/app/src/main/java/com/winlator/cmod/core/ProcessHelper.java b/app/src/main/java/com/winlator/cmod/core/ProcessHelper.java
+index 9850d89..6cad57d 100644
+--- a/app/src/main/java/com/winlator/cmod/core/ProcessHelper.java
++++ b/app/src/main/java/com/winlator/cmod/core/ProcessHelper.java
+@@ -287,6 +287,9 @@ public abstract class ProcessHelper {
+ 
+             String cmdline = readCmdline(proc, allPids[index]);
+             String haystack = data + " " + cmdline;
++            // Sekiro port (0088): the recompiler names sekiro.exe on its command line but is no part of the game: the end of a game killed or
++            // froze it when it had just started (Thor, 2026-12-28: a build stood at 0 % until it was woken)
++            if (haystack.contains("libsekrecomp")) continue;
+             for (String filter : filterList) {
+                 if (haystack.contains(filter)) {
+                     filteredPids.add(allPids[index]);
+diff --git a/app/src/main/java/com/winlator/cmod/services/NotificationService.java b/app/src/main/java/com/winlator/cmod/services/NotificationService.java
+index 8e8354a..fbbd972 100644
+--- a/app/src/main/java/com/winlator/cmod/services/NotificationService.java
++++ b/app/src/main/java/com/winlator/cmod/services/NotificationService.java
+@@ -92,6 +92,8 @@ public class NotificationService extends Service {
+         // Do not block the service main thread while terminating Wine processes.
+         new Thread(() -> {
+             try {
++                // Sekiro port (0088): the recompiler is no longer on the list below: stopped by its own way (it goes on at the next start)
++                com.sekirorecomp.app.SekAotBuildService.pauseForGame(this);
+                 ProcessHelper.terminateAllWineProcesses();
+                 long deadline = SystemClock.uptimeMillis() + 1500;
+                 while (SystemClock.uptimeMillis() < deadline
+diff --git a/app/src/main/java/com/winlator/cmod/ui/AboutComposeDialog.kt b/app/src/main/java/com/winlator/cmod/ui/AboutComposeDialog.kt
+index ba4591d..8abbfb5 100644
+--- a/app/src/main/java/com/winlator/cmod/ui/AboutComposeDialog.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/AboutComposeDialog.kt
+@@ -77,7 +77,7 @@ object AboutComposeDialog {
+                         }
+                     }
+                     val report: @Composable (Modifier) -> Unit = { modifier ->
+-                        OutlinedButton(onClick = { uri.openUri("https://github.com/StevenMXZ/Winlator-Ludashi/issues") },
++                        OutlinedButton(onClick = { uri.openUri("https://github.com/Lazaer-YZY/sekiro-recomp") },
+                             modifier = modifier, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
+                             Text(uiStr(R.string.app_info_report_issue), style = MaterialTheme.typography.labelMedium)
+                         }
+diff --git a/app/src/main/java/com/winlator/cmod/ui/library/BitmapComposeCompat.kt b/app/src/main/java/com/winlator/cmod/ui/library/BitmapComposeCompat.kt
+index 36c3123..48a9335 100644
+--- a/app/src/main/java/com/winlator/cmod/ui/library/BitmapComposeCompat.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/library/BitmapComposeCompat.kt
+@@ -157,10 +157,6 @@ internal fun LibraryRoot(
+                 Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 30.dp),
+                 verticalArrangement = Arrangement.spacedBy(10.dp)
+             ) {
+-                LibraryAddGamesChoice("Stores", Icons.Outlined.Storefront) {
+-                    showAddGames.value = false
+-                    activity?.startActivity(Intent(activity, com.winlator.cmod.steam.StoresActivity::class.java))
+-                }
+                 LibraryAddGamesChoice("File Manager", Icons.Outlined.FolderOpen) {
+                     showAddGames.value = false
+                     activity?.navigateToMainDestination(R.id.main_menu_file_manager)
+@@ -397,27 +393,6 @@ private fun LibraryFilters(filter: LibraryFilter, select: (LibraryFilter) -> Uni
+         listOf(LibraryFilter.All, LibraryFilter.Favorites, LibraryFilter.Recent).forEach { option ->
+             LibraryFilterChip(option.name, option == filter) { select(option) }
+         }
+-        Box {
+-            OutlinedButton(onClick = { expanded = true }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+-                Icon(Icons.Outlined.SportsEsports, null, Modifier.size(18.dp))
+-                Spacer(Modifier.width(6.dp)); Text(uiStr(R.string.steam_ui_stores)); Icon(Icons.Outlined.ExpandMore, null)
+-            }
+-            DropdownMenu(expanded, { expanded = false }) {
+-                DropdownMenuItem(text = { Text(uiStr(R.string.gog_all_stores)) }, leadingIcon = { Checkbox(mask == 15, null) }, onClick = { stores(if (mask == 15) 0 else 15) })
+-                listOf(1 to uiStr(R.string.gog_local_games), 2 to "Steam", 4 to "GOG", 8 to "itch.io").forEach { (bit, name) ->
+-                    DropdownMenuItem(text = { Text(name) }, leadingIcon = { Checkbox(mask and bit != 0, null) }, onClick = { stores(mask xor bit) })
+-                }
+-                androidx.compose.material3.HorizontalDivider()
+-                DropdownMenuItem(text = { Text(uiStr(R.string.library_show_uninstalled)) },
+-                    leadingIcon = { Checkbox(showUninstalled.value, null) }, onClick = {
+-                        showUninstalled.value = !showUninstalled.value
+-                        context.getSharedPreferences("library_compose_state", 0).edit().putBoolean("show-uninstalled", showUninstalled.value).apply()
+-                    })
+-                DropdownMenuItem(text = { Text(uiStr(R.string.gog_manage_stores)) }, onClick = {
+-                    expanded = false; context.startActivity(Intent(context, com.winlator.cmod.steam.StoresActivity::class.java))
+-                })
+-            }
+-        }
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt b/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt
+index d9fdbdb..a319e82 100644
+--- a/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/settings/SettingsComposeHost.kt
+@@ -241,11 +241,6 @@ private fun SettingsScreen(model: SettingsModel, callbacks: SettingsCallbacks) {
+             item("theme") { WinlatorThemePreferenceCard() }
+             item("language") { GroupCard { AppLanguagePreference() } }
+ 
+-            item("stores") {
+-                NavigationRow(Icons.Outlined.Storefront, uiStr(R.string.steam_ui_stores), null) {
+-                    context.startActivity(Intent(context, com.winlator.cmod.steam.StoresActivity::class.java))
+-                }
+-            }
+             item("environment-title") { SectionTitle(uiStr(R.string.ui_environments)) }
+             item("components") {
+                 NavigationRow(Icons.Outlined.Apps, uiStr(R.string.ui_components), null, callbacks::onOpenComponents)
+diff --git a/app/src/main/res/menu/main_menu.xml b/app/src/main/res/menu/main_menu.xml
+index 6f64042..c2f1068 100644
+--- a/app/src/main/res/menu/main_menu.xml
++++ b/app/src/main/res/menu/main_menu.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <menu xmlns:android="http://schemas.android.com/apk/res/android">
+     <group android:checkableBehavior="single">
+-        <item android:icon="@drawable/icon_shortcut" android:id="@+id/main_menu_steam" android:title="Steam" />
++        <item android:icon="@drawable/icon_shortcut" android:id="@+id/main_menu_steam" android:title="Steam" android:visible="false" />
+         <item android:icon="@drawable/icon_shortcut" android:id="@+id/main_menu_shortcuts" android:title="@string/shortcuts" />
+         <item android:icon="@drawable/icon_menu_file_manager" android:id="@+id/main_menu_file_manager" android:title="File Manager" />
+         <item android:icon="@drawable/icon_menu_container" android:id="@+id/main_menu_containers" android:title="@string/containers" />

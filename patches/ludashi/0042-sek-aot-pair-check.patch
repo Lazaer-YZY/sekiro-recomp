@@ -1,0 +1,57 @@
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index e02cb2b..b4755c8 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -462,6 +462,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+             String aot = s.importAot(c, exe.getParentFile());
+             SekAot.noteRuntime(this, SekSetup.driveC(c));   // the runtime's verdict on the library from the last run
+             SekAot.noteStart(this, rep.optString("sha256"), aot, "pc", null);   // the Menu's "Recompiled code" row (files/sek/aot_build.ini)
++            aot = sekPairCheck(s, c, aot);   // Sekiro port (0042): the FEX DLL and the library belong together, else the JIT
+             s.applyEnv(c, aot, mods);
+             s.firstGraphicsConfig(c, 1280, 720);
+             File desktop = s.writeShortcut(c, exe);
+@@ -491,6 +492,44 @@ public class SekLauncherActivity extends AppCompatActivity {
+         }
+     }
+ 
++    /**
++     * Sekiro port (patch 0042; 2026-12-22): the game never runs a library with a FEX DLL that was not
++     * made for it (com.sekirorecomp.menu.DllLibCheck, by what the library needs). On a mismatch the app's own DLL is copied into
++     * C:\\sek again and checked once more; if it still fails this start runs on the JIT: no SEK_AOT_LIB, and aot_build.ini gets
++     * pair_fail= (the Menu then adds no SEK_AOT_LIB either) plus needs_rebuild=1 with the reason (the Menu's "Rebuild needed").
++     * The library is left where it is, so no phone build starts because of this. One log line per start.
++     */
++    String sekPairCheck(SekSetup s, Container c, String aot) {
++        java.util.Map<String, String> m = SekAot.read(this);
++        String why = "";
++        if (aot != null) {
++            File driveC = SekSetup.driveC(c), dll = new File(driveC, "sek/libarm64ecfex.dll");
++            File lib = new File(driveC, aot.replaceFirst("^[A-Za-z]:\\\\", "").replace('\\', '/'));
++            why = com.sekirorecomp.menu.DllLibCheck.check(dll, lib);
++            if (!why.isEmpty()) {
++                SekLog.w("AOT pair: " + why + ": the app's own FEX DLL is copied again");
++                try { new File(s.stamps, "pieces." + c.id).delete(); s.installPieces(c); }
++                catch (Exception e) { SekLog.w("AOT pair: copying the app's DLL failed: " + e); }
++                why = com.sekirorecomp.menu.DllLibCheck.check(dll, lib);
++            }
++            String dllSha = "?";
++            try { dllSha = SekSetup.sha256(dll).substring(0, 8); } catch (Exception ignored) {}
++            SekLog.i("AOT pair: DLL " + dllSha + ", library " + lib.length() + " bytes: " + (why.isEmpty() ? "ok" : why + ": this start runs on the JIT"));
++        }
++        String reason = "FEX DLL: " + why;
++        if (!why.isEmpty()) {
++            m.put("pair_fail", why); m.put("needs_rebuild", "1"); m.put("reason", reason);
++            SekAot.write(this, m);
++            return null;
++        }
++        if (m.containsKey("pair_fail")) {
++            if (("FEX DLL: " + m.get("pair_fail")).equals(m.get("reason"))) { m.remove("needs_rebuild"); m.remove("reason"); }
++            m.remove("pair_fail");
++            SekAot.write(this, m);
++        }
++        return aot;
++    }
++
+     /** The on-phone build before the first launch (full speed), with "Play now" (the JIT; pauses the build while the game runs). */
+     void buildScreen(Container c, File desktop, File runExe, String sha, File driveC) {
+         SekSetupService.stop(this);

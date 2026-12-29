@@ -1,0 +1,13 @@
+# Never commit game files or anything made from the player's exe
+*.exe
+*.dll
+*.bdt
+*.bhd
+*.dcx
+*.sl2
+*.apk
+*.keystore
+*.jks
+*.p12
+/out/
+/downloads/

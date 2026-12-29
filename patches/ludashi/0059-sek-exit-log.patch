@@ -1,0 +1,126 @@
+Sekiro port, 2026-12-24: log how the game ended (the game died silently twice on the Thor). Only logs, in
+files/sek/app.log (the Save report includes it and app.prev.log): the exit status or signal of the process the app starts (Wine's
+desktop, not sekiro.exe itself; our own codes 0xAF, 0xAE and DXVK's 0xDEAD named first), and at the launcher's start Android's own
+records of this app's ended processes (API 30+), each once. New class SekExitLog.
+
+diff --git a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+index 953c127..c5893f3 100644
+--- a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
++++ b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+@@ -568,6 +568,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
+                 pid = -1;
+             }
+ 
++            com.sekirorecomp.app.SekExitLog.gameEnded(status);   // Sekiro port (0059): how Wine's desktop process ended, in app.log
+             if (terminationCallback != null)
+                 terminationCallback.call(status);
+         });
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index 136cf92..138663d 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -69,6 +69,7 @@ public class SekLauncherActivity extends AppCompatActivity {
+     protected void onCreate(Bundle b) {
+         super.onCreate(b);
+         SekLog.start(this);
++        SekExitLog.androidExits(this);   // 0059: Android's own records of how this app's processes ended, each once
+         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+         buildUi();
+         // Test hook (debug builds only): am start ... --es exe <path> sets the exe as if it had been picked.
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekExitLog.java b/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
+new file mode 100644
+index 0000000..8bcea5b
+--- /dev/null
++++ b/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
+@@ -0,0 +1,91 @@
++package com.sekirorecomp.app;
++
++import android.app.ActivityManager;
++import android.app.ApplicationExitInfo;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.os.Build;
++
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++
++/**
++ * Sekiro port (patch 0059, 2026-12-24): how the game ended, in the app's log (files/sek/app.log; the Save report includes
++ * it and app.prev.log). Only logs. The game died silently twice on the Thor: nothing said how.
++ *   gameEnded: the status of the process the app starts: Wine's desktop ("wine explorer /desktop=shell,... <start command>"), not
++ *     sekiro.exe itself. When sekiro.exe dies the desktop may live on, so this logs the desktop's end, usually at the
++ *     clean-up. Java gives the exit code, or 128 + the signal when a signal ended it. Wine passes on only the low 8 bits of a
++ *     Windows exit code (0xC0000005, an access violation, arrives as 5). Our own codes come first: FEX ends the game with 0xAF
++ *     (175, a fault in AOT code) or 0xAE (174, an AOT call frame damaged), our DXVK with 0xDEAD (low byte 173, GPU device lost).
++ *   androidExits: at the launcher's start, Android's own records of this app's ended processes (API 30+: reason such as low memory,
++ *     crash, ANR, signal, user request; status; importance; memory), each logged once (the newest time logged is kept in prefs).
++ *     They cover the app's own processes, not Wine's children, so a low-memory kill of the whole app shows here.
++ */
++public final class SekExitLog {
++    private SekExitLog() {}
++
++    private static final String[] SIGNALS = { "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE",
++        "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM" };
++
++    /** From the launcher component's wait thread when the game's process ends. */
++    public static void gameEnded(int status) {
++        String what;
++        if (status == 175) what = "0xAF: a fault in the recompiled (AOT) code (see aot_status.txt)";
++        else if (status == 174) what = "0xAE: an AOT call frame was damaged (see aot_status.txt)";
++        else if (status == 173) what = "0xAD, the low byte of DXVK's 0xDEAD: the GPU device was lost";
++        else if (status > 128 && status <= 128 + 64) {
++            int sig = status - 128;
++            what = "ended by signal " + sig + (sig < SIGNALS.length ? " (" + SIGNALS[sig] + ")" : "");
++        } else if (status == 0) {
++            what = "exit code 0 (a normal end, or the game closed itself without an error code)";
++        } else {
++            what = "exit code " + status + " (Wine passes on the low 8 bits of the Windows exit code: 5 can be an access violation, 0xC0000005)";
++        }
++        SekLog.w("Wine's desktop process ended (not necessarily sekiro.exe itself): status " + status + ": " + what);
++    }
++
++    /** Android's records of this app's ended processes since the last start (API 30+). */
++    public static void androidExits(Context c) {
++        if (Build.VERSION.SDK_INT < 30) return;
++        try {
++            ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
++            List<ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(null, 0, 8);
++            SharedPreferences p = c.getSharedPreferences("sek_exit", Context.MODE_PRIVATE);
++            long last = p.getLong("last", 0), newest = last;
++            SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
++            for (int i = list.size() - 1; i >= 0; i--) {   // oldest first
++                ApplicationExitInfo e = list.get(i);
++                if (e.getTimestamp() <= last) continue;
++                newest = Math.max(newest, e.getTimestamp());
++                SekLog.w("earlier end of " + e.getProcessName() + " (pid " + e.getPid() + ") at " + f.format(new Date(e.getTimestamp()))
++                    + ": " + reason(e.getReason()) + ", status " + e.getStatus() + ", importance " + e.getImportance()
++                    + ", pss " + e.getPss() / 1024 + " MB, rss " + e.getRss() / 1024 + " MB"
++                    + (e.getDescription() != null ? ", \"" + e.getDescription() + "\"" : ""));
++            }
++            if (newest > last) p.edit().putLong("last", newest).apply();
++        } catch (Throwable t) {
++            SekLog.w("Android's exit records not read: " + t);
++        }
++    }
++
++    static String reason(int r) {
++        switch (r) {
++            case ApplicationExitInfo.REASON_ANR: return "ANR (not responding)";
++            case ApplicationExitInfo.REASON_CRASH: return "crash (Java)";
++            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "crash (native)";
++            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "a process it depends on died";
++            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "too much resource use";
++            case ApplicationExitInfo.REASON_EXIT_SELF: return "ended itself";
++            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "start-up failure";
++            case ApplicationExitInfo.REASON_LOW_MEMORY: return "low memory (killed by Android)";
++            case ApplicationExitInfo.REASON_OTHER: return "other (Android)";
++            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "a permission changed";
++            case ApplicationExitInfo.REASON_SIGNALED: return "signal";
++            case ApplicationExitInfo.REASON_USER_REQUESTED: return "user request (swiped away, force stop or update)";
++            case ApplicationExitInfo.REASON_USER_STOPPED: return "user stopped it";
++            default: return "reason " + r;
++        }
++    }
++}
