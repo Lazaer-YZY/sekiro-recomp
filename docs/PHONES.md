@@ -4,7 +4,7 @@ The app has been measured on two devices and played on a third. For all other ch
 
 | Graphics chip | Chips (examples) | State | What we know |
 |---|---|---|---|
-| **Adreno 740** | Snapdragon 8 Gen 2 | **tested** (AYN Thor, Android 13) | Medium, limited to 40 fps: 40 fps on average in a walk and in a boss fight. The device the app is made on |
+| **Adreno 740** | Snapdragon 8 Gen 2 | **tested** (AYN Thor, Android 13) | Medium, limited to 40 fps: averaged 40 fps on a walk, against a group of enemies and in three boss fights. The device the app is made on |
 | **Adreno 640** | Snapdragon 855 | **tested** (Galaxy S10, Android 12, 8 GB) | Low, limited to 30 fps: about 20 fps walking and in a boss fight, about 15 in a large hall. Playable for the patient; the graphics chip is the limit and memory is tight |
 | Adreno 730, 735, 750 | Snapdragon 8 Gen 1, 8s Gen 3, 8 Gen 3 | not tested | same family and driver as the Adreno 740; Auto picks Medium |
 | Adreno 702 to 722 | Snapdragon 4, 6 and 7 class | not tested | Auto picks Low |
@@ -26,18 +26,20 @@ The app has been measured on two devices and played on a third. For all other ch
 
 Whatever you set yourself in the Menu stays.
 
-**40 fps on a 60 Hz screen** is not perfectly even: 40 does not divide into 60, so some pictures stay on the screen twice as long as others. With 30 every picture stays equally long. We recommend a 60 Hz screen setting all the same: one test at 120 Hz ended with a hanging screen, and the cause is not known.
+**40 fps on a 60 Hz screen** is not perfectly even: 40 does not divide into 60, so some pictures stay on the screen twice as long as others. With 30 every picture stays equally long. On a 120 Hz screen 40 divides evenly. Our AYN Thor now runs at 120 Hz and has woken more than 70 times without trouble. Before that its screen hung once, probably because a test had changed the refresh rate while the screen was off. If you change it, do it with the screen on.
 
-**Heat and battery:** the game keeps a phone busy, and 40 fps more than 30. If the phone gets hot, set the limit to 30 in the Menu.
+**Heat and battery:** the game keeps a phone busy, and 40 fps more than 30. In fights at 40 fps the whole AYN Thor used 7 to 10 W, measured on the cable. If the phone gets hot, set the limit to 30 in the Menu.
 
 ## Where the numbers come from
 
 Our own runs, on a charged device. "Late" means that a frame took longer than 33 milliseconds; at 40 fps the goal is 25.
 
 - **AYN Thor, walk at 40 fps:** four times 94 seconds in a late area, version 0.2.4 as installed with the limit set to 40 (this version does that by itself): 40.0 fps, 0.16 to 0.40 % of the frames late, none over 50 milliseconds.
-- **AYN Thor, boss fight at 40 fps:** five fights of 5 to 20 minutes with Gyoubu, with a test build of the same parts in which the player cannot die: 40 fps on average, 1.1 to 2.3 % of the frames late.
+- **AYN Thor, a group of bandits at 40 fps:** 40.0 fps, 0.7 and 3.0 % of the frames late. With the faster processor cores slowed by 11 to 12 %: 0.6 and 0.9 %.
+- **AYN Thor, bosses at 40 fps, with the cores slowed like that:** 40.0 fps. Late frames: Gyoubu 0.6 and 0.9 %, Divine Dragon 0.35 % twice, True Monk 0.2 % in a single start. In the last test builds before 0.3.0, with the cores not slowed, Gyoubu had 1.1 to 3.8 %.
+- **These fights were test starts** with the parts of version 0.3.0 and the second screen off. The player could not die and only guarded.
 - **AYN Thor, long session:** 55 minutes with eleven boss fights, travels and deaths, but at 30 fps: no slower at the end than at the start.
 - **AYN Thor, loading:** 6 to 7 seconds for most travels and for a Continue, about 27 seconds into a large late area.
 - **Galaxy S10 (Low, limit 30):** Gyoubu's arena 19 to 20 fps, the dojo hall in the castle about 15. The walk (20 fps) is from an older version.
 
-**Not measured at 40 fps:** groups of enemies, bosses with many effects, and an hour of play in one go. These are a few places in a large game; in heavier ones, or in a warm room, it can be less.
+**Not measured at 40 fps:** an hour of play in one go, a warm room, the later phases of a boss, a player who attacks, and High on Adreno 8xx. These are a few places in a large game, and heavier ones can be slower.

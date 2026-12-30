@@ -1,0 +1,239 @@
+Sekiro port (0089, GitHub issue 2 "CPU 100% on close", 2026-12-30): the background recompile no longer loads the phone after the player quits.
+Seen on the S10 with 0.3.1: with the second part of the first build (or a rebuild) open, every quit started the recompiler about 5 s later on
+four cores at full load, on battery too, for up to 2.5 hours, and only a force stop ended it. After a swipe from the recent apps the activity
+was no task root any more and ended in AppUtils.restartApplication (exit(0)): the process died with the waiting build in it and Android
+started the service again 6.5 minutes later, with the app closed.
+- SekLibUpdate.gate: a build in the background runs only while the phone charges (before: on battery from 50 % down to 20 %). Unplugged while it
+  runs: it stops within 30 s and goes on at the charger. The first build, on its own page, is as before.
+- The notification of a background build has a Stop button; it stays stopped until the next time the game is played, or "Try again" in the Menu.
+- While it waits for the charger it does not hold the phone awake; plugging in wakes it.
+- A game activity whose task was swiped away only finishes (SekGameService.taskRemoved).
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+index 1556f9d..0e633f0 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -92,6 +92,28 @@ public class SekAotBuildService extends Service {
+         cancel = true;
+         Process p = child;
+         if (p != null) p.destroy();
++        wake();
++    }
++
++    // ---- 0089: waiting without holding the phone awake, and ended at once by Stop or the charger ----
++    private static final Object NAP = new Object();
++    private static void wake() { synchronized (NAP) { NAP.notifyAll(); } }
++    /** Sleeps up to ms; Stop and a charger being plugged in end it early. */
++    private static void nap(long ms) throws InterruptedException { synchronized (NAP) { if (!cancel) NAP.wait(ms); } }
++
++    private void holdAwake(long ms) { PowerManager.WakeLock w = wl; if (w != null) w.acquire(ms); }
++    private void letSleep() { PowerManager.WakeLock w = wl; if (w != null && w.isHeld()) w.release(); }
++
++    /** When the charger was last plugged in: for a minute after it the waiting build looks every 3 s (the battery's own state comes a little later). */
++    private static volatile long plugAt = -60000;
++    /** The charger was plugged in: awake for a minute, enough for the waiting build to look and to hold the phone awake itself. */
++    private final android.content.BroadcastReceiver power = new android.content.BroadcastReceiver() {
++        @Override public void onReceive(Context c, Intent i) { if (running) { plugAt = android.os.SystemClock.elapsedRealtime(); holdAwake(60 * 1000L); wake(); } }
++    };
++
++    @Override public void onCreate() {
++        super.onCreate();
++        registerReceiver(power, new android.content.IntentFilter(Intent.ACTION_POWER_CONNECTED));
+     }
+ 
+     @Override
+@@ -99,8 +121,15 @@ public class SekAotBuildService extends Service {
+         startForeground(ID, note(this, "Recompiling the game for this phone", -1, ""));
+         if (wl == null) {
+             wl = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sekiro:aotbuild");
++            wl.setReferenceCounted(false);   // 0089: held and let go more than once
+             wl.acquire(6 * 3600 * 1000L);
+         }
++        if (intent != null && ACTION_CANCEL.equals(intent.getAction())) {   // 0089: Stop on the notification
++            SekLog.i("AOT build: stopped by the player (notification)");
++            cancel(this);
++            if (!running) { stopForeground(true); stopSelf(startId); }
++            return START_NOT_STICKY;
++        }
+         if (intent == null || !ACTION_START.equals(intent.getAction()) || running) {
+             // 0064: a restart with nothing to do (no intent) must not stay in the foreground holding the wake lock
+             if (!running) { SekLog.i("AOT build: started with nothing to build: stopping"); stopSelf(startId); }
+@@ -127,7 +156,8 @@ public class SekAotBuildService extends Service {
+     public void onDestroy() {
+         Process p = child;
+         if (p != null) p.destroy();
+-        if (wl != null && wl.isHeld()) wl.release();
++        letSleep();
++        try { unregisterReceiver(power); } catch (IllegalArgumentException ignored) {}
+         stopForeground(true);
+         super.onDestroy();
+     }
+@@ -166,7 +196,11 @@ public class SekAotBuildService extends Service {
+             }
+             { Map<String, String> bm = SekAot.read(this); bm.put("build_tool", SekAot.apkTool(this)); SekAot.write(this, bm); }   // 0081: who began it
+             while (true) {
+-                if (cancel) { state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return; }
++                if (cancel) {
++                    // 0089: a build in the background: its percent stays, and nothing starts it but the next game's end or Try again
++                    if (stage == 2 || keepLib) { state("building", -1, "Paused: stopped", "Stopped by you. It goes on after the next time you play."); return; }
++                    state("none", 0, "", "The build was cancelled; it continues from where it stopped next time."); return;
++                }
+                 // 0088: a start announced while an older game's end is awaited counts too: its process is not there yet at that look (S10, 2026-12-28:
+                 // Quit Game and at once a new start: the recompiler ran beside the game)
+                 while (pauseForGame && !cancel) { long seen = waitForGameEnd(log); pauseForGame = false; if (launchSeen > seen) pauseForGame = true; else resumeNote(log); }
+@@ -176,8 +210,11 @@ public class SekAotBuildService extends Service {
+                     while (!cancel && !pauseForGame && (why = SekLibWire.gateNow(this, false)) != null) {
+                         state("building", -1, "Paused: " + why, null);
+                         notifyNow(-1, "Paused: " + why);
+-                        Thread.sleep(30000);
++                        boolean plugged = android.os.SystemClock.elapsedRealtime() - plugAt < 60000;
++                        if (!plugged && why.endsWith("for the charger")) letSleep();   // 0089: it can wait for hours; the charger wakes it
++                        nap(plugged ? 3000 : 30000);
+                     }
++                    holdAwake(6 * 3600 * 1000L);
+                     if (cancel || pauseForGame) continue;
+                 }
+                 boolean resuming = work.list() != null && work.list().length > 0;
+@@ -192,7 +229,7 @@ public class SekAotBuildService extends Service {
+                     if (memWaits++ == 0) SekLog.i("AOT build: waiting for free memory: " + plan.refusal);
+                     state("building", -1, "Paused: waiting for free memory", null);
+                     notifyNow(-1, "Paused: waiting for free memory");
+-                    for (int i = 0; i < 15 && !cancel && !pauseForGame; i++) Thread.sleep(1000);
++                    for (int i = 0; i < 15 && !cancel && !pauseForGame; i++) nap(1000);
+                     continue;
+                 }
+                 memWaits = 0;
+@@ -300,7 +337,7 @@ public class SekAotBuildService extends Service {
+         SekLog.i("AOT build: exit " + rc + ", BBR-DONE " + done + ", " + s + " s");
+         if (rc == 0 && done != null && done == 0) return 0;
+         if (pauseForGame) { state("building", (int) Math.floor(frac * 100), "Paused while you play", null); return rc == 0 ? 143 : rc; }
+-        if (gatePaused) { state("building", (int) Math.floor(frac * 100), "Paused: the phone is warm or the battery is low", null); return rc == 0 ? 143 : rc; }
++        if (gatePaused) { state("building", (int) Math.floor(frac * 100), "Paused: waiting for the charger, or the phone is warm", null); return rc == 0 ? 143 : rc; }
+         if (!SekAotBuild.resumable(rc) || rc == 0)
+             fail("The recompiler stopped (exit " + rc + "): " + (error != null ? error : last) + ". The game still runs, slower. Log: "
+                     + new File(work.getParentFile(), "build.log").getPath());
+@@ -401,8 +438,8 @@ public class SekAotBuildService extends Service {
+         long seen = android.os.SystemClock.elapsedRealtime();
+         state("building", -1, "Paused while you play", null);
+         notifyNow(-1, "Paused while you play: continues when the game ends");
+-        for (int i = 0; i < 18 && !cancel && !gameRunning(); i++) Thread.sleep(5000);   // the game starts (up to 90 s)
+-        while (!cancel && gameRunning()) { seen = android.os.SystemClock.elapsedRealtime(); Thread.sleep(10000); }
++        for (int i = 0; i < 18 && !cancel && !gameRunning(); i++) nap(5000);   // the game starts (up to 90 s)
++        while (!cancel && gameRunning()) { seen = android.os.SystemClock.elapsedRealtime(); nap(10000); }
+         return seen;
+     }
+ 
+@@ -468,7 +505,13 @@ public class SekAotBuildService extends Service {
+             b = new Notification.Builder(ctx, CH);
+         } else b = new Notification.Builder(ctx);
+         b.setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("Sekiro Recomp: recompiling").setContentText(text).setOngoing(true);
+-        b.setProgress(100, Math.max(pct, 0), pct < 0);
++        b.setProgress(100, Math.max(pct, 0), pct < 0 && !text.startsWith("Paused"));
++        if (inStage2() && !cancel) {   // 0089: the background build can be stopped without a force stop
++            android.app.PendingIntent stop = android.app.PendingIntent.getService(ctx, ID,
++                    new Intent(ctx, SekAotBuildService.class).setAction(ACTION_CANCEL),
++                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? android.app.PendingIntent.FLAG_IMMUTABLE : 0));
++            b.addAction(new Notification.Action.Builder(null, "Stop", stop).build());
++        }
+         return b.build();
+     }
+ 
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekGameService.java b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+index 25aaa6b..b1fa792 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekGameService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekGameService.java
+@@ -27,6 +27,11 @@ public final class SekGameService extends Service {
+      *  one's onDestroy; a plain flag would then let the old activity's stop end the service under the restarted game. */
+     private static final java.util.concurrent.atomic.AtomicInteger users = new java.util.concurrent.atomic.AtomicInteger();
+     static volatile boolean requested;
++    /** 0089: the game activities whose task the player swiped away; they only finish (XServerDisplayActivity.finishGameActivity). */
++    private static final java.util.Set<Context> removed = java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
++    private static volatile java.lang.ref.WeakReference<Context> game = new java.lang.ref.WeakReference<>(null);
++    /** By the activity itself: getTaskId() no longer knows the task once it is removed (S10). */
++    public static boolean taskRemoved(android.app.Activity a) { return removed.contains(a); }
+ 
+     public static void start(Context c) { users.incrementAndGet(); requested = true; noteGameTask(c); send(c); }
+ 
+@@ -36,6 +41,7 @@ public final class SekGameService extends Service {
+ 
+     private static void noteGameTask(Context c) {
+         if (!(c instanceof android.app.Activity)) return;
++        game = new java.lang.ref.WeakReference<>(c);   // 0089
+         try {
+             int task = ((android.app.Activity) c).getTaskId();
+             android.app.ActivityManager am = (android.app.ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+@@ -102,6 +108,7 @@ public final class SekGameService extends Service {
+             return;
+         }
+         SekLog.i("game service: the app was swiped away: ending the game");
++        { Context g = game.get(); if (g != null) removed.add(g); }   // 0089
+         // 0064: with a recompile in this process, the game's processes are ended one by one (endPausedWine): the "wine or exe"
+         // list also holds the recompiler (its command line names the exe), which must keep running
+         if (!SekAotBuildService.running) try { com.winlator.cmod.core.ProcessHelper.terminateAllWineProcesses(); } catch (Throwable ignored) {}
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+index 003767f..90ad881 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+@@ -10,13 +10,15 @@ import java.util.Locale;
+ public final class SekLibUpdate {
+     private SekLibUpdate() {}
+ 
+-    /** The limits: start only on a charger or from 50 %, pause below 20 %;
++    /** 0089 (GitHub issue 2, 2026-12-30): only on a charger. Before, it also ran on battery from 50 %: after every quit the phone worked at
++     *  full load (S10: 400 %, four cores) until the player force-stopped the app.
++     *  our limits (12-27): pause below 20 %;
+      *  start below 40.0 C, pause at 45.0 C (battery temperature, tenths of a degree as Android reports it). Stopping and going on is safe:
+      *  the result was byte-identical on the S10 (12-24).
+      *  12-27: a weak charger or a PC's USB counts as charging while the level falls (the S10 lost 10 % in a 96-minute build
+      *  on USB), so the level counts while charging too: below 20 % it pauses even on a charger, and on a charger it starts or goes on
+      *  only from 30 % (10 points above the pause, so it does not flip back and forth). */
+-    static final int START_LEVEL = 50, PAUSE_LEVEL = 20, CHARGING_START_LEVEL = 30, START_TEMP_DECI = 400, PAUSE_TEMP_DECI = 450;
++    static final int PAUSE_LEVEL = 20, CHARGING_START_LEVEL = 30, START_TEMP_DECI = 400, PAUSE_TEMP_DECI = 450;
+ 
+     /**
+      * May the build run now? null = yes, else the reason for the Menu row (it waits and goes on by itself when the reason is gone).
+@@ -27,10 +29,10 @@ public final class SekLibUpdate {
+         if (gameRunning) return "paused while you play";
+         boolean t = tempDeci != Integer.MIN_VALUE, l = level >= 0;
+         if (t && tempDeci >= (running ? PAUSE_TEMP_DECI : START_TEMP_DECI)) return "waiting, the phone is warm";
++        if (!charging) return "waiting for the charger";
+         if (!l) return null;
+-        if (running && level < PAUSE_LEVEL) return charging ? "waiting, the battery is low" : "waiting for the charger";
+-        if (!running && !charging && level < START_LEVEL) return "waiting for the charger";
+-        if (!running && charging && level < CHARGING_START_LEVEL) return "waiting, the battery is low";
++        if (running && level < PAUSE_LEVEL) return "waiting, the battery is low";
++        if (!running && level < CHARGING_START_LEVEL) return "waiting, the battery is low";
+         return null;
+     }
+ 
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+index 9bc0e5c..5a02782 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+@@ -52,7 +52,8 @@ public final class SekLibWire {
+         int lvl = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), sc = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+         int level = lvl < 0 || sc <= 0 ? -1 : lvl * 100 / sc;
+         int plug = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0), st = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+-        boolean charging = plug != 0 || st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL;
++        // 0089: "full" alone is no charger: a phone unplugged at 100 % can still report it; a device without a battery is always on power
++        boolean charging = plug != 0 || st == BatteryManager.BATTERY_STATUS_CHARGING || !b.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true);
+         int t = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+         return SekLibUpdate.gate(false, running, charging, level, t);
+     }
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+index 052ab95..b5fa1ba 100644
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1130,6 +1130,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
+             return;
+         }
+         if (com.sekirorecomp.app.SekGpuLost.reopenLauncher(this, container)) return;   // Sekiro port: the game ended on a lost GPU
++        // Sekiro port (0089): swiped away: the task is gone, so this activity is no task root and the last branch below restarted the app
++        // (exit(0)); a waiting recompile died with it and Android started its service again minutes later, with the app closed (S10)
++        if (com.sekirorecomp.app.SekGameService.taskRemoved(this)) {
++            com.sekirorecomp.app.SekLog.i("the game ended after a swipe: only this activity ends");
++            finish(); return;
++        }
+         Uri referrer = getReferrer();
+         boolean externalLaunch = referrer != null
+                 && "android-app".equals(referrer.getScheme())

@@ -82,9 +82,9 @@ final class AotBuild {
     /** The row's help line. */
     String help() {
         if (rebuilding()) return !bgError().isEmpty() ? bgError() + " The current version is still used; Try again goes on from where it stopped."
-            : "The faster version is being built; the game uses the current one until it is complete. It waits while you play and goes on when you quit the game.";
+            : "The faster version is being built; the game uses the current one until it is complete. It goes on while the phone charges and you are not playing.";
         if (finishing()) return !bgError().isEmpty() ? bgError() + " The game plays as now; Try again goes on from where it stopped."
-            : "Playable now: the rest of the game is still being recompiled. It waits while you play and goes on when you quit the game.";
+            : "Playable now: the rest of the game is still being recompiled. It goes on while the phone charges and you are not playing.";
         if (rolledBack()) return "The faster version did not start properly on this phone, so the previous one is used again. Nothing is lost. "
             + "Advanced > Save report writes a file you can send us; Rebuild tries again.";
         if (otherStage1()) return "Playable now: the most used part of the game is recompiled. Rebuild recompiles all of it.";

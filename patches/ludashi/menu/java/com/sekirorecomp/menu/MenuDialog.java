@@ -105,6 +105,9 @@ final class MenuDialog {
     private LinearLayout left, right;
     private ScrollView scroll;
     private TextView hintLine, keysLine, pause, quit, apply, cancel;
+    private TextView signature;      // left of Cancel: the project's public page (as another port's Menu, its patch 0553)
+    private static final String SIGNATURE = "Lazaer-YZY";
+    private static final String PROJECT_PAGE = "https://github.com/Lazaer-YZY/sekiro-recomp";
     private MenuRows.Choice editing;
     private Dialog dialog;
     private final List<View> laidOut = new ArrayList<>();
@@ -644,7 +647,7 @@ final class MenuDialog {
     void show() {
         hintLine = MenuRows.text(activity, "", 12, 0xFFBBBBBB);
         hintLine.setSingleLine(false);
-        hintLine.setMaxLines(2);
+        hintLine.setMaxLines(3);   // most need 1 or 2; the longest needs 3 beside "Apply and restart" on a screen 760 dp wide or less
         pause = null;
         buildRows();
 
@@ -711,7 +714,21 @@ final class MenuDialog {
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.addView(hintLine);
         keysLine = MenuRows.text(activity, KEYS, 11, 0xFF777777);
-        texts.addView(keysLine);
+        LinearLayout legend = new LinearLayout(activity);
+        legend.setOrientation(LinearLayout.HORIZONTAL);
+        legend.setGravity(Gravity.CENTER_VERTICAL);
+        legend.addView(keysLine, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // the signature, small and dim, on every tab; a tap or X opens the project's page, the Menu stays as it is behind it. On the keys'
+        // line, so that the help above keeps its width (beside Cancel it cut the longer texts; DS2's Menu has it here too)
+        signature = barButton(SIGNATURE + " \u00b7 GitHub", 0xFF8FA8C0);
+        signature.setTextSize(11);
+        signature.setPadding(dp(10), dp(7), dp(10), dp(7));
+        signature.setSingleLine(true);
+        signature.setContentDescription(SIGNATURE + " on GitHub");
+        signature.setOnFocusChangeListener((v, has) -> { if (has) hintLine.setText("Opens " + PROJECT_PAGE.substring("https://".length())); });
+        signature.setOnClickListener(v -> m.openPage(PROJECT_PAGE));
+        legend.addView(signature);
+        texts.addView(legend, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         bottom.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         cancel = barButton("Cancel", 0xFFDDDDDD);
         apply = barButton("Apply", MenuRows.AMBER);
@@ -935,9 +952,9 @@ final class MenuDialog {
             if (dx > 0 && f == pause) to = quit;
             else if (dx < 0 && f == quit) to = pause;
             else if (dy > 0) to = f == quit && !r.isEmpty() ? r.get(0) : !l.isEmpty() ? l.get(0) : cancel;
-        } else if (f == cancel || f == apply) {
-            if (dx > 0 && f == cancel) to = apply;
-            else if (dx < 0 && f == apply) to = cancel;
+        } else if (f == signature || f == cancel || f == apply) {
+            if (dx > 0) to = f == signature ? cancel : f == cancel ? apply : null;
+            else if (dx < 0) to = f == apply ? cancel : f == cancel ? signature : null;
             else if (dy < 0) {
                 List<View> col = f == apply && !r.isEmpty() ? r : l;
                 to = col.isEmpty() ? pause : col.get(col.size() - 1);

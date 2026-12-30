@@ -18,7 +18,7 @@ If one of these hits you, please send a report (Menu > Advanced > Save report): 
 ## Speed and stutter
 
 - **The first visit to an area stutters** while shaders are prepared. Later visits are smoother. The app prepares more than 800 of them at the first start (about 1,000 at Low on Adreno 6xx chips), which takes about a minute on a Galaxy S10; what is not among them still stutters once. In our one test of this, the opening of a boss fight on the AYN Thor at High, new smoke and spark effects caused no hitch. Loading an area still gave some slow frames. Medium and Adreno 8xx phones were not part of that test.
-- **The frame limit is not reached everywhere.** The AYN Thor ran at 40 fps on average in the walk and the boss fight we measured; groups of enemies and bosses with many effects are not measured, and the Galaxy S10 stays well below its 30. See [which phones](PHONES.md).
+- **The frame limit is not reached everywhere.** In our tests the AYN Thor averaged 40 fps on a walk, against a group of enemies and in three boss fights, with up to 4 frames in 100 late. Heavier places can be slower, and we have not measured long sessions at 40 fps. The Galaxy S10 stays well below its 30. See [which phones](PHONES.md).
 - **40 fps looks slightly uneven on a 60 Hz screen,** even when it is held. Set the limit to 30 if it bothers you (Menu > Performance > Frame rate).
 - **High on Adreno 8xx phones is new and not measured.** If the game is slow or the phone gets hot, choose Medium.
 - **Travelling and dying** freeze the picture for a moment before the loading screen (about a quarter of a second on the AYN Thor).

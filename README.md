@@ -2,7 +2,7 @@
 
 An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Snapdragon phones and handhelds. You bring your own copy of the game. There are no game files here or in the app.
 
-**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.1, the first public one) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
+**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.2) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
 
 <p align="center">
   <img src="media/thor_hero.jpg" alt="Sekiro on the AYN Thor: the red maple at Fountainhead Palace" width="800">
@@ -19,7 +19,7 @@ An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Sn
 1. Copy the whole game folder from your PC to `Games/Sekiro` on the phone.
 2. Install the APK from the [release page](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest). Its SHA-256 checksum is there too.
 3. Open the app and allow access to all files, so that it can read the game folder.
-4. Leave the phone on the charger. The app downloads about 380 MB once, then rebuilds the game's code for your phone. The first part takes 10 to 30 minutes, and then the game starts. The rest is done in the background while you are not playing, 1 to 2.5 hours in all.
+4. Leave the phone on the charger. The app downloads about 380 MB once, then rebuilds the game's code for your phone. The first part takes 10 to 30 minutes, and then the game starts. The rest is done in the background while the phone is charging and you are not playing, 1 to 2.5 hours in all.
 
 [INSTALL.md](INSTALL.md) has the details, what the app does on your phone, how to back up your save, and help when something fails.
 
@@ -27,7 +27,7 @@ An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Sn
 
 | Device | Preset | Speed |
 |---|---|---|
-| AYN Thor (Adreno 740) | Medium: 540p upscaled to 720p, 40 fps limit | 40 fps on average in the walk and the boss fight we measured |
+| AYN Thor (Adreno 740) | Medium: 540p upscaled to 720p, 40 fps limit | 40 fps on average in our tests: a walk, a group of enemies and three bosses |
 | Galaxy S25 (Adreno 830) | High: 720p upscaled to the screen's resolution, 40 fps limit | An earlier version ran well. High is new and not measured yet |
 | Galaxy S10 (Adreno 640) | Low: 360p upscaled to 720p, 30 fps limit | About 20 fps in a boss fight, 15 in a large hall |
 

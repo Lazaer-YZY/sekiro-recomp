@@ -3,9 +3,11 @@ package com.sekirorecomp.menu;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -182,6 +184,19 @@ public final class SekMenu {
     }
 
     boolean userPaused() { return userPaused; }
+
+    /** A web page, opened as any link is on this phone (its default browser), as its own task: the game stays paused with the Menu open
+     *  behind it, and nothing is applied. No selector for "the browser": makeMainSelectorActivity gives an intent for any app with a
+     *  launcher icon, and as a selector it opened the Gallery on the S10 (2026-12-29). */
+    void openPage(String url) {
+        try {
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Exception e) {
+            Log.w(TAG, "page not opened: " + e);
+            android.widget.Toast.makeText(activity, "No browser: " + url, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
 
     /**
      * Keys before the game sees them. Select+Start (either order) opens the Menu: the first key already reached the game,
