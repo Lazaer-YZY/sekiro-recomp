@@ -1,0 +1,71 @@
+Sekiro port (0090, GitHub issue 3 "Less ram", 2026-12-30): the rebuild of the game's code starts from 3.0 GB of free memory instead of 3.6.
+A phone with 8 GB often has no more than 3.6 GB free (issue 3, OnePlus Nord 6), so the rebuild never began. The old rule added a job's memory to
+the peak of the last step, which never come together, and kept another 1.0 GB. Measured on the S10 with the tool alone, every 0.5 s:
+  first part, 4 jobs: compile at most 1.9 GB, last step 2.57 GB;  whole library, last step: 2.44 GB.
+  the last step with memory held by another program: 3.0 GB free: 0.75 GB left; 2.7: 0.43; 2.4: 0.30; 2.1: 0.31 and 10 s longer. The library
+  was the same, byte for byte, each time and nothing was closed.
+The number of jobs now follows the compile's own need, so such a phone also builds with 4 jobs instead of 1. Only the app's rule changes; the
+recompiler and its data stay, and no phone rebuilds because of this.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+index 0427365..c9a7d89 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+@@ -23,8 +23,10 @@ public final class SekAotBuild {
+     static final int MAX_JOBS = 4;
+     /** Peak model when data/build.txt has no "mem" line: GB base + GB per job. */
+     static final double MEM_BASE_GB = 1.5, MEM_PER_JOB_GB = 1.0;
+-    /** MemAvailable kept for the system and the app while the build runs. */
+-    static final double MEM_MARGIN_GB = 1.0;
++    /** 0090 (GitHub issue 3), measured on the S10 (12-30, 512 shards): the compile holds 1.9 GB at 4 jobs; the peak is the last step (table and
++     *  link, about 20 s), 2.6 GB however many jobs. With only 3.0 GB free at that step 0.75 GB stayed free and nothing was closed; with 2.1 GB
++     *  it still ended with the same library, byte for byte. Before: 2.2 + 0.4 a job + 1.0 GB, so a phone with less than 3.6 GB free never built. */
++    static final double MEM_NEED_GB = 3.0, MEM_MARGIN_GB = 0.4, COMPILE_BASE_GB = 0.25, COMPILE_PER_JOB_GB = 0.45;
+     /** Storage for the work folder (shard objects) + the library; the tool's figure replaces this once measured. */
+     static final long STORAGE_NEED = 2L << 30, STORAGE_NEED_RESUME = 700L << 20;
+ 
+@@ -54,20 +56,23 @@ public final class SekAotBuild {
+     static Plan plan(long memAvailableKb, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
+         Plan p = new Plan();
+         double base = memModel != null ? memModel[0] : MEM_BASE_GB, per = memModel != null ? memModel[1] : MEM_PER_JOB_GB;
+-        double availGb = memAvailableKb / 1048576.0 - MEM_MARGIN_GB;
++        double availGb = memAvailableKb / 1048576.0;
+         long need = resuming ? STORAGE_NEED_RESUME : STORAGE_NEED;
+         if (freeBytes < need) {
+             p.refusal = String.format(Locale.ROOT, "%d MB of free storage needed, %d MB free", need >> 20, freeBytes >> 20);
+             return p;
+         }
+-        int byMem = (int) Math.floor((availGb - base) / per);
+-        if (byMem < 1) {
++        if (availGb < MEM_NEED_GB) {
++            // rounded down: never "3.0 GB needed, 3.0 GB free"
+             p.refusal = String.format(Locale.ROOT, "%.1f GB of free memory needed, %.1f GB free (close other apps and try again)",
+-                    base + per + MEM_MARGIN_GB, memAvailableKb / 1048576.0);
++                    MEM_NEED_GB, Math.floor(availGb * 10) / 10.0);
+             return p;
+         }
++        int byMem = Math.max(1, (int) Math.floor((availGb - MEM_MARGIN_GB - COMPILE_BASE_GB) / COMPILE_PER_JOB_GB));
+         p.jobs = Math.max(1, Math.min(Math.min(MAX_JOBS, Math.max(1, bigCores)), byMem));
+-        p.memCapGb = Math.floor(availGb * 10) / 10.0;
++        // the tool lowers --jobs by the older model of data/build.txt (base + per job); that file is part of the library's identity (a change would
++        // rebuild it on every phone), so the cap handed over is what that model asks for these jobs (and half a job more: its division rounds down)
++        p.memCapGb = Math.round((base + per * (p.jobs + 0.5)) * 10) / 10.0;
+         return p;
+     }
+ 
+@@ -193,10 +198,12 @@ public final class SekAotBuild {
+ 
+     /** PC self-test: java SekAotBuild.java */
+     public static void main(String[] a) {
+-        double[] mm = { 1.5, 1.0 };
++        double[] mm = { 2.2, 0.4 };   // the shipped data/build.txt
+         check(plan(12L << 20, 20L << 30, 4, mm, false).jobs == 4, "Thor 12 GB free: 4 jobs");
+-        check(plan((long) (4.2 * 1048576), 20L << 30, 4, mm, false).jobs == 1, "S10 4.2 GB free: 1 job");
+-        check(plan((long) (5.6 * 1048576), 20L << 30, 4, mm, false).jobs == 3, "5.6 GB free: 3 jobs");
++        check(plan((long) (3.4 * 1048576), 20L << 30, 4, mm, false).jobs == 4, "3.4 GB free (issue 3): 4 jobs");
++        check(plan(3L << 20, 20L << 30, 4, mm, false).refusal == null, "3.0 GB free: builds");
++        check(plan((3L << 20) - 1, 20L << 30, 4, mm, false).refusal.contains("3.0 GB of free memory needed, 2.9 GB free"), "just under 3.0 GB: refused, in plain numbers");
++        for (int c = 1; c <= 8; c++) { Plan q = plan(3L << 20, 20L << 30, c, mm, false); check((int) ((q.memCapGb - mm[0]) / mm[1]) == q.jobs, "the tool keeps " + q.jobs + " jobs"); }
+         check(plan(2L << 20, 20L << 30, 4, mm, false).refusal != null, "2 GB free: refused");
+         check(plan(12L << 20, 1L << 30, 4, mm, false).refusal != null, "1 GB storage: refused");
+         check(plan(12L << 20, 1L << 30, 4, mm, true).refusal == null, "1 GB storage, resuming: ok");

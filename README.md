@@ -2,7 +2,7 @@
 
 An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Snapdragon phones and handhelds. You bring your own copy of the game. There are no game files here or in the app.
 
-**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.2) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
+**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.3) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
 
 <p align="center">
   <img src="media/thor_hero.jpg" alt="Sekiro on the AYN Thor: the red maple at Fountainhead Palace" width="800">
