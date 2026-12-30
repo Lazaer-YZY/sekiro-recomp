@@ -67,7 +67,7 @@ public final class SekMenuLaunch {
     /** The DXVK the game will use has the UI assist (the HUD at the output size): the container's system32, or the app's
      *  own copy that its launch puts there (C:\sek\dxvk, SEK_DXVK=1). */
     static boolean uiAssist(File driveC) {
-        if (driveC == null) return false;
+        if (driveC == null || DxvkChoice.old(driveC)) return false;
         return GameFiles.hasUiAssist(new File(driveC, "windows/system32/d3d11.dll"))
             || GameFiles.hasUiAssist(new File(driveC, "sek/dxvk/d3d11.dll"));
     }
@@ -75,7 +75,7 @@ public final class SekMenuLaunch {
     /** The DXVK the game will use has the low-mist switch (in d3d11.dll or dxgi.dll). */
     /** The DXVK the game will use (C:\sek\dxvk, else system32) has this marker in d3d11.dll or dxgi.dll. */
     static boolean hasDxvkMarker(File driveC, String marker) {
-        if (driveC == null) return false;
+        if (driveC == null || DxvkChoice.old(driveC)) return false;
         File own = new File(driveC, "sek/dxvk"), dir = new File(own, "d3d11.dll").isFile() ? own : new File(driveC, "windows/system32");
         return GameFiles.hasMarker(new File(dir, "d3d11.dll"), marker) || GameFiles.hasMarker(new File(dir, "dxgi.dll"), marker);
     }
@@ -87,14 +87,14 @@ public final class SekMenuLaunch {
     }
 
     static boolean lowMist(File driveC) {
-        if (driveC == null) return false;
+        if (driveC == null || DxvkChoice.old(driveC)) return false;
         File own = new File(driveC, "sek/dxvk"), dir = new File(own, "d3d11.dll").isFile() ? own : new File(driveC, "windows/system32");
         return GameFiles.hasLowMist(new File(dir, "d3d11.dll")) || GameFiles.hasLowMist(new File(dir, "dxgi.dll"));
     }
 
     /** The DXVK the game will use has a working GSR 2 (our 0005; see GameFiles.hasGsr2). */
     static boolean gsr2(File driveC) {
-        if (driveC == null) return false;
+        if (driveC == null || DxvkChoice.old(driveC)) return false;
         File sys = new File(driveC, "windows/system32/d3d11.dll"), own = new File(driveC, "sek/dxvk/d3d11.dll");
         return GameFiles.hasGsr2(own.isFile() ? own : sys);
     }

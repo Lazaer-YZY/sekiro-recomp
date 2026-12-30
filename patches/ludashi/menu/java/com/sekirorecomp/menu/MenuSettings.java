@@ -33,6 +33,7 @@ final class MenuSettings {
     static final String BELOW_LOW = "below_low";      // 0 | 1: "Off" offered for every quality item
     static final String UI_SOFTWARE = "ui_software";  // auto | 0 | 1 (CPU-drawn menus)
     static final String DISPLAY = "display";          // auto | displayx | classic (how the picture reaches the screen, MenuPresets.displayX)
+    static final String DXVK = "dxvk";                // auto | new | old (DxvkChoice)
     static final String LOW_MIST = "low_mist";        // auto | 1 | 0 (our DXVK switch; auto: Off on Low, On on Medium / High)
     static final String PROMPTS = "prompts";          // auto | controller | keyboard (the game's Controls Guide icons)
     static final String GFX_WRITTEN = "gfx_written";  // hash of the GraphicsConfig.xml the launch last wrote

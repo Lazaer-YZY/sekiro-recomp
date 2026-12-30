@@ -1,0 +1,14 @@
+Sekiro port (0092, GitHub issue 5, Mali): the DXVK is chosen at the start of the game's activity (DxvkChoice), before the launch reads the
+container's DXVK and environment. Auto keeps Winlator's 1.10.3 on Mali; the Menu's row "DXVK" (Advanced) sets it by hand.
+
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -586,6 +586,7 @@
+         audioDriver = Container.normalizeAudioDriver(container.getAudioDriver());
+         emulator = container.getEmulator();
+         midiSoundFont = container.getMIDISoundFont();
++        com.sekirorecomp.menu.DxvkChoice.prepare(this, container);   // Sekiro port (0092): which DXVK, before the launch reads it
+         dxwrapper = container.getDXWrapper();
+         String dxwrapperConfig = container.getDXWrapperConfig();
+         screenSize = container.getScreenSize();
