@@ -343,6 +343,16 @@ final class MenuPresets {
     /** CPU-drawn menus by default on Adreno 7xx, where GPU-drawn menus garble beside the game (03 §2). */
     static boolean uiSoftwareAuto(GpuClass g) { return g.family == GpuClass.Family.ADRENO && g.series() == 7; }
 
+    /** Display method on Auto (2026-12-30): Winlator's DisplayX renderer hands each frame of the game straight to
+     *  Android's display (its own SurfaceControl layer, on the frame timeline) in place of the classic renderer's own queue of two frames, which showed frames for one
+     *  or for five refreshes at 120 Hz. Needs Android 10; tried on Adreno only, so other GPUs stay on the classic one until a phone of theirs is tested. */
+    static boolean displayXAuto(GpuClass g) { return android.os.Build.VERSION.SDK_INT >= 29 && g.family == GpuClass.Family.ADRENO; }
+
+    static boolean displayX(MenuSettings s, GpuClass g) {
+        String v = s.get(MenuSettings.DISPLAY);
+        return android.os.Build.VERSION.SDK_INT >= 29 && (v.equals("displayx") || !v.equals("classic") && displayXAuto(g));
+    }
+
     /** One line for the log: what Auto chose and why, and every value in effect. */
     /**
      * Low mist on Auto: follows the quality level in effect, however it was chosen. The Quality

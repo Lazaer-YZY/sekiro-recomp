@@ -1,0 +1,14 @@
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -654,6 +654,10 @@
+         if (!removeLoadingBarWhenBootingGames) preloaderDialog.show(R.string.starting_up);
+ 
+         inputControlsManager = new InputControlsManager(this);
++        {   // Sekiro port (0091): the Menu's display method, decided anew at every start; before the first isDisplayXEnabled()
++            String displayX = com.sekirorecomp.menu.SekMenuLaunch.displayX(this);
++            if (displayX != null) { container.putExtra("useDisplayX", displayX); if (shortcut != null) shortcut.putExtra("useDisplayX", displayX); }
++        }
+         boolean useDisplayX = isDisplayXEnabled();
+         performanceMode = shortcut != null
+                 ? shortcut.getDisplayXPerformanceMode() : container.getDisplayXPerformanceMode();

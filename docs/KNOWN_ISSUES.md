@@ -17,6 +17,7 @@ If one of these hits you, please send a report (Menu > Advanced > Save report): 
 
 ## Speed and stutter
 
+- **The picture is wrong, flickers or stays black since 0.3.4:** open the Menu, Advanced, set "Display method" to Classic and restart. If you cannot reach the Menu, send us a [report](https://github.com/Lazaer-YZY/sekiro-recomp/issues). The new method was tried on an AYN Thor and a Galaxy S10.
 - **The first visit to an area stutters** while shaders are prepared. Later visits are smoother. The app prepares more than 800 of them at the first start (about 1,000 at Low on Adreno 6xx chips), which takes about a minute on a Galaxy S10; what is not among them still stutters once. In our one test of this, the opening of a boss fight on the AYN Thor at High, new smoke and spark effects caused no hitch. Loading an area still gave some slow frames. Medium and Adreno 8xx phones were not part of that test.
 - **The frame limit is not reached everywhere.** In our tests the AYN Thor averaged 40 fps on a walk, against a group of enemies and in three boss fights, with up to 4 frames in 100 late. Heavier places can be slower, and we have not measured long sessions at 40 fps. The Galaxy S10 stays well below its 30. See [which phones](PHONES.md).
 - **40 fps looks slightly uneven on a 60 Hz screen,** even when it is held. Set the limit to 30 if it bothers you (Menu > Performance > Frame rate).

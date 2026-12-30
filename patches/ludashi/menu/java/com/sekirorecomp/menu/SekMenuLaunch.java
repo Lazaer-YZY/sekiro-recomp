@@ -156,6 +156,21 @@ public final class SekMenuLaunch {
         }
     }
 
+    /** The display method for this start ("1" DisplayX, "0" the classic renderer), or null to leave the container as it is (a bench start, an error). */
+    public static String displayX(Context c) {
+        if (benchLaunch(c)) return null;
+        try {
+            MenuSettings s = MenuSettings.load(c);
+            GpuClass g = GpuClass.get();
+            boolean on = MenuPresets.displayX(s, g);
+            Log.i(TAG, "display method: " + (on ? "DisplayX" : "classic") + (s.isAuto(MenuSettings.DISPLAY) ? " (auto: " + g.why() + ")" : " (set in the Menu)"));
+            return on ? "1" : "0";
+        } catch (Throwable t) {
+            Log.e(TAG, "display method not set: " + t);
+            return null;
+        }
+    }
+
     /** Auto for the game's button icons: controller icons, unless a real keyboard is connected and no pad (the touch
      *  controller and pads show Xbox letters). */
     static String promptsAuto(Context c) {

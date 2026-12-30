@@ -189,6 +189,7 @@ final class MenuDialog {
     // ---- the rows ----
 
     private static final String[] AUTO_ON_OFF = {"auto", "1", "0"};
+    private static final String[] DISPLAY_VALUES = {"auto", "displayx", "classic"};
     private static final String[] PROMPT_VALUES = {"auto", "controller", "keyboard"};
     private static final String[] FPS_VALUES = {"auto", "30", "40", "60"};
     private static final String[] AOT_VALUES = {"auto", "on", "off"};
@@ -198,7 +199,7 @@ final class MenuDialog {
     private static final String[] QUALITY_VALUES = {"auto", "LOW", "MEDIUM", "HIGH", "MAX"};
     private static final String[] PRESET_VALUES = {"auto", "low", "medium", "high"};
 
-    private MenuRows.Choice preset, fps, fill, aot, output, scene, hud, upscaler, quality, uiSoft, menuButton, driver, prompts, lowMist;
+    private MenuRows.Choice preset, fps, fill, aot, output, scene, hud, upscaler, quality, uiSoft, display, menuButton, driver, prompts, lowMist;
     private String driverStart;          // gpu.driver as stored (our launcher settings), null without them
     private String[] driverValues;
     private MenuRows.Toggle fpsCounter, belowLow, secondHud, secondHide;
@@ -401,6 +402,8 @@ final class MenuDialog {
             m.confirm("Restart Sekiro?", "Any unsaved progress will be lost.", "Restart", () -> { dialog.dismiss(); m.host.restartGame(); }));
 
         page("Advanced");
+        display = choice("Display method", DISPLAY_VALUES, new String[] {"Auto", "DisplayX", "Classic"}, start.get(MenuSettings.DISPLAY),
+            "DisplayX shows frames more evenly. Classic is the older way: choose it if the picture is wrong or missing. Takes effect at the next start.");
         uiSoft = choice("CPU-drawn menus", AUTO_ON_OFF, new String[] {"Auto", "On", "Off"}, start.get(MenuSettings.UI_SOFTWARE),
             "Menus drawn by the CPU. Try it if they look scrambled.");
         driverStart = DriverBridge.load(activity);
@@ -484,6 +487,7 @@ final class MenuDialog {
             s.put(k, value(items[i], itemValues[i], start.get(k)));
         }
         s.put(MenuSettings.LOW_MIST, value(lowMist, AUTO_ON_OFF, start.get(MenuSettings.LOW_MIST)));
+        s.put(MenuSettings.DISPLAY, value(display, DISPLAY_VALUES, start.get(MenuSettings.DISPLAY)));
         s.put(MenuSettings.UI_SOFTWARE, value(uiSoft, AUTO_ON_OFF, start.get(MenuSettings.UI_SOFTWARE)));
         s.put(MenuSettings.PROMPTS, value(prompts, PROMPT_VALUES, start.get(MenuSettings.PROMPTS)));
         s.put(MenuSettings.BELOW_LOW, belowLow.isChecked() ? "1" : "auto");
@@ -541,6 +545,7 @@ final class MenuDialog {
                     : "Auto (" + MenuPresets.levelLabel(MenuPresets.itemAuto(v, qAuto, r.quality, MenuPresets.ITEMS[i])) + ")");
             items[AA].help = gsr2Runs ? "GSR 2 is the antialiasing here: it uses the game's antialiasing data and skips the game's own pass. Off switches the upscaler to SGSR."
                 : r.scene() && r.hudNative && gsr2Available && "OFF".equals(r.items.get("Antialiasing")) ? "Off: the upscaler is SGSR (GSR 2 needs antialiasing On)." : "";
+            display.relabel(0, "Auto (" + (MenuPresets.displayXAuto(gpu) ? "DisplayX" : "Classic") + ")");
             uiSoft.relabel(0, "Auto (" + (MenuPresets.uiSoftwareAuto(gpu) ? "On" : "Off") + ")");
             lowMist.relabel(0, "Auto (" + (MenuPresets.lowMistAuto(r.preset, s.get(MenuSettings.QUALITY)) ? "On" : "Off") + ")");
             prompts.relabel(0, "Auto (" + ("keyboard".equals(SekMenuLaunch.promptsAuto(activity)) ? "Keyboard" : "Controller") + ")");
