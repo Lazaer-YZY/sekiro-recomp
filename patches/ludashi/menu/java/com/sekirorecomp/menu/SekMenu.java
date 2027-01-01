@@ -88,6 +88,7 @@ public final class SekMenu {
         }
         try {
             GameWatch.start(activity, m);   // ends the app (or shows "stopped unexpectedly") when sekiro.exe has gone; off unless switched on
+            BuildNote.start(activity);      // a small line while the game's code is not wholly rebuilt
             GameOnTop.start(activity, m);   // the game's picture above our window while nothing of ours shows; off unless switched on
         } catch (Throwable t) {
             Log.w(TAG, "game watch not started: " + t);

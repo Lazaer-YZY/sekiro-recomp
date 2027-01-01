@@ -190,6 +190,7 @@ final class MenuDialog {
 
     private static final String[] AUTO_ON_OFF = {"auto", "1", "0"};
     private static final String[] DISPLAY_VALUES = {"auto", "displayx", "classic"};
+    private static final String[] DXVK_VALUES = {"auto", "new", "old"};
     private static final String[] PROMPT_VALUES = {"auto", "controller", "keyboard"};
     private static final String[] FPS_VALUES = {"auto", "30", "40", "60"};
     private static final String[] AOT_VALUES = {"auto", "on", "off"};
@@ -199,10 +200,11 @@ final class MenuDialog {
     private static final String[] QUALITY_VALUES = {"auto", "LOW", "MEDIUM", "HIGH", "MAX"};
     private static final String[] PRESET_VALUES = {"auto", "low", "medium", "high"};
 
-    private MenuRows.Choice preset, fps, fill, aot, output, scene, hud, upscaler, quality, uiSoft, display, menuButton, driver, prompts, lowMist;
+    private MenuRows.Choice preset, fps, fill, aot, output, scene, hud, upscaler, quality, uiSoft, display, dxvk, menuButton, driver, prompts, lowMist;
     private String driverStart;          // gpu.driver as stored (our launcher settings), null without them
     private String[] driverValues;
-    private MenuRows.Toggle fpsCounter, belowLow, secondHud, secondHide;
+    private MenuRows.Toggle fpsCounter, buildNote, belowLow, secondHud, secondHide;
+    private MenuRows.Action driverAdd, driverRemove;   // 0094
     private boolean hideStart, artsStart;
     private MenuRows.Toggle secondArts;
     private final boolean secondAvailable, secondStart;   // our module (SecondBridge); live
@@ -375,9 +377,14 @@ final class MenuDialog {
             gameDir != null ? gameDir.getPath() : "");
         String[] savesPlace = savesPlace();   // the launcher's choice at this start (patch 0076): next to the exe, or the phone's storage
         if (savesPlace != null) action("Saves folder", savesPlace[0], savesPlace[1]);
+        final SaveTransfer saves = new SaveTransfer(m, () -> dialog.dismiss());
+        action("Import a save", "", "From your PC (S0000.sl2 in %APPDATA%\\Sekiro) or a copy made here. The save you have now is kept in saves/backup.").setOnClickListener(v -> saves.pickImport());
+        action("Export the save", "", "A copy of your save, wherever you choose: to keep, or for this app on another device.").setOnClickListener(v -> saves.export());
+        action("Export for the PC", "", "A copy for the PC game, with your own Steam number in it.").setOnClickListener(v -> saves.exportForPc());
         action("Game build", patches.summary(), "Which of the port's patches this exe has.").setOnClickListener(v -> buildPage());
         final AotBuild aotState = AotBuild.load(activity);
         action("Recompiled code", aotState.summary(), aotState.help());
+        buildNote = toggle("Rebuild note on screen", start.buildNote(), "A small line at the top right of the game until its code is wholly rebuilt. Changes at once.");
         String[] why = {""};
         boolean canBuild = AotBuild.canBuild(activity, why);
         // "Try again" goes on from where a build stopped (no rebuild: the finished parts stay), so it comes first
@@ -392,7 +399,7 @@ final class MenuDialog {
             ? "Recompiles the game's code on this phone. It starts when you quit the game; the game runs as now until the build is done." : why[0]);
         if (!canBuild || aotState.busy()) build.setEnabled(false);
         build.setOnClickListener(v -> m.confirm(rebuild ? "Rebuild the recompiled code?" : "Build the recompiled code?",
-            "It starts when you quit the game and takes a while; keep the phone charging. The game uses it from the next start after that." + meanwhile,
+            "It starts when you quit the game and takes a while, best on the charger. The game uses it from the next start after that." + meanwhile,
             rebuild ? "Rebuild" : retry ? "Try again" : "Build",
             () -> {
                 String no = AotBuild.request(activity, rebuild);
@@ -404,15 +411,22 @@ final class MenuDialog {
         page("Advanced");
         display = choice("Display method", DISPLAY_VALUES, new String[] {"Auto", "DisplayX", "Classic"}, start.get(MenuSettings.DISPLAY),
             "DisplayX shows frames more evenly. Classic is the older way: choose it if the picture is wrong or missing. Takes effect at the next start.");
+        dxvk = choice("DXVK", DXVK_VALUES, new String[] {"Auto", "New", "Old (" + DxvkChoice.OLD_VERSION + ")"}, start.get(MenuSettings.DXVK),
+            "Turns the game's graphics into Vulkan. Old asks less of the phone's driver, but looks coarser and stutters more: for phones where New shows nothing. Takes effect at the next start.");
         uiSoft = choice("CPU-drawn menus", AUTO_ON_OFF, new String[] {"Auto", "On", "Off"}, start.get(MenuSettings.UI_SOFTWARE),
             "Menus drawn by the CPU. Try it if they look scrambled.");
         driverStart = DriverBridge.load(activity);
-        driverValues = DriverBridge.values(gpu);
-        String[] driverNames = new String[driverValues.length];
-        for (int i = 0; i < driverValues.length; ++i) driverNames[i] = i == 0 ? "Auto" : DriverBridge.name(driverValues[i]);
+        driverValues = DriverBridge.values(gpu, GpuDrivers.added(activity));
+        String[] driverNames = driverNames(driverValues);
         driver = choice("GPU driver", driverValues, driverNames, driverStart == null ? "auto" : driverStart,
             driverStart == null ? "Not in this build." : "Change it only if the game crashes or draws wrong. Applies when you next start the game.");
         if (driverStart == null) driver.setEnabled(false);
+        driverAdd = action("Add a GPU driver", "", "Pick a driver zip (AdrenoTools format) made for this phone's GPU. It is then added to the GPU driver list. "
+            + "A wrong one can stop the game from starting; the app then offers Auto again.");
+        driverAdd.setOnClickListener(v -> pickDriver());
+        driverRemove = action("Remove an added driver", "", "");
+        driverRemove.setOnClickListener(v -> removeDriver());
+        if (driverStart == null) driverAdd.setEnabled(false);
         action("Winlator settings", "", "Winlator's own tools: keyboard, task manager. Changes there can stop the game from "
             + "starting, and a CPU list with fewer cores can make it crash in loading screens; Back returns here.")
             .setOnClickListener(v -> drawer());
@@ -424,6 +438,76 @@ final class MenuDialog {
         heading("Cuts below Low (experimental)");
         belowLow = toggle("Allow Off for every item", below, "Not available in this version.");
         belowLow.setEnabled(false);   // we decide cuts below Low from screenshots first; the room is kept
+    }
+
+    // ---- GPU drivers the player adds (0094) ----
+
+    private static String[] driverNames(String[] values) {
+        String[] n = new String[values.length];
+        for (int i = 0; i < n.length; ++i) n[i] = i == 0 ? "Auto" : DriverBridge.name(values[i]);
+        return n;
+    }
+
+    /** The added driver the GPU driver row shows now, or null. */
+    private String shownDriver() {
+        int p = driver.getSelectedItemPosition();
+        return p < driverValues.length && GpuDrivers.isAdded(driverValues[p]) ? driverValues[p] : null;
+    }
+
+    /** The phone's file picker; the game stays paused behind the Menu meanwhile. */
+    private void pickDriver() {
+        try {
+            androidx.activity.result.ActivityResultRegistry r = ((androidx.activity.ComponentActivity) activity).getActivityResultRegistry();
+            final androidx.activity.result.ActivityResultLauncher<?>[] l = new androidx.activity.result.ActivityResultLauncher<?>[1];
+            androidx.activity.result.ActivityResultLauncher<String[]> pick = r.register("sek_gpu_driver",
+                new androidx.activity.result.contract.ActivityResultContracts.OpenDocument(), uri -> {
+                    l[0].unregister();
+                    SekMenu.immersive(activity);
+                    if (uri != null) addDriver(uri);
+                });
+            l[0] = pick;
+            try { pick.launch(new String[] {"*/*"}); }   // not only application/zip: some file apps give zips another type
+            catch (RuntimeException e) { pick.unregister(); throw e; }
+        } catch (Exception e) {
+            android.util.Log.w(SekMenu.TAG, "no file picker: " + e);
+            Toast.makeText(activity, "No file picker on this phone.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void addDriver(android.net.Uri uri) {
+        driverAdd.setEnabled(false);
+        driverAdd.setValue("Adding...");
+        new Thread(() -> {
+            final GpuDrivers.Added a = GpuDrivers.add(activity, uri);
+            final List<String> all = GpuDrivers.added(activity);
+            activity.runOnUiThread(() -> {
+                driverAdd.setValue("");
+                driverAdd.setEnabled(true);
+                listDrivers(all, a.id);
+                Toast.makeText(activity, a.text, Toast.LENGTH_LONG).show();
+            });
+        }, "sek-driver").start();
+    }
+
+    private void removeDriver() {
+        final String id = shownDriver();
+        if (id == null) return;
+        m.confirm("Remove this GPU driver?", id, "Remove", () -> {
+            GpuDrivers.remove(activity, id);
+            listDrivers(GpuDrivers.added(activity), null);
+        });
+    }
+
+    /** The GPU driver row over the drivers there are now, showing {@code select}, else what it showed, else the stored one or Auto. */
+    private void listDrivers(List<String> added, String select) {
+        String was = select != null ? select : value(driver, driverValues, driverStart);
+        driverValues = DriverBridge.values(gpu, added);
+        int sel = indexOf(driverValues, was);
+        if (sel < 0) sel = Math.max(0, indexOf(driverValues, driverStart));
+        driver.items = driverNames(driverValues);
+        driver.pos = sel;
+        driver.show();
+        refresh();
     }
 
     /** Advanced > Save report: written off the UI thread (logcat can take a second); the row then shows the file's name. */
@@ -474,6 +558,7 @@ final class MenuDialog {
         s.put(MenuSettings.FPS, value(fps, FPS_VALUES, start.get(MenuSettings.FPS)));
         s.put(MenuSettings.AOT, value(aot, AOT_VALUES, start.get(MenuSettings.AOT)));
         s.put(MenuSettings.FPS_COUNTER, fpsCounter.isChecked() ? "1" : "auto");
+        s.put(MenuSettings.BUILD_NOTE, buildNote.isChecked() ? "auto" : "0");
         s.put(MenuSettings.FILL, value(fill, AUTO_ON_OFF, start.get(MenuSettings.FILL)));
         s.put(MenuSettings.OUTPUT, value(output, outputValues, start.get(MenuSettings.OUTPUT)));
         s.put(MenuSettings.SCENE, value(scene, sceneValues, start.get(MenuSettings.SCENE)));
@@ -488,6 +573,7 @@ final class MenuDialog {
         }
         s.put(MenuSettings.LOW_MIST, value(lowMist, AUTO_ON_OFF, start.get(MenuSettings.LOW_MIST)));
         s.put(MenuSettings.DISPLAY, value(display, DISPLAY_VALUES, start.get(MenuSettings.DISPLAY)));
+        s.put(MenuSettings.DXVK, value(dxvk, DXVK_VALUES, start.get(MenuSettings.DXVK)));
         s.put(MenuSettings.UI_SOFTWARE, value(uiSoft, AUTO_ON_OFF, start.get(MenuSettings.UI_SOFTWARE)));
         s.put(MenuSettings.PROMPTS, value(prompts, PROMPT_VALUES, start.get(MenuSettings.PROMPTS)));
         s.put(MenuSettings.BELOW_LOW, belowLow.isChecked() ? "1" : "auto");
@@ -546,10 +632,16 @@ final class MenuDialog {
             items[AA].help = gsr2Runs ? "GSR 2 is the antialiasing here: it uses the game's antialiasing data and skips the game's own pass. Off switches the upscaler to SGSR."
                 : r.scene() && r.hudNative && gsr2Available && "OFF".equals(r.items.get("Antialiasing")) ? "Off: the upscaler is SGSR (GSR 2 needs antialiasing On)." : "";
             display.relabel(0, "Auto (" + (MenuPresets.displayXAuto(gpu) ? "DisplayX" : "Classic") + ")");
+            dxvk.relabel(0, "Auto (" + (DxvkChoice.oldAuto(gpu, DxvkChoice.renderer(activity)) ? "Old" : "New") + ")");
             uiSoft.relabel(0, "Auto (" + (MenuPresets.uiSoftwareAuto(gpu) ? "On" : "Off") + ")");
             lowMist.relabel(0, "Auto (" + (MenuPresets.lowMistAuto(r.preset, s.get(MenuSettings.QUALITY)) ? "On" : "Off") + ")");
             prompts.relabel(0, "Auto (" + ("keyboard".equals(SekMenuLaunch.promptsAuto(activity)) ? "Keyboard" : "Controller") + ")");
             driver.relabel(0, "Auto (" + DriverBridge.name(DriverBridge.auto(gpu)) + ")");
+            String gone = shownDriver();
+            boolean inUse = gone != null && gone.equals(driverStart);
+            driverRemove.setEnabled(gone != null && !inUse);
+            driverRemove.help = inUse ? "This driver is in use: choose another and Apply first." : gone != null ? "Deletes " + gone + " from the app."
+                : "Deletes a driver you added: choose it in GPU driver first.";
             ctlShow.relabel(0, "Auto (" + (ControlsBridge.autoShows() ? "On" : "Off") + ")");
 
             // "Off" for every item: the lists follow Advanced's toggle
@@ -634,6 +726,7 @@ final class MenuDialog {
         boolean restart = false;
         for (String k : changed) restart |= !MenuSettings.live(k);
         if (!changed.isEmpty()) s.save(activity);
+        if (changed.contains(MenuSettings.BUILD_NOTE)) BuildNote.refresh();
         if (changed.contains(MenuSettings.FPS_COUNTER)) m.host.setFpsCounter(s.on(MenuSettings.FPS_COUNTER));
         android.util.Log.i(SekMenu.TAG, "Apply: " + (changed.isEmpty() ? "nothing changed" : "changed " + changed)
             + (prefsChanged ? ", Menu button " + mb : ""));

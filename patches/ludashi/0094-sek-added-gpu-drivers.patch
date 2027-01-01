@@ -1,0 +1,96 @@
+Sekiro port (0094): GPU drivers the player adds (com.sekirorecomp.menu.GpuDrivers, the Menu's Advanced tab). The launcher checks that the
+chosen one opens Vulkan, else goes back to Auto and says so; after a start with one that ended within its first minute it asks before
+using that driver again, because the Menu may be out of reach with it.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index e31a315..7c7a4c1 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -221,7 +221,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+         }
+         String driveC = SekSettings.get(this, SekAot.RUN_DRIVE_C, "");
+         String gpuLost = driveC.isEmpty() ? null : SekGpuLost.take(this, new File(driveC));
+-        if (gpuLost != null) { gpuLostScreen(gpuLost); return; }
++        if (gpuLost != null) { com.sekirorecomp.menu.GpuDrivers.settled(this); gpuLostScreen(gpuLost); return; }
++        if (com.sekirorecomp.menu.GpuDrivers.unproven(this, SekSettings.get(this, "gpu.driver", "auto"))) { addedDriverScreen(); return; }   // 0094
+         runSetup(new File(exe));
+     }
+ 
+@@ -236,6 +237,25 @@ public class SekLauncherActivity extends AppCompatActivity {
+         button("Quit", v -> finish());
+     }
+ 
++    /** 0094: the last start with a GPU driver the player added ended within its first minute; the Menu may be out of reach with it. */
++    void addedDriverScreen() {
++        String id = SekSettings.get(this, "gpu.driver", "auto");
++        SekLog.w("GPU driver: the last start with " + id + " (added by the player) ended early: asking");
++        show("The last start ended early",
++                "The game ran with the GPU driver you added:\n" + id + "\n\nIf the picture was wrong or the game stopped by itself, go back to Auto. "
++                        + "The driver stays in the Menu's list.", false);
++        button("Start with Auto", v -> { autoDriver(); next(); });
++        button("Try this driver again", v -> { com.sekirorecomp.menu.GpuDrivers.settled(this); next(); });
++        button("Save a report", v -> saveReport("the last start with the added GPU driver " + id + " ended early"));
++        button("Quit", v -> finish());
++    }
++
++    void autoDriver() {
++        SekLog.i("GPU driver: auto (chosen in the launcher)");
++        SekSettings.put(this, "gpu.driver", "auto");
++        com.sekirorecomp.menu.GpuDrivers.settled(this);
++    }
++
+     /** The last run ended because the GPU stopped responding (our DXVK wrote C:\sek\gpu_lost.txt and closed the game). */
+     void gpuLostScreen(String line) {
+         show("The GPU stopped responding",
+@@ -243,6 +263,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+                         + (line.isEmpty() ? "" : "\n\nDetails: " + line)
+                         + "\n\nIf it happens again: in the game press Menu, then Performance > Preset > Low, or Advanced > GPU driver.", false);
+         button("Start the game again", v -> next());
++        if (com.sekirorecomp.menu.GpuDrivers.isAdded(SekSettings.get(this, "gpu.driver", "auto")))   // 0094
++            button("Start with the Auto GPU driver", v -> { autoDriver(); next(); });
+         button("Save a report", v -> saveReport("the GPU stopped responding: " + line));
+         button("Quit", v -> finish());
+     }
+@@ -650,6 +672,8 @@ public class SekLauncherActivity extends AppCompatActivity {
+     void launch(Container c, File desktop) {
+         SekSetupService.stop(this);
+         if (SekAotBuildService.isRunning()) SekAotBuildService.pauseForGame(this);   // stage 2 (or a build) waits for the game to end
++        String added = SekSettings.get(this, "gpu.driver", "auto");
++        if (com.sekirorecomp.menu.GpuDrivers.isAdded(added)) com.sekirorecomp.menu.GpuDrivers.trying(this, added);   // 0094
+         Intent i = new Intent(this, XServerDisplayActivity.class);
+         i.putExtra("container_id", c.id);
+         i.putExtra("shortcut_path", desktop.getPath());
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekSetup.java b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+index 018078f..5eac166 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekSetup.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekSetup.java
+@@ -520,6 +520,13 @@ public final class SekSetup {
+     void applyGpuDriver(Container c, int adreno) {
+         String want = adreno == 8 ? GEN8_DRIVER : adreno == 6 || adreno == 7 ? ADRENO_DRIVER : SYSTEM_DRIVER;
+         String pick = SekSettings.get(ctx, "gpu.driver", "auto");
++        if (com.sekirorecomp.menu.GpuDrivers.isAdded(pick) && !addedDriverLoads(pick)) {   // 0094
++            SekLog.w("GPU driver: " + pick + " (added by the player) does not work on this phone: back to auto");
++            SekSettings.put(ctx, "gpu.driver", "auto");
++            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> android.widget.Toast.makeText(ctx.getApplicationContext(),
++                    "The GPU driver you added does not work on this phone. The game uses Auto again.", android.widget.Toast.LENGTH_LONG).show());
++            pick = "auto";
++        }
+         if (!"auto".equals(pick) && !pick.isEmpty()) { SekLog.i("GPU driver: " + pick + " (chosen in the settings; auto would be " + want + ")"); want = pick; }
+         if (GEN8_DRIVER.equals(want)) {
+             try {
+@@ -542,6 +549,15 @@ public final class SekSetup {
+         c.setGraphicsDriverConfig(com.winlator.cmod.contentdialog.GraphicsDriverConfigDialog.toGraphicsDriverConfig(cfg));
+     }
+ 
++    /** 0094: a driver the player added is there and opens Vulkan itself. One that ends the app right here leaves its note: the next start asks. */
++    boolean addedDriverLoads(String id) {
++        com.sekirorecomp.menu.GpuDrivers.trying(ctx, id);
++        String why = com.sekirorecomp.menu.GpuDrivers.problem(ctx, id);
++        com.sekirorecomp.menu.GpuDrivers.settled(ctx);   // launch() writes it again for the game itself
++        if (why != null) SekLog.w("GPU driver: " + id + " (added by the player): " + why);
++        return why == null;
++    }
++
+     static void writeBytes(File f, byte[] b) throws IOException {
+         File tmp = new File(f.getPath() + ".tmp");
+         try (OutputStream o = new FileOutputStream(tmp)) { o.write(b); }

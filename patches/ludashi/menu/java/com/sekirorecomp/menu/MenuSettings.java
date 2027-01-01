@@ -22,6 +22,7 @@ final class MenuSettings {
     static final String FPS = "fps";                  // auto | 30 | 40 | 60
     static final String AOT = "aot";                  // auto | on | off
     static final String FPS_COUNTER = "fps_counter";  // 0 | 1 (live)
+    static final String BUILD_NOTE = "build_note";    // auto (shown) | 0 (live; BuildNote)
     static final String FILL = "fill";                // auto | 0 | 1 (up to 0.2.4 only 1 was ever stored: off was "no key", now Auto)
     static final String OUTPUT = "output";            // auto | WxH (the X screen)
     static final String SCENE = "scene";              // auto | native | WxH (the view's render size)
@@ -33,6 +34,7 @@ final class MenuSettings {
     static final String BELOW_LOW = "below_low";      // 0 | 1: "Off" offered for every quality item
     static final String UI_SOFTWARE = "ui_software";  // auto | 0 | 1 (CPU-drawn menus)
     static final String DISPLAY = "display";          // auto | displayx | classic (how the picture reaches the screen, MenuPresets.displayX)
+    static final String DXVK = "dxvk";                // auto | new | old (DxvkChoice)
     static final String LOW_MIST = "low_mist";        // auto | 1 | 0 (our DXVK switch; auto: Off on Low, On on Medium / High)
     static final String PROMPTS = "prompts";          // auto | controller | keyboard (the game's Controls Guide icons)
     static final String GFX_WRITTEN = "gfx_written";  // hash of the GraphicsConfig.xml the launch last wrote
@@ -105,6 +107,9 @@ final class MenuSettings {
         return out;
     }
 
+    /** The note on the screen while the game's code is not wholly rebuilt: on unless switched off. */
+    boolean buildNote() { return !"0".equals(get(BUILD_NOTE)); }
+
     /** The keys the player set (not Auto), for the start log (02 §11.7). */
     String chosenByPlayer() {
         StringBuilder b = new StringBuilder();
@@ -116,5 +121,5 @@ final class MenuSettings {
     }
 
     /** Applied while the game runs (02 §8); every other key at the next start. */
-    static boolean live(String key) { return key.equals(FPS_COUNTER); }
+    static boolean live(String key) { return key.equals(FPS_COUNTER) || key.equals(BUILD_NOTE); }
 }

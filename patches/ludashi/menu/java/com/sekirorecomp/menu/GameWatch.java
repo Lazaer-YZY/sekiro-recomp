@@ -113,11 +113,12 @@ final class GameWatch {
             long t0 = System.currentTimeMillis();
             while (current() && containerSwitch == null && System.currentTimeMillis() - t0 < 60000) Thread.sleep(1000);
             if (!current()) return;
-            if (!enabled(activity)) { log("switched off"); return; }
+            // 0094: without this watch nothing can tell that an added GPU driver works: then the launcher does not ask about it either
+            if (!enabled(activity)) { GpuDrivers.settled(activity); log("switched off"); return; }
             if (SekMenuLaunch.benchLaunch(activity)) { log("bench start: off"); return; }
-            if (!procReadable()) { log("the process list is not readable: off for this run (the app behaves as before)"); return; }
+            if (!procReadable()) { GpuDrivers.settled(activity); log("the process list is not readable: off for this run (the app behaves as before)"); return; }
             log("on");
-            long seenAt = 0; int pid = 0;
+            long seenAt = 0; int pid = 0; boolean proven = false;
             while (current()) {
                 if (pid == 0) {
                     pid = find();
@@ -125,7 +126,10 @@ final class GameWatch {
                     else { Thread.sleep(SCAN_MS); continue; }
                 }
                 Thread.sleep(LOOK_MS);
-                if (alive(pid)) continue;
+                if (alive(pid)) {
+                    if (!proven && System.currentTimeMillis() - seenAt >= GpuDrivers.PROVEN_MS) { proven = true; GpuDrivers.settled(activity); }   // 0094
+                    continue;
+                }
                 if (!appKeepsGame()) { log("the app is ending the game itself: off"); return; }
                 // gone? three looks in a row (a slow phone: no hurry)
                 int missing = 1;
@@ -145,6 +149,7 @@ final class GameWatch {
                 if (!current() || !appKeepsGame()) { log("the app is ending the game itself: off"); return; }
                 String record = exitRecord(seenAt);
                 boolean clean = GameWatchRules.clean(record);
+                if (clean) GpuDrivers.settled(activity);   // 0094: a quit by the player within the first minute
                 log(clean ? "a clean quit: closing the app (" + record + ")" : "an unexpected end: " + (record != null ? record : "no exit record of this run"));
                 final String why = record;
                 ui.post(() -> { if (!current() || !appKeepsGame()) return; if (clean) host.quitApp(); else showStopped(why); });

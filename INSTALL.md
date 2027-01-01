@@ -28,7 +28,7 @@ Do not rename or leave out files. An SD card should work too, but nobody has tri
 1. Start **Sekiro Recomp** and **allow access to all files** when Android asks. Some phones show a list of apps ("All files access") instead of a question, for example a Samsung with Android 12: switch on "Sekiro Recomp" there, then go back. Without this the app cannot read your game folder.
 2. **Your `sekiro.exe`:** the app finds the game by itself when it lies in `Games/Sekiro` or `Sekiro`, in the internal storage or on an SD card. If it does not find it, it asks: choose the `sekiro.exe` in the folder you copied.
 3. **Let it download** its Windows runtime (about 380 MB, once). On mobile data the app asks first. A stopped download goes on where it stopped.
-4. **Let it rebuild the game's code.** The first part takes 10 to 30 minutes, depending on the phone (15 on a Galaxy S10). Then the game starts by itself, if you stayed on that page; if you left it, open the app again. The rest is done in the background while you are not playing: one to two and a half hours in all, depending on the phone. It runs only while the phone is charging, and waits while the battery is low or the phone is warm. The notification shows it and has a Stop button; after Stop it goes on the next time you have played. After you quit the game it can also wait up to ten minutes for free memory.
+4. **Let it rebuild the game's code.** The first part takes 10 to 30 minutes, depending on the phone (15 on a Galaxy S10). Then the game starts by itself, if you stayed on that page; if you left it, open the app again. The rest is done in the background while you are not playing: one to two and a half hours in all, depending on the phone. It is quickest on the charger. On battery it runs too, and waits below about 20 to 30 %, or while the phone is warm. Until it is done, a small line at the top right of the game says so (Menu > Game hides it). The notification shows the progress and has a Stop button; after Stop it goes on the next time you have played. After you quit the game it can also wait up to ten minutes for free memory.
    "Play now" starts at once, but the game runs slower until the first part is done.
 5. The first minutes in the game can stutter while the phone prepares its shaders. Each new area stutters on the first visit and is smoother after that.
 
@@ -46,9 +46,10 @@ Do not rename or leave out files. An SD card should work too, but nobody has tri
 ## 6. Saves
 
 - The save lives in the app. **Uninstalling the app deletes it.**
-- At every start of the game the app copies your save to `saves/export/S0000.sl2` in your game folder. Keep a copy of that file elsewhere before you uninstall anything.
-- To bring such a copy back: put it at `saves/import/S0000.sl2` in the game folder, start the game and choose Continue. The save you had goes to `saves/backup`.
-- **A save from the PC does not load yet. Please do not try it:** the game ties a save to a Steam account number, and the app uses its own. The game then says "Failed to load save data" and may begin a new save in its place. If you did it anyway: your old save is in `saves/backup`.
+- **Bring your save from the PC:** copy `S0000.sl2` from `%APPDATA%\Sekiro\<your Steam number>` to the phone, then Menu (Back key) > Game > **Import a save**. It works with a save of any Steam account: the game ties a save to a Steam number, and the app puts its own number into the copy. The game restarts, and Continue loads it. The save you had before goes to `saves/backup` in your game folder.
+- **Keep a copy, or move to another phone:** Menu > Game > **Export the save**, and **Import a save** on the other phone.
+- **Take it back to the PC:** Menu > Game > **Export for the PC**. It asks for your Steam number (the name of the folder above) and puts it into the copy. On the PC, close the game, keep a copy of your old `S0000.sl2`, and put the new one in its place. Steam's cloud may bring the old one back: switch it off for the game while you do this.
+- At every start the app also copies your save to `saves/export/S0000.sl2` in your game folder.
 
 ## 7. When something fails
 

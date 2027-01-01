@@ -36,7 +36,7 @@ If one of these hits you, please send a report (Menu > Advanced > Save report): 
 
 ## Not there, or not tried
 
-- **Saves from the PC do not load** (see INSTALL, section 6).
+- **Saves for the PC:** "Export for the PC" writes your own Steam number into the copy. We have not tried such a file with the real game on a PC yet, so keep a copy of the save you have there.
 - **No online functions and no achievements.** The app is offline on purpose.
 - **SD cards:** the game should run from one, but this was only tried with Android's virtual test card.
 - **Mods:** the app looks for common mod files, but no real mod was tried. Reports with mods: please say so, and try without them first.

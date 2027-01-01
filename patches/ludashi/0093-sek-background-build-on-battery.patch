@@ -1,0 +1,100 @@
+Sekiro port (0093, 2027-01-01): the background rebuild runs on battery again, and the player is told about it.
+- SekLibUpdate.gate: no charger needed any more (0089 had asked for one). The level counts the same with and without a charger: it starts or goes
+  on from 30 % and pauses below 20 %; the heat limits stay.
+- When it goes on after a game, a message says so and names the notification, which has Stop (0089).
+- While it waits for a low battery without a charger it does not hold the phone awake.
+The note on the screen while the rebuild is not finished is BuildNote in the Menu's sources.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+index 0e633f0..6547714 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -211,7 +211,7 @@ public class SekAotBuildService extends Service {
+                         state("building", -1, "Paused: " + why, null);
+                         notifyNow(-1, "Paused: " + why);
+                         boolean plugged = android.os.SystemClock.elapsedRealtime() - plugAt < 60000;
+-                        if (!plugged && why.endsWith("for the charger")) letSleep();   // 0089: it can wait for hours; the charger wakes it
++                        if (!plugged && why.endsWith("battery is low") && !SekLibWire.onPower(this)) letSleep();   // 0089, 0093: it can wait for hours; the charger wakes it
+                         nap(plugged ? 3000 : 30000);
+                     }
+                     holdAwake(6 * 3600 * 1000L);
+@@ -234,6 +234,8 @@ public class SekAotBuildService extends Service {
+                 }
+                 memWaits = 0;
+                 if (plan.refusal != null) { fail("Not enough room to recompile now: " + plan.refusal + ". The game runs meanwhile, slower."); return; }
++                if (afterGame && (stage == 2 || keepLib)) tellGoesOn();   // 0093
++                afterGame = false;
+                 int rc = runTool(exe, data, work, plan, log);
+                 if (rc == 0 && stage == 1 && !"hot".equals(toolStage)) {   // the tool did not run the hot stage: it built everything
+                     log.println("stage 1 asked, the tool reported stage=" + toolStage + ": installing as a full build");
+@@ -337,7 +339,7 @@ public class SekAotBuildService extends Service {
+         SekLog.i("AOT build: exit " + rc + ", BBR-DONE " + done + ", " + s + " s");
+         if (rc == 0 && done != null && done == 0) return 0;
+         if (pauseForGame) { state("building", (int) Math.floor(frac * 100), "Paused while you play", null); return rc == 0 ? 143 : rc; }
+-        if (gatePaused) { state("building", (int) Math.floor(frac * 100), "Paused: waiting for the charger, or the phone is warm", null); return rc == 0 ? 143 : rc; }
++        if (gatePaused) { state("building", (int) Math.floor(frac * 100), "Paused: the battery is low, or the phone is warm", null); return rc == 0 ? 143 : rc; }
+         if (!SekAotBuild.resumable(rc) || rc == 0)
+             fail("The recompiler stopped (exit " + rc + "): " + (error != null ? error : last) + ". The game still runs, slower. Log: "
+                     + new File(work.getParentFile(), "build.log").getPath());
+@@ -443,7 +445,18 @@ public class SekAotBuildService extends Service {
+         return seen;
+     }
+ 
++    /** 0093: a game has just ended and this build goes on: the player is told once why the phone works now. */
++    private boolean afterGame;
++
++    private void tellGoesOn() {
++        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
++            try { android.widget.Toast.makeText(getApplicationContext(), "Still rebuilding in the background. Stop it in the notification.", android.widget.Toast.LENGTH_LONG).show(); }
++            catch (RuntimeException ignored) {}
++        });
++    }
++
+     private void resumeNote(PrintWriter log) {
++        afterGame = true;
+         log.println("game ended: resuming");
+         SekLog.i("AOT build: the game ended, resuming");
+     }
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+index 90ad881..5cdc390 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibUpdate.java
+@@ -10,8 +10,9 @@ import java.util.Locale;
+ public final class SekLibUpdate {
+     private SekLibUpdate() {}
+ 
+-    /** 0089 (GitHub issue 2, 2026-12-30): only on a charger. Before, it also ran on battery from 50 %: after every quit the phone worked at
+-     *  full load (S10: 400 %, four cores) until the player force-stopped the app.
++    /** 0093 (2027-01-01): on battery too, by the same level as on a charger. 0089 had allowed it only on a charger (GitHub issue 2: full load
++     *  after every quit, and nobody knew why); players then stayed on the slower first part for long. Now they are told: a note on the screen while the
++     *  rebuild is not finished, a message when it goes on after a quit, and Stop on the notification.
+      *  our limits (12-27): pause below 20 %;
+      *  start below 40.0 C, pause at 45.0 C (battery temperature, tenths of a degree as Android reports it). Stopping and going on is safe:
+      *  the result was byte-identical on the S10 (12-24).
+@@ -29,7 +30,6 @@ public final class SekLibUpdate {
+         if (gameRunning) return "paused while you play";
+         boolean t = tempDeci != Integer.MIN_VALUE, l = level >= 0;
+         if (t && tempDeci >= (running ? PAUSE_TEMP_DECI : START_TEMP_DECI)) return "waiting, the phone is warm";
+-        if (!charging) return "waiting for the charger";
+         if (!l) return null;
+         if (running && level < PAUSE_LEVEL) return "waiting, the battery is low";
+         if (!running && level < CHARGING_START_LEVEL) return "waiting, the battery is low";
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+index 5a02782..80c6726 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLibWire.java
+@@ -58,6 +58,14 @@ public final class SekLibWire {
+         return SekLibUpdate.gate(false, running, charging, level, t);
+     }
+ 
++    /** 0093: on a charger now (unknown: yes). */
++    static boolean onPower(Context c) {
++        try {
++            Intent b = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++            return b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0 || !b.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true);
++        } catch (Exception e) { return true; }
++    }
++
+     // ---- identity ----
+     /** This APK's package identity ("tool sha/data hash"). */
+     static String apkLibId(Context c) { return SekLibUpdate.libId(asset(c, "aot/data/VERSION")); }

@@ -82,9 +82,9 @@ final class AotBuild {
     /** The row's help line. */
     String help() {
         if (rebuilding()) return !bgError().isEmpty() ? bgError() + " The current version is still used; Try again goes on from where it stopped."
-            : "The faster version is being built; the game uses the current one until it is complete. It goes on while the phone charges and you are not playing.";
+            : "The faster version is being built; the game uses the current one until it is complete. It waits while you play and goes on when you quit the game.";
         if (finishing()) return !bgError().isEmpty() ? bgError() + " The game plays as now; Try again goes on from where it stopped."
-            : "Playable now: the rest of the game is still being recompiled. It goes on while the phone charges and you are not playing.";
+            : "Playable now: the rest of the game is still being recompiled. It waits while you play and goes on when you quit the game.";
         if (rolledBack()) return "The faster version did not start properly on this phone, so the previous one is used again. Nothing is lost. "
             + "Advanced > Save report writes a file you can send us; Rebuild tries again.";
         if (otherStage1()) return "Playable now: the most used part of the game is recompiled. Rebuild recompiles all of it.";
@@ -98,6 +98,16 @@ final class AotBuild {
             case "failed": return v.containsKey("error") ? v.get("error") : "The last build failed.";
             default: return "The app checks it at the next start.";
         }
+    }
+
+    /** The line on the game's screen (BuildNote) while the code is not wholly rebuilt, or null. Not after the player's own Stop. */
+    String note() {
+        boolean back = rebuilding() || finishing();
+        if (back && !bgError().isEmpty()) return bgError().startsWith("Stopped by you") ? null : "Rebuild stopped";
+        if (!back && !paused()) return null;
+        String p = back ? bgPercent() : percent();
+        if (p.trim().startsWith("100")) p = "";   // not done, so an old figure: a build asked for, whose tool has not run yet
+        return "Rebuilding" + p;   // short; what it means is in Menu > Game
     }
 
     /** "Rebuild" (from scratch) when a library exists or is out of date; after a failed or stopped build "Try again"

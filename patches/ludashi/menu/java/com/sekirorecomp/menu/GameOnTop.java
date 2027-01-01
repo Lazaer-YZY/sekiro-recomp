@@ -65,6 +65,7 @@ final class GameOnTop {
     // the FPS counter (2026-12-30): drawn above the game in a surface of its own, on every phone where the game goes on top. In our window it kept the game
     // below, and the Thor's panel was then composed by the GPU: with the counter on, the slowest 1 % of frames ran at 19.6 fps in place of about 29
     private View hud;               // the counter seen in the last check
+    private View note;              // BuildNote's line, drawn above in the same way
 
     static void containerSwitch(String v) { containerSwitch = v; }
 
@@ -213,7 +214,7 @@ final class GameOnTop {
         boolean touch = !padSeen();
         if (touch && !touchTest) return "no pad connected (touch use: the default stays below)";
         if (heldBySwitch()) return "held below by the switch file";
-        controls = null; bubbleSeen = false; hud = null;
+        controls = null; bubbleSeen = false; hud = null; note = null;
         return visibleOver(activity.getWindow().getDecorView());
     }
 
@@ -223,6 +224,7 @@ final class GameOnTop {
         if (v.getAlpha() <= 0f) return null;
         if (!v.getGlobalVisibleRect(r)) return null;   // off screen (a closed drawer) or clipped away
         if (v.getClass().getName().equals("com.winlator.cmod.widget.FrameRating")) { hud = v; return null; }   // drawn above
+        if (BuildNote.is(v)) { note = v; return null; }
         if (touchTest && canDrawAbove(v)) { controls = v; return null; }
         boolean holdsGame = holds(v, game);
         if (v instanceof ViewGroup) {
@@ -308,18 +310,19 @@ final class GameOnTop {
     }
 
     private void showAbove() {
-        if (controls == null && !bubbleSeen && hud == null) return;   // controls and bubble only with the touch test
+        if (controls == null && !bubbleSeen && hud == null && note == null) return;   // controls and bubble only with the touch test
         if (above == null) above = new Above();
-        above.attach(controls, bubbleSeen ? bubble : null, hud);
+        above.attach(controls, bubbleSeen ? bubble : null, hud, note);
     }
 
     /** While on top: the pieces drawn above follow what the last check saw (a bubble shown again, controls switched on). Drawn
      *  anew only when something changed: the controls ask for it themselves (setAbove's callback). */
     private void refreshAbove() {
         View b = bubbleSeen ? bubble : null;
-        if (above == null) { if (controls == null && b == null && hud == null) return; above = new Above(); }
-        if (above.ctl != controls || above.bub != b || above.hud != hud) { above.detach(); above.attach(controls, b, hud); }
+        if (above == null) { if (controls == null && b == null && hud == null && note == null) return; above = new Above(); }
+        if (above.ctl != controls || above.bub != b || above.hud != hud || above.note != note) { above.detach(); above.attach(controls, b, hud, note); }
         else if (hud != null && System.currentTimeMillis() - above.hudDrawn >= HUD_MS) above.sync();   // its numbers change twice a second
+        else if (note != null && note.getGlobalVisibleRect(r) && !r.equals(above.noteRect)) above.sync();   // other words: another width
         else if (b != null && b.getGlobalVisibleRect(r) && !r.equals(above.bubRect)) above.sync();
     }
 
@@ -329,16 +332,16 @@ final class GameOnTop {
      *  as large as the controls there) and the bubble. Redrawn only when they change (a touch, the bubble), not every frame. */
     private final class Above {
         static final int LAYER = (1 << 20) + 1;
-        private final SurfaceControl[] sc = new SurfaceControl[4];
-        private final android.view.Surface[] surface = new android.view.Surface[4];
-        private final int[][] size = new int[4][2];
-        private View ctl, bub, hud;
+        private final SurfaceControl[] sc = new SurfaceControl[5];
+        private final android.view.Surface[] surface = new android.view.Surface[5];
+        private final int[][] size = new int[5][2];
+        private View ctl, bub, hud, note;
         private long hudDrawn;
-        private final Rect bubRect = new Rect(), hudRect = new Rect();
+        private final Rect bubRect = new Rect(), hudRect = new Rect(), noteRect = new Rect();
         private final Runnable redraw = this::sync;
 
-        void attach(View c, View b, View h) {
-            ctl = c; bub = b; hud = h;
+        void attach(View c, View b, View h, View n) {
+            ctl = c; bub = b; hud = h; note = n;
             bubRect.setEmpty();
             if (ctl != null) { try { ctl.getClass().getMethod("setAbove", Runnable.class).invoke(ctl, redraw); } catch (Throwable t) { log("controls above: " + t); ctl = null; } }
             if (bub != null) bub.setAlpha(0f);   // still takes its touches; drawn above instead
@@ -348,7 +351,7 @@ final class GameOnTop {
         void detach() {
             if (ctl != null) { try { ctl.getClass().getMethod("setAbove", Runnable.class).invoke(ctl, (Object) null); } catch (Throwable ignored) {} }
             if (bub != null) bub.setAlpha(1f);
-            ctl = null; bub = null; hud = null;
+            ctl = null; bub = null; hud = null; note = null;
             // taken down for good, not only hidden: after Home our window has a new surface, and a layer made under the old one never showed again
             // (Thor, 2026-12-30: the FPS counter was gone after Home and back)
             for (int i = 0; i < sc.length; i++) drop(i);
@@ -356,13 +359,15 @@ final class GameOnTop {
 
         /** The pieces' places and pictures now. */
         void sync() {
-            if (ctl == null && bub == null && hud == null) return;
+            if (ctl == null && bub == null && hud == null && note == null) return;
             try {
-                float[] box = new float[16];
+                float[] box = new float[20];
                 if (ctl != null) { float[] b = (float[]) ctl.getClass().getMethod("aboveBoxes").invoke(ctl); System.arraycopy(b, 0, box, 0, 8); }
                 bubRect.setEmpty();
                 if (bub != null && bub.getVisibility() == View.VISIBLE && bub.getGlobalVisibleRect(bubRect)) { box[8] = bubRect.left; box[9] = bubRect.top; box[10] = bubRect.right; box[11] = bubRect.bottom; }
                 if (hud != null && hud.getVisibility() == View.VISIBLE && hud.getGlobalVisibleRect(hudRect)) { box[12] = hudRect.left; box[13] = hudRect.top; box[14] = hudRect.right; box[15] = hudRect.bottom; }
+                noteRect.setEmpty();
+                if (note != null && note.getVisibility() == View.VISIBLE && note.getGlobalVisibleRect(noteRect)) { box[16] = noteRect.left; box[17] = noteRect.top; box[18] = noteRect.right; box[19] = noteRect.bottom; }
                 hudDrawn = System.currentTimeMillis();
                 int[] loc = new int[2];
                 if (ctl != null) ctl.getLocationInWindow(loc);
@@ -377,7 +382,7 @@ final class GameOnTop {
                     try {
                         c.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
                         if (i < 2) { c.translate(-l, -tp); ctl.getClass().getMethod("drawAbove", android.graphics.Canvas.class).invoke(ctl, c); }
-                        else (i == 2 ? bub : hud).draw(c);
+                        else (i == 2 ? bub : i == 3 ? hud : note).draw(c);
                     } finally { surface[i].unlockCanvasAndPost(c); }
                     // the controls' boxes are in the controls view's pixels (offset by its place in the window); the bubble's in the window's
                     t.setPosition(sc[i], i < 2 ? loc[0] + l : l, i < 2 ? loc[1] + tp : tp).setLayer(sc[i], LAYER).setVisibility(sc[i], true);
