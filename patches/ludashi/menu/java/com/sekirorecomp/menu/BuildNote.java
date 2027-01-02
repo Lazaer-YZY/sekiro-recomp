@@ -20,6 +20,7 @@ import android.widget.TextView;
 final class BuildNote {
     static final long LOOK_MS = 10000, FIRST_MS = 4000;
     private static volatile BuildNote current;
+    static volatile int below;        // the FPS counter's lower edge (it has the corner), 0 = no counter
 
     private final Activity activity;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -55,6 +56,9 @@ final class BuildNote {
         if (s == null) { if (view != null) view.setVisibility(View.GONE); text = ""; return; }
         if (view == null) add();
         if (!s.equals(text)) { text = s; view.setText(s); Log.i(SekMenu.TAG, "build note: " + s); }
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
+        int top = Math.max(MenuRows.dp(activity, 3), below);
+        if (lp.topMargin != top) { lp.topMargin = top; view.setLayoutParams(lp); }
         view.setVisibility(View.VISIBLE);
     }
 

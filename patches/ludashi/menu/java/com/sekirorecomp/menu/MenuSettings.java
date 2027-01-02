@@ -33,7 +33,8 @@ final class MenuSettings {
     static final String GFX = "gfx.";                 // gfx.<Item> = auto | DISABLE | LOW | MEDIUM | HIGH | MAX | ON | OFF
     static final String BELOW_LOW = "below_low";      // 0 | 1: "Off" offered for every quality item
     static final String UI_SOFTWARE = "ui_software";  // auto | 0 | 1 (CPU-drawn menus)
-    static final String DISPLAY = "display";          // auto | displayx | classic (how the picture reaches the screen, MenuPresets.displayX)
+    static final String DISPLAY = "display";          // auto | direct | displayx | classic (how the picture reaches the screen, MenuPresets.displayX)
+    static final String CORES = "cores";              // auto | one | two | off (the game's main thread alone on the fastest core, or on both of two: CoreLayout)
     static final String DXVK = "dxvk";                // auto | new | old (DxvkChoice)
     static final String LOW_MIST = "low_mist";        // auto | 1 | 0 (our DXVK switch; auto: Off on Low, On on Medium / High)
     static final String PROMPTS = "prompts";          // auto | controller | keyboard (the game's Controls Guide icons)

@@ -40,10 +40,10 @@ else
   WA=$(cd "$A/dxvk" && pwd -W | sed 's|^\([A-Za-z]\):|/mnt/\L\1|')
   for d in $DXVK_NAMES; do wsl -d Ubuntu-24.04 -- cp "/home/${WSL_USER:?set WSL_USER to your WSL user name}/sekw/dxvk/${SEK_DXVK_BUILD:-ec-2.7.1-ship2}/$d.dll" "$WA/"; done
 fi
-RELEASE_D3D11=a9552deaf1628d027198ec66e816ca944e113b9dda0e53ecd79451b6fddee04a   # ship7 d3d11.dll (out/lowram/dxvk_ship7: ship6 + DXVK 0063 and 0064, for phones with little memory; off elsewhere; 0.3.6, 2027-01-01). Before: ship6 df19fb7c (0.2.4 to 0.3.5; out/geo/dxvk_ship6: ship5 + DXVK 0060, the cheaper buffer maps; release DXVK of 0.2.4). Before: ship5 1948ae99 (0.2.3), ec-2.7.1-ship2 74424c1d (0.2.1), g4i 4838fc57 (0.1.5, 0.2.0)
+RELEASE_D3D11=fd222676577cdabd2f38dc893ba20854a4005de8dea703d04250ec2829c76fdf   # ship8 d3d11.dll (out/release/v0.4.0_cand/dxvk_ship8: ship7 + 0065, its upload limits set in the right order: loads 9 s again in place of 16; 0.4.0, 2027-01-02). Before: ship7 d3d11.dll (out/lowram/dxvk_ship7: ship6 + DXVK 0063 and 0064, for phones with little memory; off elsewhere; 0.3.6, 2027-01-01). Before: ship6 df19fb7c (0.2.4 to 0.3.5; out/geo/dxvk_ship6: ship5 + DXVK 0060, the cheaper buffer maps; release DXVK of 0.2.4). Before: ship5 1948ae99 (0.2.3), ec-2.7.1-ship2 74424c1d (0.2.1), g4i 4838fc57 (0.1.5, 0.2.0)
 if [ "$(sha256sum < "$A/dxvk/d3d11.dll" | cut -c1-64)" != "$RELEASE_D3D11" ]; then
   if [ "${SEK_DXVK_NOT_RELEASE:-0}" = 1 ]; then echo "DXVK: NOT the release build (SEK_DXVK_NOT_RELEASE=1): a test APK only" >&2
-  else echo "DXVK: the bundled d3d11.dll is not the release build ship7 (a9552dea); set SEK_DXVK_NOT_RELEASE=1 for a test APK" >&2; exit 1; fi
+  else echo "DXVK: the bundled d3d11.dll is not the release build ship8 (fd222676); set SEK_DXVK_NOT_RELEASE=1 for a test APK" >&2; exit 1; fi
 fi
 # What the bundled DXVK can do, read from its d3d11.dll (the DXVK_SEK_* switches compiled in), for status.json (the Menu falls back
 # when ui_assist=0): assets/sek/dxvk_build.txt.

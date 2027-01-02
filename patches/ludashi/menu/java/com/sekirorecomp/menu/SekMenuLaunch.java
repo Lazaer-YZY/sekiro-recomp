@@ -171,6 +171,31 @@ public final class SekMenuLaunch {
         }
     }
 
+    private static boolean autoDriver(Context c) { String d = DriverBridge.load(c); return d == null || d.isEmpty() || d.equals("auto"); }
+
+    static boolean directAuto(Context c) { return MenuPresets.directAuto(GpuClass.get(), autoDriver(c), DxvkChoice.old(driveC(c, null))); }
+
+    /** 0098: "1" = each frame straight to Android (DisplayX's own layer), "0" = not, null = leave the container as it is. */
+    public static String displayDirect(Context c) {
+        if (benchLaunch(c)) return null;
+        try {
+            boolean on = MenuPresets.direct(MenuSettings.load(c), GpuClass.get(), autoDriver(c), DxvkChoice.old(driveC(c, null)));
+            Log.i(TAG, "frames straight to Android: " + (on ? "on" : "off"));
+            return on ? "1" : "0";
+        } catch (Throwable t) {
+            Log.e(TAG, "direct display not set: " + t);
+            return null;
+        }
+    }
+
+    /** One frame in DXVK's queue beside the direct display; an entry of this kind that is there already wins. */
+    private static void oneFrame(EnvVars env) {
+        String k = "dxgi.maxFrameLatency", v = env.has("DXVK_CONFIG") ? env.get("DXVK_CONFIG") : "";
+        if (v.contains(k)) { Log.i(TAG, "frames in the queue kept as set (" + v + ")"); return; }
+        env.put("DXVK_CONFIG", v.isEmpty() ? k + "=1" : v + ";" + k + "=1");
+        Log.i(TAG, "one frame in the queue: DXVK_CONFIG=" + env.get("DXVK_CONFIG"));
+    }
+
     /** Auto for the game's button icons: controller icons, unless a real keyboard is connected and no pad (the touch
      *  controller and pads show Xbox letters). */
     static String promptsAuto(Context c) {
@@ -267,6 +292,11 @@ public final class SekMenuLaunch {
                 put(env, "DXVK_SEK_MAP", "7");
                 Log.i(TAG, "cheaper buffer maps: DXVK_SEK_MAP=" + env.get("DXVK_SEK_MAP") + ", DXVK_SEK_ONCE_LISTS=" + env.get("DXVK_SEK_ONCE_LISTS"));
             }
+            if (MenuPresets.direct(s, GpuClass.get(), autoDriver(c), DxvkChoice.old(driveC))) oneFrame(env);
+            int cap = r.fps;
+            try { cap = Integer.parseInt(env.get("DXVK_FRAME_RATE")); } catch (Exception ignored) {}   // a container value wins, as above
+            CoreLayout.launched(c, MenuPresets.cores(s, GpuClass.get(), cap, CoreLayout.kind(), CoreLayout.tested(c)), env.has("SEK_CORES") ? env.get("SEK_CORES") : null, cap);
+            FpsText.launched(r);   // the FPS counter names the upscaler
             if (r.scene() && r.hudNative) {
                 put(env, "DXVK_SEK_UI_ASSIST", "1");
                 boolean gsr2 = MenuPresets.gsr2Runs(r);

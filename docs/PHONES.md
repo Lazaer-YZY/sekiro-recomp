@@ -9,11 +9,11 @@ The app has been measured on two devices and played on a third. For all other ch
 | Adreno 730, 735, 750 | Snapdragon 8 Gen 1, 8s Gen 3, 8 Gen 3 | not tested | same family and driver as the Adreno 740; Auto picks Medium |
 | Adreno 702 to 722 | Snapdragon 4, 6 and 7 class | not tested | Auto picks Low |
 | Adreno 650, 660 and other 6xx | Snapdragon 865, 870, 888 and others | not tested | same driver as the Adreno 640; Auto picks Low |
-| **Adreno 830** | Snapdragon 8 Elite | **played** (Galaxy S25) | an earlier version (0.2.4, not public) ran well there, at its own settings; nobody took figures. Auto now picks High, limited to 40 fps: **not measured yet,** neither the speed nor how warm the phone gets. If it is too much, choose Medium |
+| **Adreno 830** | Snapdragon 8 Elite | **played** (Galaxy S25) | an earlier version (0.2.4, not public) ran well there. Auto picks High, limited to 40 fps. 0.4.0: 39 fps on average over a few minutes in the first area, and the battery reached 43.5 °C after about 20 minutes of starts and tests on the charger. Long play is **not measured.** If the phone gets too warm, choose Medium |
 | Other Adreno 8xx | Snapdragon 8 Elite Gen 5 and others | not tested | Auto picks High |
 | Mali, PowerVR, Xclipse | Dimensity, Tensor, Exynos | **never run** | the app uses the phone's own driver there. It may show errors or not start. We have no such device |
 
-**Memory:** 8 GB is the least we have tried on a real phone. For 6 GB we took the extra memory away from the Galaxy S10: 0.3.5 was closed while loading, 0.3.6 played three rounds of six loads and two boss fights each. If you have a 6 GB phone, please tell us how it goes. 4 GB is not enough. **Android:** 11 or newer; tried on 12 and 13. (The app also installs on 9 and 10, but nobody has tried it there.) **32-bit phones:** not possible.
+**Memory:** 8 GB is the least we have tried on a real phone. For 6 GB we took the extra memory away from the Galaxy S10: 0.3.5 was closed while loading, 0.3.6 played three rounds of six loads and two boss fights each. If you have a 6 GB phone, please tell us how it goes. 4 GB is not enough. **Android:** 11 or newer; tried on 12, 13 and 16. (The app also installs on 9 and 10, but nobody has tried it there.) **32-bit phones:** not possible.
 
 ## What Auto picks
 
@@ -38,6 +38,8 @@ Our own runs, on a charged device. "Late" means that a frame took longer than 33
 - **AYN Thor, a group of bandits at 40 fps:** 40.0 fps, 0.7 and 3.0 % of the frames late. With the faster processor cores slowed by 11 to 12 %: 0.6 and 0.9 %.
 - **AYN Thor, bosses at 40 fps, with the cores slowed like that:** 40.0 fps. Late frames: Gyoubu 0.6 and 0.9 %, Divine Dragon 0.35 % twice, True Monk 0.2 % in a single start. In the last test builds before 0.3.0, with the cores not slowed, Gyoubu had 1.1 to 3.8 %.
 - **These fights were test starts** with the parts of version 0.3.0 and the second screen off. The player could not die and only guarded.
+- **AYN Thor, Gyoubu with 0.4.0 as installed,** at the preset's own settings and with nothing slowed: 40.0 fps, 7.2 and 7.8 % of the frames late, the slowest 1 % at 27 to 29 fps, about 8.3 W. 0.3.4 in the same test: 12.7 and 13.5 % late, 25 fps, 8.5 W. These are more late frames than in the older tests above, which ran under other conditions.
+- **AYN Thor, 0.4.0 in one go:** about 40 minutes with 25 loads and eight fights with Gyoubu: 40.0 fps in each fight, no slower at the end.
 - **AYN Thor, long session:** 55 minutes with eleven boss fights, travels and deaths, but at 30 fps: no slower at the end than at the start.
 - **AYN Thor, loading:** 6 to 7 seconds for most travels and for a Continue, about 27 seconds into a large late area.
 - **Galaxy S10 (Low, limit 30):** Gyoubu's arena 19 to 20 fps, the dojo hall in the castle about 15. The walk (20 fps) is from an older version.

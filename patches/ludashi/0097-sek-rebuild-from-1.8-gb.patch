@@ -1,0 +1,76 @@
+Sekiro port (0097, GitHub issue 3 "Less ram" again, 2027-01-01): the first part of the rebuild starts from 1.8 GB of free memory on every phone.
+The OnePlus Nord 6 (8 GB) of issue 3 has 2.0 to 2.7 GB free, so it never got past the 3.0 GB of 0090; 0095 had lowered it (2.4) for 6 GB phones only.
+Measured on the S10 with the memory held by another program:
+  the tool alone, last step of the whole library, from 2.1, 1.9, 1.7 and 1.4 GB free: at least 0.26 GB left, nothing closed, the same library, 48 to 67 s.
+  in the app, first part on its page, from 2.0 GB free: done in 14 min with 3 jobs, at least 0.31 GB left, nothing of ours closed.
+  in the app, second part in the background, from 2.0 GB free: Android closed the app in the last step (oom_score_adj 200; on its page it is 0).
+So only the first part gets the low limit. The second part and a rebuild over a complete library wait for 3.0 GB (2.4 on 6 GB phones) as in 0.3.6.
+When such a wait was for memory, aot_build.ini says stage2_nomem=1 until the build runs again, and the Menu names the reason (menu/AotBuild.java).
+Only the app's rule changes: no phone rebuilds because of this.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+index 90490a9..523ab66 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+@@ -54,15 +54,20 @@ public final class SekAotBuild {
+ 
+     /** memModel = {base GB, GB per job} (data/build.txt "mem"), bigCores = cores that are not the little ones. */
+     static Plan plan(long memAvailableKb, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
+-        return plan(memAvailableKb, 0, freeBytes, bigCores, memModel, resuming);
++        return plan(memAvailableKb, 0, false, freeBytes, bigCores, memModel, resuming);
+     }
+ 
+     /** 0095: a phone with 6 GB (MemTotal below 6.5 GiB) seldom has 3.0 GB free, so it would never build; 2.4 GB is enough by 0090's measurement
+      *  (0.30 GB stayed free in the last step, nothing closed, the same library). memTotalKb 0 = unknown: the 3.0 GB rule. */
+     static final double MEM_NEED_6GB_PHONE_GB = 2.4; static final long PHONE_6GB_KB = 6656L << 10;
+ 
+-    static Plan plan(long memAvailableKb, long memTotalKb, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
+-        double needGb = memTotalKb > 0 && memTotalKb < PHONE_6GB_KB ? MEM_NEED_6GB_PHONE_GB : MEM_NEED_GB;
++    /** 0097 (issue 3 again: 2.0 to 2.7 GB free on an 8 GB phone): the first part, built on its page in front of everything, starts from 1.8 GB on every phone.
++     *  S10, 2027-01-01: from 2.0 GB free done in the app, at least 0.31 GB stayed free. Not the part in the background: from 2.0 GB free Android closed
++     *  the app in its last step there (oom_score_adj 200; in front it is 0), so that keeps the limits above. */
++    static final double MEM_NEED_FIRST_GB = 1.8;
++
++    static Plan plan(long memAvailableKb, long memTotalKb, boolean inFront, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
++        double needGb = inFront ? MEM_NEED_FIRST_GB : memTotalKb > 0 && memTotalKb < PHONE_6GB_KB ? MEM_NEED_6GB_PHONE_GB : MEM_NEED_GB;
+         Plan p = new Plan();
+         double base = memModel != null ? memModel[0] : MEM_BASE_GB, per = memModel != null ? memModel[1] : MEM_PER_JOB_GB;
+         double availGb = memAvailableKb / 1048576.0;
+@@ -219,9 +224,13 @@ public final class SekAotBuild {
+         check(plan((3L << 20) - 1, 20L << 30, 4, mm, false).refusal.contains("3.0 GB of free memory needed, 2.9 GB free"), "just under 3.0 GB: refused, in plain numbers");
+         for (int c = 1; c <= 8; c++) { Plan q = plan(3L << 20, 20L << 30, c, mm, false); check((int) ((q.memCapGb - mm[0]) / mm[1]) == q.jobs, "the tool keeps " + q.jobs + " jobs"); }
+         check(plan(2L << 20, 20L << 30, 4, mm, false).refusal != null, "2 GB free: refused");
+-        check(plan((long) (2.5 * 1048576), 5700000, 20L << 30, 4, mm, false).jobs == 4, "6 GB phone, 2.5 GB free: builds, 4 jobs");
+-        check(plan((long) (2.35 * 1048576), 5700000, 20L << 30, 4, mm, false).refusal.contains("2.4 GB of free memory needed, 2.3"), "6 GB phone, 2.3 GB free: refused");
+-        check(plan((long) (2.5 * 1048576), 7640548, 20L << 30, 4, mm, false).refusal != null, "8 GB phone, 2.5 GB free: refused as before");
++        check(plan((long) (2.5 * 1048576), 5700000, false, 20L << 30, 4, mm, false).jobs == 4, "6 GB phone, 2.5 GB free: builds, 4 jobs");
++        check(plan((long) (2.35 * 1048576), 5700000, false, 20L << 30, 4, mm, false).refusal.contains("2.4 GB of free memory needed, 2.3"), "6 GB phone, 2.3 GB free: refused");
++        check(plan((long) (2.5 * 1048576), 7640548, false, 20L << 30, 4, mm, false).refusal != null, "8 GB phone, 2.5 GB free: refused as before");
++        check(plan(2L << 20, 7640548, true, 20L << 30, 4, mm, false).jobs == 3, "first part, 2.0 GB free (issue 3): builds, 3 jobs");
++        check(plan((long) (1.81 * 1048576), 5700000, true, 20L << 30, 4, mm, false).jobs == 2, "first part, 1.8 GB free: builds, 2 jobs");
++        check(plan((long) (1.79 * 1048576), 7640548, true, 20L << 30, 4, mm, false).refusal.contains("1.8 GB of free memory needed, 1.7 GB free"), "first part, 1.7 GB free: refused, in plain numbers");
++        check(plan(2L << 20, 7640548, false, 20L << 30, 4, mm, true).refusal.contains("3.0 GB of free memory needed, 2.0 GB free"), "in the background, 2.0 GB free: waits as before");
+         check(memTotalKb("MemTotal:        7640548 kB\nMemAvailable: 1 kB\n") == 7640548, "memtotal");
+         check(plan(12L << 20, 1L << 30, 4, mm, false).refusal != null, "1 GB storage: refused");
+         check(plan(12L << 20, 1L << 30, 4, mm, true).refusal == null, "1 GB storage, resuming: ok");
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+index 85e3dde..4dcdd89 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -218,11 +218,15 @@ public class SekAotBuildService extends Service {
+                     if (cancel || pauseForGame) continue;
+                 }
+                 boolean resuming = work.list() != null && work.list().length > 0;
+-                SekAotBuild.Plan plan = SekAotBuild.plan(SekAotBuild.memAvailableKb(read(new File("/proc/meminfo"))), SekAotBuild.memTotalKb(read(new File("/proc/meminfo"))), work.getUsableSpace(),
++                SekAotBuild.Plan plan = SekAotBuild.plan(SekAotBuild.memAvailableKb(read(new File("/proc/meminfo"))), SekAotBuild.memTotalKb(read(new File("/proc/meminfo"))), stage != 2 && !keepLib, work.getUsableSpace(),
+                         SekAotBuild.bigCores(SekAotBuild.maxFreqs(new File("/sys/devices/system/cpu"))),
+                         SekAotBuild.memModel(new File(data, "build.txt")), resuming);
+                 plan.jobs = Math.min(plan.jobs, jobsCap);
+                 log.println("plan: " + plan);
++                if (stage == 2 || keepLib) {   // 0097: the Menu (open only in the game, when the state says "while you play") can still say what the last try lacked
++                    Map<String, String> nm = SekAot.read(this); boolean lack = plan.refusal != null && plan.refusal.contains("free memory");
++                    if (lack ? !"1".equals(nm.put("stage2_nomem", "1")) : nm.remove("stage2_nomem") != null) SekAot.write(this, nm);
++                }
+                 // 0088: right after a game its memory is not free yet (S10, 2026-12-28: 2.1 GB at the quit, 5.1 GB 20 s later): wait for it, in the
+                 // background up to 10 min, on the first build's page up to 1 min, before giving up with the message
+                 if (plan.refusal != null && plan.refusal.contains("free memory") && memWaits < (stage == 2 || keepLib ? 40 : 4)) {

@@ -1,0 +1,329 @@
+Sekiro port (0098, 2027-01-01): two changes from our notes, each with its own row in Menu > Advanced.
+- Display method "Direct": the container's trueDisplayX follows the Menu (DisplayX's own Vulkan layer gives each finished frame to Android); SekMenuLaunch
+  adds one frame in the queue (DXVK_CONFIG dxgi.maxFrameLatency=1).
+- seksecond/sek_cores.c: the game's main thread alone on the fastest core or cores (com.sekirorecomp.menu.CoreLayout and CoreRules, started by GameWatch).
+- native_screen.cpp: the times of the last frames on either way to the screen, for the core test.
+
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -11,7 +11,8 @@ add_subdirectory(adrenotools)
+ add_library(gpuusage SHARED gpuusage/kgsl_busy.c)
+ 
+ # Sekiro port: the second screen's native calls (turned buffer, the drawing thread's cores; com.sekirorecomp.secondscreen.SecondTurn)
+-add_library(seksecond SHARED seksecond/sek_second_turn.c seksecond/sek_second_cores.c)
++# and the game's main thread alone on the fastest core (com.sekirorecomp.menu.CoreLayout, 0098)
++add_library(seksecond SHARED seksecond/sek_second_turn.c seksecond/sek_second_cores.c seksecond/sek_cores.c)
+ target_link_libraries(seksecond android nativewindow)
+ 
+ # Sekiro port (0075): a program, named like a library so that it is packed and can be started (com.sekirorecomp.app.SekArchiveReads)
+diff --git a/app/src/main/cpp/ludashix11/src/native_screen.cpp b/app/src/main/cpp/ludashix11/src/native_screen.cpp
+--- a/app/src/main/cpp/ludashix11/src/native_screen.cpp
++++ b/app/src/main/cpp/ludashix11/src/native_screen.cpp
+@@ -13,6 +13,9 @@
+ #include <ctime>
+ #include <string>
+ #include <X11/extensions/presentproto.h>
++#ifndef LUDASHI_HOST_TEST
++#include <jni.h>
++#endif
+ 
+ namespace ludashi::x11 {
+ namespace {
+@@ -39,6 +42,16 @@ void SekFrameLogPresent(u32 window) {
+     static unsigned n;
+     if (++n % 32 == 0) fflush(file);
+ }
++// Sekiro port (0098): the times of the last 4096 frames (CLOCK_MONOTONIC us), on either way to the screen, for the core test (CoreLayout.java).
++std::atomic<long long> frameRing[4096];
++std::atomic<unsigned> frameRingEnd{0};
++void NoteFrame() {
++    timespec ts{};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    const unsigned at = frameRingEnd.load(std::memory_order_relaxed);
++    frameRing[at % 4096].store((long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000, std::memory_order_relaxed);
++    frameRingEnd.store(at + 1, std::memory_order_release);
++}
+ bool TrackFrameRequests([[maybe_unused]] bool diagnostics) {
+ #ifdef LUDASHI_HOST_TEST
+     // Host renderers use serials to synchronize injected acquire and fence waits.
+@@ -201,6 +214,7 @@ void NativeScreen::UpdateExternal(u32 id, u64 generation, sp<NativeExternalFrame
+     if (!resource || resource->GetType() != ObjectKind::WindowNode ||
+             resource->As<WindowNode>()->generation != generation) return;
+     externalFrames.insert_or_assign(id, External{generation, frame});
++    NoteFrame();   // Sekiro port (0098)
+     HudFrame(id);
+     {
+         std::lock_guard lock(state);
+@@ -483,6 +497,7 @@ void NativeScreen::Present(sp<PresentTicket> ticket) {
+     }
+     HudFrame(ticket->window);
+     SekFrameLogPresent(ticket->window);   // Sekiro port: frame-time log (SEK_FRAMELOG=1)
++    NoteFrame();   // Sekiro port (0098)
+     // Limit producer buffer reuse, not the Vulkan compositor. A compositor-only
+     // sleep made the game report unbounded FPS while rendering fewer frames.
+     const int limit = producerLimit.load(std::memory_order_relaxed);
+@@ -1030,4 +1045,18 @@ void NativeScreen::Worker() {
+ }
+ }
+ 
+-
++#ifndef LUDASHI_HOST_TEST
++// Sekiro port (0098): com.sekirorecomp.menu.CoreLayout.nativeFrames: the frames since this time, oldest first.
++extern "C" JNIEXPORT jlongArray JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativeFrames(JNIEnv* env, jclass, jlong since) {
++    using namespace ludashi::x11;
++    const unsigned end = frameRingEnd.load(std::memory_order_acquire);
++    std::vector<jlong> out;
++    for (unsigned i = end > 4000 ? end - 4000 : 0; i != end; ++i) {
++        const long long t = frameRing[i % 4096].load(std::memory_order_relaxed);
++        if (t >= since) out.push_back(t);
++    }
++    jlongArray a = env->NewLongArray(jsize(out.size()));
++    if (a) env->SetLongArrayRegion(a, 0, jsize(out.size()), out.data());
++    return a;
++}
++#endif
+diff --git a/app/src/main/cpp/seksecond/sek_cores.c b/app/src/main/cpp/seksecond/sek_cores.c
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/cpp/seksecond/sek_cores.c
+@@ -0,0 +1,227 @@
++// Sekiro port (0098): the game's main thread alone on the phone's fastest core (or both of two), every other thread of the app kept off it.
++// Measured on the Thor (Snapdragon 8 Gen 2): our notes. Which cores: CoreRules.java; when: CoreLayout.java. One pass a
++// second from one thread. Every mask is given back at the end.
++#define _GNU_SOURCE
++#include <dirent.h>
++#include <errno.h>
++#include <jni.h>
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#define MAXT 2048
++typedef struct { int tid, seen; unsigned orig, put; } Row;  // orig: what the thread has without us; put: what we gave it
++static Row tab[MAXT];
++static int rows, pass;
++static unsigned last_main;  // what main has from us: a thread it starts begins with the same
++
++static int read_text(const char* p, char* b, size_t n) {
++    FILE* f = fopen(p, "r");
++    if (!f) return 0;
++    size_t k = fread(b, 1, n - 1, f);
++    b[k] = 0;
++    fclose(f);
++    return k > 0;
++}
++
++// from /proc, not sched_getaffinity: that one leaves out cores that are parked right now
++static int mask_of(int tid, unsigned* m) {
++    char p[64], b[4096];
++    snprintf(p, sizeof p, "/proc/%d/status", tid);
++    if (!read_text(p, b, sizeof b)) return 0;
++    char* q = strstr(b, "Cpus_allowed:");
++    if (!q) return 0;
++    q += 13;
++    char* e = strchr(q, '\n');
++    if (e) *e = 0;
++    char* z = strrchr(q, ',');
++    *m = (unsigned)strtoul(z ? z + 1 : q, 0, 16);
++    return *m != 0;
++}
++
++static int give(int tid, unsigned m) {
++    cpu_set_t s;
++    CPU_ZERO(&s);
++    for (int i = 0; i < 32; i++) if (m >> i & 1) CPU_SET(i, &s);
++    return !sched_setaffinity(tid, sizeof s, &s);
++}
++
++// one process's threads: main gets these cores (0 = its own), the others their own without off (0 = all their own). Returns the number of refusals
++static int threads(int proc, int game, unsigned main_, unsigned off, unsigned all) {
++    char p[64];
++    int bad = 0;
++    snprintf(p, sizeof p, "/proc/%d/task", proc);
++    DIR* d = opendir(p);
++    if (!d) return 0;
++    for (struct dirent* e; (e = readdir(d));) {
++        const int t = atoi(e->d_name);
++        unsigned m;
++        if (t <= 0 || !mask_of(t, &m)) continue;
++        int i = 0;
++        while (i < rows && tab[i].tid != t) i++;
++        if (i == rows) {
++            if (rows == MAXT) continue;
++            // a thread that main started while alone on its core begins with main's mask: not its own wish
++            tab[i].tid = t;
++            tab[i].orig = tab[i].put = m;
++            if (last_main && m == last_main && t != game) tab[i].orig = all;
++            rows++;
++        } else if (m != tab[i].put) {
++            tab[i].orig = last_main && m == last_main && t != game ? all : m;  // the game or Android set it since
++            tab[i].put = m;
++        }
++        tab[i].seen = pass;
++        unsigned want = tab[i].orig;
++        if (t == game) { if (main_) want = main_; }
++        else if (off) { want = tab[i].orig & ~off; if (!want) want = all & ~off; }
++        if (m == want) continue;
++        if (give(t, want)) tab[i].put = want; else bad += t != game ? 1 : errno == EINVAL ? 100000 : 1000;  // EINVAL: none of these cores is in use right now (parked)
++    }
++    closedir(d);
++    return bad;
++}
++
++static int whole(int game, unsigned main_, unsigned off, unsigned all) {
++    pass++;
++    int bad = threads(game, game, main_, off, all);
++    DIR* d = opendir("/proc");
++    if (d) {
++        for (struct dirent* e; (e = readdir(d));) {
++            const int q = atoi(e->d_name);
++            struct stat st;
++            char p[64];
++            if (q <= 1 || q == game) continue;
++            snprintf(p, sizeof p, "/proc/%d", q);
++            if (stat(p, &st) || st.st_uid != getuid()) continue;
++            bad += threads(q, game, main_, off, all);
++        }
++        closedir(d);
++    }
++    int k = 0;
++    for (int i = 0; i < rows; i++) if (tab[i].seen == pass) tab[k++] = tab[i];  // ended threads leave the table: their numbers come back
++    rows = k;
++    last_main = main_;
++    return bad;
++}
++
++// one pass. Refusals; 1000 or more: main's own was refused; 100000 or more: its cores are parked
++JNIEXPORT jint JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativePass(JNIEnv* env, jclass c, jint game, jint main_, jint off, jint all) {
++    (void)env; (void)c;
++    return whole(game, (unsigned)main_, (unsigned)off, (unsigned)all);
++}
++
++static int main_now(int game, long long* run, long long* wait, int* core) {
++    char p[80], b[1024];
++    snprintf(p, sizeof p, "/proc/%d/task/%d/schedstat", game, game);
++    if (!read_text(p, b, sizeof b) || sscanf(b, "%lld %lld", run, wait) != 2) return 0;
++    snprintf(p, sizeof p, "/proc/%d/task/%d/stat", game, game);
++    *core = -1;
++    if (read_text(p, b, sizeof b)) {
++        char* q = strrchr(b, ')');
++        for (int i = 0; i < 37 && q; i++) q = strchr(q + 1, ' ');
++        if (q) *core = atoi(q);
++    }
++    return 1;
++}
++
++// Looks at main for ms milliseconds, every step ms. 0: all well; 1: it waited for its core for limit_us or more between two looks; 2: it ran on another
++// core, or its core is switched off; 3: it is gone. wait_us gets main's whole wait in this time
++JNIEXPORT jint JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativeWatch(JNIEnv* env, jclass c, jint game, jint ms, jint step, jint limit_us, jint cores, jlongArray wait_us) {
++    (void)c;
++    long long r0, w0, r, w, first;
++    int core, res = 0, left = ms;
++    char p[80], b[16];
++    if (!main_now(game, &r0, &w0, &core)) return 3;
++    first = w = w0;
++    for (; left > 0 && !res; left -= step) {
++        usleep((useconds_t)step * 1000);
++        if (!main_now(game, &r, &w, &core)) { res = 3; break; }
++        if (w - w0 >= limit_us * 1000LL) res = 1;
++        else if (r - r0 > 1000000 && core >= 0 && core < 32 && !(cores >> core & 1)) res = 2;
++        r0 = r; w0 = w;
++    }
++    int on = 0, asked = 0;  // all of main's cores switched off?
++    for (int i = 0; i < 32; i++) {
++        if (!(cores >> i & 1)) continue;
++        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/online", i);
++        asked++;
++        if (!read_text(p, b, sizeof b) || b[0] != '0') on++;
++    }
++    if (res != 3 && asked && !on) res = 2;
++    const jlong j = (w - first) / 1000;
++    (*env)->SetLongArrayRegion(env, wait_us, 0, 1, &j);
++    return res;
++}
++
++// the game has made its threads (it picks their number from its own cores at the start: not touched before that): DXVK's queue thread is there
++JNIEXPORT jboolean JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativeReady(JNIEnv* env, jclass c, jint game) {
++    (void)env; (void)c;
++    char p[80], b[32];
++    int yes = 0;
++    snprintf(p, sizeof p, "/proc/%d/task", game);
++    DIR* d = opendir(p);
++    if (!d) return 0;
++    for (struct dirent* e; !yes && (e = readdir(d));) {
++        const int t = atoi(e->d_name);
++        if (t <= 0) continue;
++        snprintf(p, sizeof p, "/proc/%d/task/%d/comm", game, t);
++        yes = read_text(p, b, sizeof b) && !strncmp(b, "dxvk-submit", 11);
++    }
++    closedir(d);
++    return yes;
++}
++
++// main's run time so far, ns
++JNIEXPORT jlong JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativeRun(JNIEnv* env, jclass c, jint game) {
++    (void)env; (void)c;
++    long long r = 0, w = 0;
++    int core;
++    main_now(game, &r, &w, &core);
++    return r;
++}
++
++// the highest clock among these cores now, MHz (0 = not readable)
++JNIEXPORT jint JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativeMhz(JNIEnv* env, jclass c, jint cores) {
++    (void)env; (void)c;
++    long hi = 0;
++    for (int i = 0; i < 32; i++) {
++        char p[80], b[32];
++        if (!(cores >> i & 1)) continue;
++        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", i);
++        if (read_text(p, b, sizeof b) && atol(b) > hi) hi = atol(b);
++    }
++    return (jint)(hi / 1000);
++}
++
++// the run time so far of the game's own file loaders ("LoadProcess_M1" ...), ns: they work in a loading screen and hardly in play
++JNIEXPORT jlong JNICALL Java_com_sekirorecomp_menu_CoreLayout_nativeLoaders(JNIEnv* env, jclass c, jint game) {
++    (void)env; (void)c;
++    static int of, n, tid[16], age;
++    char p[80], b[64];
++    if (of != game || ++age >= 30) {  // looked up again every 30 calls
++        of = game; n = age = 0;
++        snprintf(p, sizeof p, "/proc/%d/task", game);
++        DIR* d = opendir(p);
++        if (d) {
++            for (struct dirent* e; n < 16 && (e = readdir(d));) {
++                const int t = atoi(e->d_name);
++                if (t <= 0) continue;
++                snprintf(p, sizeof p, "/proc/%d/task/%d/comm", game, t);
++                if (read_text(p, b, sizeof b) && !strncmp(b, "LoadProcess", 11)) tid[n++] = t;
++            }
++            closedir(d);
++        }
++    }
++    long long sum = 0;
++    for (int i = 0; i < n; i++) {
++        long long r = 0;
++        snprintf(p, sizeof p, "/proc/%d/task/%d/schedstat", game, tid[i]);
++        if (read_text(p, b, sizeof b)) sscanf(b, "%lld", &r);
++        sum += r;
++    }
++    return n ? sum : -1;
++}
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -658,6 +658,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
+         {   // Sekiro port (0091): the Menu's display method, decided anew at every start; before the first isDisplayXEnabled()
+             String displayX = com.sekirorecomp.menu.SekMenuLaunch.displayX(this);
+             if (displayX != null) { container.putExtra("useDisplayX", displayX); if (shortcut != null) shortcut.putExtra("useDisplayX", displayX); }
++            String direct = com.sekirorecomp.menu.SekMenuLaunch.displayDirect(this);   // 0098: each frame straight to Android
++            if (direct != null) { container.putExtra("trueDisplayX", direct); if (shortcut != null) shortcut.putExtra("trueDisplayX", direct); }
+         }
+         boolean useDisplayX = isDisplayXEnabled();
+         performanceMode = shortcut != null

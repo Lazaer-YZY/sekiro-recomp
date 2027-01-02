@@ -189,7 +189,7 @@ final class MenuDialog {
     // ---- the rows ----
 
     private static final String[] AUTO_ON_OFF = {"auto", "1", "0"};
-    private static final String[] DISPLAY_VALUES = {"auto", "displayx", "classic"};
+    private static final String[] DISPLAY_VALUES = {"auto", "direct", "displayx", "classic"};
     private static final String[] DXVK_VALUES = {"auto", "new", "old"};
     private static final String[] PROMPT_VALUES = {"auto", "controller", "keyboard"};
     private static final String[] FPS_VALUES = {"auto", "30", "40", "60"};
@@ -200,7 +200,9 @@ final class MenuDialog {
     private static final String[] QUALITY_VALUES = {"auto", "LOW", "MEDIUM", "HIGH", "MAX"};
     private static final String[] PRESET_VALUES = {"auto", "low", "medium", "high"};
 
-    private MenuRows.Choice preset, fps, fill, aot, output, scene, hud, upscaler, quality, uiSoft, display, dxvk, menuButton, driver, prompts, lowMist;
+    private String[] coreValues;
+    private MenuRows.Action coreTest;
+    private MenuRows.Choice cores, preset, fps, fill, aot, output, scene, hud, upscaler, quality, uiSoft, display, dxvk, menuButton, driver, prompts, lowMist;
     private String driverStart;          // gpu.driver as stored (our launcher settings), null without them
     private String[] driverValues;
     private MenuRows.Toggle fpsCounter, buildNote, belowLow, secondHud, secondHide;
@@ -409,8 +411,20 @@ final class MenuDialog {
             m.confirm("Restart Sekiro?", "Any unsaved progress will be lost.", "Restart", () -> { dialog.dismiss(); m.host.restartGame(); }));
 
         page("Advanced");
-        display = choice("Display method", DISPLAY_VALUES, new String[] {"Auto", "DisplayX", "Classic"}, start.get(MenuSettings.DISPLAY),
-            "DisplayX shows frames more evenly. Classic is the older way: choose it if the picture is wrong or missing. Takes effect at the next start.");
+        display = choice("Display method", DISPLAY_VALUES, new String[] {"Auto", "Direct", "DisplayX", "Classic"}, start.get(MenuSettings.DISPLAY),
+            "Direct reacts fastest to your buttons. DisplayX shows frames evenly. Classic is the older way: choose it if the picture is wrong or missing. Takes effect at the next start.");
+        final int coreKind = CoreLayout.kind();
+        coreValues = coreKind == 2 ? new String[] {"auto", "one", "two", "off"} : new String[] {"auto", "one", "off"};
+        cores = choice("Fastest core for the game", coreValues, coreKind == 2 ? new String[] {"Auto", "One core", "Two cores", "Off"} : new String[] {"Auto", "On", "Off"},
+            start.get(MenuSettings.CORES), coreKind == 0 ? "Not for this phone: its cores do not suit this."
+            : "Keeps the phone's fastest core free for the game's main work, for steadier frames. Takes effect at the next start.");
+        coreTest = action("Core test", CoreLayout.testText(activity), "Finds out whether that helps on this phone: close the Menu and play for about "
+            + (coreKind == 2 ? "4" : "3") + " minutes, without menus or loading. Auto then follows the result.");
+        coreTest.setOnClickListener(v -> {
+            boolean ok = CoreLayout.askTest(activity);
+            Toast.makeText(activity, ok ? "Close the Menu and play: the test starts by itself." : "The test needs the game running, and only one at a time.", Toast.LENGTH_LONG).show();
+        });
+        if (coreKind == 0) { cores.setEnabled(false); coreTest.setEnabled(false); }
         dxvk = choice("DXVK", DXVK_VALUES, new String[] {"Auto", "New", "Old (" + DxvkChoice.OLD_VERSION + ")"}, start.get(MenuSettings.DXVK),
             "Turns the game's graphics into Vulkan. Old asks less of the phone's driver, but looks coarser and stutters more: for phones where New shows nothing. Takes effect at the next start.");
         uiSoft = choice("CPU-drawn menus", AUTO_ON_OFF, new String[] {"Auto", "On", "Off"}, start.get(MenuSettings.UI_SOFTWARE),
@@ -573,6 +587,7 @@ final class MenuDialog {
         }
         s.put(MenuSettings.LOW_MIST, value(lowMist, AUTO_ON_OFF, start.get(MenuSettings.LOW_MIST)));
         s.put(MenuSettings.DISPLAY, value(display, DISPLAY_VALUES, start.get(MenuSettings.DISPLAY)));
+        s.put(MenuSettings.CORES, value(cores, coreValues, start.get(MenuSettings.CORES)));
         s.put(MenuSettings.DXVK, value(dxvk, DXVK_VALUES, start.get(MenuSettings.DXVK)));
         s.put(MenuSettings.UI_SOFTWARE, value(uiSoft, AUTO_ON_OFF, start.get(MenuSettings.UI_SOFTWARE)));
         s.put(MenuSettings.PROMPTS, value(prompts, PROMPT_VALUES, start.get(MenuSettings.PROMPTS)));
@@ -631,7 +646,9 @@ final class MenuDialog {
                     : "Auto (" + MenuPresets.levelLabel(MenuPresets.itemAuto(v, qAuto, r.quality, MenuPresets.ITEMS[i])) + ")");
             items[AA].help = gsr2Runs ? "GSR 2 is the antialiasing here: it uses the game's antialiasing data and skips the game's own pass. Off switches the upscaler to SGSR."
                 : r.scene() && r.hudNative && gsr2Available && "OFF".equals(r.items.get("Antialiasing")) ? "Off: the upscaler is SGSR (GSR 2 needs antialiasing On)." : "";
-            display.relabel(0, "Auto (" + (MenuPresets.displayXAuto(gpu) ? "DisplayX" : "Classic") + ")");
+            display.relabel(0, "Auto (" + (SekMenuLaunch.directAuto(activity) ? "Direct" : MenuPresets.displayXAuto(gpu) ? "DisplayX" : "Classic") + ")");
+            int coreAuto = MenuPresets.coresAuto(gpu, r.fps, CoreLayout.kind(), CoreLayout.tested(activity));
+            cores.relabel(0, "Auto (" + (coreAuto == CoreRules.OFF ? "Off" : CoreLayout.kind() == 1 ? "On" : coreAuto == CoreRules.BOTH ? "Two cores" : "One core") + ")");
             dxvk.relabel(0, "Auto (" + (DxvkChoice.oldAuto(gpu, DxvkChoice.renderer(activity)) ? "Old" : "New") + ")");
             uiSoft.relabel(0, "Auto (" + (MenuPresets.uiSoftwareAuto(gpu) ? "On" : "Off") + ")");
             lowMist.relabel(0, "Auto (" + (MenuPresets.lowMistAuto(r.preset, s.get(MenuSettings.QUALITY)) ? "On" : "Off") + ")");

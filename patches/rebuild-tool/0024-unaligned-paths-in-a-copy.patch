@@ -1,0 +1,260 @@
+BBR_ALIGN_COPY=<list> / build.txt `align`: in the listed bodies the unaligned path of an ordered access goes on in a second copy of the body and never joins the first, so
+that a pointer is tested once (our notes). Applies on 0001-0006 + 0012-0023. Off without the list: same code, same shard keys.
+
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -3,6 +3,7 @@
+ #include "codegen.h"
+ #include <optional>
+ #include "sek_frame.h"
++#include "sek_align.h"
+ #include <llvm/IR/Verifier.h>
+ #include <llvm/Transforms/Scalar/EarlyCSE.h>
+ #include <llvm/Transforms/Scalar/SROA.h>
+@@ -196,6 +197,24 @@
+   return s;
+ }
+ const std::set<uint64_t>& prefetchList(uint64_t* hash) { static uint64_t H; static const std::set<uint64_t> S = readPrefetchList(&H); if (hash) *hash = H; return S; }
++// (0024) BBR_ALIGN_COPY: see sek_align.h; ffffffffffffffff in the list = every body (for the tests)
++static std::set<uint64_t> readAlignList(uint64_t* hash) {
++  std::set<uint64_t> s;
++  if (const char* p = getenv("BBR_ALIGN_COPY"); p && *p) {
++    FILE* f = fopen(p, "r");
++    if (!f) { bbrError("BBR_ALIGN_COPY: cannot read %s", p); std::abort(); }
++    char line[256]; unsigned long long a;
++    while (fgets(line, sizeof line, f)) if (line[0] != '#' && sscanf(line, "%llx", &a) == 1) s.insert(a);
++    fclose(f);
++  }
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (uint64_t a : s) { h ^= a; h *= 0x100000001b3ull; }
++  if (hash) *hash = h;
++  return s;
++}
++const std::set<uint64_t>& alignCopyList(uint64_t* hash) { static uint64_t H; static const std::set<uint64_t> S = readAlignList(&H); if (hash) *hash = H; return S; }
++bool alignCopyOn() { static const bool on = !alignCopyList(nullptr).empty(); return on; }
++std::atomic<uint64_t> g_alignFns{0}, g_alignMoved{0}, g_alignKept{0}, g_alignSkipped{0};
+ static std::atomic<uint64_t> g_prefetchSites {0}, g_prefetchFns {0};
+ uint64_t prefetchSites(uint64_t* fns) { if (fns) *fns = g_prefetchFns; return g_prefetchSites; }
+ 
+@@ -428,6 +447,23 @@
+     }
+     fam.clear();
+   }
++  if (const auto& list = alignCopyList(nullptr); !list.empty()) { // (0024) after the frame's reloads; the pipeline's first passes promote what it put on the stack
++    FunctionPassManager pro;
++    pro.addPass(SROAPass(SROAOptions::ModifyCFG));
++    pro.addPass(EarlyCSEPass(true));
++    for (Function& f : m) {
++      unsigned long long rva; char tail;
++      if (f.isDeclaration() || sscanf(f.getName().str().c_str(), "bbr_r_%llx%c", &rva, &tail) != 1 || (!list.count(rva) && !list.count(~0ull))) continue;
++      if (!sekFrameOn()) pro.run(f, fam);
++      const auto st = sekalign::run(f, 30000);
++      if (st.skipped) ++g_alignSkipped;
++      if (st.moved) ++g_alignFns;
++      g_alignMoved += st.moved; g_alignKept += st.kept;
++      if (st.moved && verifyFunction(f, &errs())) { bbrError("the second copy broke %s", f.getName().str().c_str()); std::abort(); }
++      if (getenv("BBR_ALIGN_LOG")) fprintf(stderr, "align: %s tests %u moved %u kept %u%s%s\n", f.getName().str().c_str(), st.tests, st.moved, st.kept, st.skipped ? " skipped: " : "", st.skipped ? st.skipped : "");
++    }
++    fam.clear();
++  }
+   mpm.run(m, mam);
+   if (const auto& list = prefetchList(nullptr); !list.empty()) {
+     const char* k = getenv("BBR_PREFETCH_K");
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -32,6 +32,9 @@
+ void optimizeModule(llvm::Module& m, llvm::TargetMachine& tm, int level);
+ // (0020) fetch-ahead in loops over lists of pointers, in the functions BBR_PREFETCH_LIST names (part of optimizeModule): the list (and the hash of its settings), what was done
+ const std::set<uint64_t>& prefetchList(uint64_t* hash);
++const std::set<uint64_t>& alignCopyList(uint64_t* hash); // (0024) BBR_ALIGN_COPY: the unaligned paths of these bodies go on in a copy of their own (sek_align.h)
++bool alignCopyOn();
++extern std::atomic<uint64_t> g_alignFns, g_alignMoved, g_alignKept, g_alignSkipped;
+ bool sekFrameOn(); // (0021) BBR_FRAME_FWD: reloads of the guest's own frame take the value just stored (sek_frame.h)
+ extern std::atomic<uint64_t> g_frameLoads, g_frameFwd;
+ extern std::atomic<uint64_t> g_sekRtcSkipped, g_sekCookieInline, g_sekCfgNop, g_sekLockInline;
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -1285,6 +1285,10 @@
+         const Func& pfn = funcs[todo[j]];
+         for (auto it = pf.lower_bound(pfn.start); it != pf.end() && *it < pfn.end; ++it) { h.str("fetch-ahead"); h.u64(pfHash); h.u64(*it); }
+       }
++      if (const auto& al = alignCopyList(nullptr); !al.empty()) for (size_t j = bound[k]; j < bound[k + 1]; ++j) {   // (0024) the same: only shards with a listed function
++        const Func& afn = funcs[todo[j]];
++        for (auto it = al.lower_bound(afn.start); it != al.end() && *it < afn.end; ++it) { h.str("align-copy 1"); h.u64(*it); }
++      }
+       auto in = [&](uint64_t v) { return v >= hullLo[k] && v < hullHi[k]; };
+       for (const auto& [va, hs] : hookSites) {
+         bool hit = in(va);
+@@ -1562,6 +1566,7 @@
+   if (std::string e; !sekCallCensusDump(e)) { bbrError("%s", e.c_str()); return 1; } // (0018)
+   say("rep stos with a constant length <= 256 bytes written straight-line: %" PRIu64 " sites (shards built this run)\n", memsetConst.load());
+   { uint64_t pfn = 0, pfs = prefetchSites(&pfn); if (pfs) say("fetch-ahead (0020): %" PRIu64 " pointer lists in %" PRIu64 " bodies (shards built this run)\n", pfs, pfn); }
++  if (alignCopyOn()) say("alignment tests (0024, BBR_ALIGN_COPY): %" PRIu64 " bodies with a second copy, %" PRIu64 " unaligned paths moved there, %" PRIu64 " kept, %" PRIu64 " bodies skipped (shards built this run)\n", g_alignFns.load(), g_alignMoved.load(), g_alignKept.load(), g_alignSkipped.load());
+   if (sekFrameOn() || g_sekRtcSkipped || g_sekCookieInline || g_sekCfgNop) say("frame (0021): %" PRIu64 " of %" PRIu64 " own-frame loads forwarded; stack checks skipped at %" PRIu64 " sites, cookie tests inline at %" PRIu64 ", empty CFG checks at %" PRIu64 " (shards built this run)\n", g_frameFwd.load(), g_frameLoads.load(), g_sekRtcSkipped.load(), g_sekCookieInline.load(), g_sekCfgNop.load());
+   if (g_sekLockInline) say("critical sections inline (0022): %" PRIu64 " call sites (shards built this run)\n", g_sekLockInline.load());
+   if (lo.inlinePairs) say("inline pairs (lever 10): %" PRIu64 " call sites inlined, %" PRIu64 " not (no leaf, too big or no copy), %" PRIu64 " return-address reloads forwarded; shards built this run only\n", g_sekInlined.load(), g_sekInlineSkipped.load(), g_sekRetForwarded.load());
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -4,6 +4,7 @@
+ // Conventions: every GPR value is an i64 whose upper bits are what the JIT leaves there (a 32-bit op
+ // zero-extends; 8/16-bit ops run as 32-bit ops); FPR values are <2 x i64>.
+ #include "lower_impl.h"
++#include "codegen.h"
+ 
+ #include <llvm/IR/MDBuilder.h>
+ 
+@@ -120,6 +121,7 @@
+   auto* done = newBB("lddone");
+   auto* br = B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(addr, c64(al - 1)), c64(0)), fastBB, slowBB);
+   br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
++  if (alignCopyOn()) br->setMetadata("sek.al", MDNode::get(C, {})); // (0024)
+   B.SetInsertPoint(fastBB);
+   Value* a = fast();
+   B.CreateBr(done);
+@@ -159,6 +161,7 @@
+   auto* done = newBB("stdone");
+   auto* br = B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(addr, c64(al - 1)), c64(0)), fastBB, slowBB);
+   br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
++  if (alignCopyOn()) br->setMetadata("sek.al", MDNode::get(C, {})); // (0024)
+   B.SetInsertPoint(fastBB);
+   fast();
+   B.CreateBr(done);
+--- a/src/sek_align.h
++++ b/src/sek_align.h
+@@ -0,0 +1,124 @@
++// (0024, Sekiro) BBR_ALIGN_COPY=<file of unit addresses, hex, one a line>: in these bodies the unaligned path of an ordered access goes on in a
++// second copy of the body and does not come back. Every ordered access of 2, 4 or 8 bytes tests its address first (lower_ops.cpp loadOrdered / storeOrdered); as the unaligned path
++// joined the aligned one again, a test told LLVM nothing about the next access through the same pointer, and p->a, p->b, p->c made three tests. Without the join the first test holds for
++// all of them, and LLVM's own passes (EarlyCSE, InstCombine's dominating conditions) remove the rest in the first copy. The second copy is the body as it was, with every test.
++// Nothing changes in what is accessed, in which order, or how: only the tests whose answer is known go. Kept as they were (test and join):
++//   - pointers used at offsets that cannot all be aligned (packed structures), or that step by less than the access size: their unaligned path is an ordinary one.
++// Leave out by the list: functions known to meet unaligned data (their time would be spent in the second copy, which is placed as cold code).
++#pragma once
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/Analysis/ValueTracking.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/MDBuilder.h"
++#include "llvm/IR/PatternMatch.h"
++#include "llvm/Transforms/Utils/Local.h"
++#include <vector>
++namespace sekalign {
++using namespace llvm;
++struct Stats { unsigned tests = 0, moved = 0, kept = 0; const char* skipped = nullptr; };
++constexpr uint64_t kEntry = 100000;
++constexpr const char* kTag = "sek.al"; // on the branch of an alignment test: successor 1 is the unaligned path
++
++inline Value* strip(Value* v, int64_t& off) {
++  using namespace PatternMatch;
++  for (unsigned n = 0; n < 16; ++n) {
++    const APInt* c; Value* x;
++    if (match(v, m_PtrToInt(m_IntToPtr(m_Value(x))))) { v = x; continue; }
++    if (match(v, m_Add(m_Value(x), m_APInt(c))) || match(v, m_DisjointOr(m_Value(x), m_APInt(c)))) { off += c->getSExtValue(); v = x; continue; }
++    if (match(v, m_Sub(m_Value(x), m_APInt(c)))) { off -= c->getSExtValue(); v = x; continue; }
++    break;
++  }
++  return v;
++}
++// a term of an address that moves by less than al (an index times 1, 2, 4 for an 8-byte access; a loop step of 12)
++inline bool unevenStep(Value* root, unsigned al, unsigned depth = 0) {
++  using namespace PatternMatch;
++  Value *x, *y; const APInt* c;
++  if (match(root, m_Shl(m_Value(x), m_APInt(c)))) return (uint64_t(1) << std::min<uint64_t>(c->getLimitedValue(), 63)) % al != 0;
++  if (match(root, m_Mul(m_Value(x), m_APInt(c)))) return c->getZExtValue() % al != 0;
++  if (depth < 4 && match(root, m_Add(m_Value(x), m_Value(y)))) {
++    int64_t o = 0; x = strip(x, o); y = strip(y, o);
++    return unevenStep(x, al, depth + 1) || unevenStep(y, al, depth + 1);
++  }
++  if (auto* p = dyn_cast<PHINode>(root))
++    for (Value* in : p->incoming_values()) { int64_t o = 0; if (strip(in, o) == p && o % int64_t(al) != 0) return true; }
++  return false;
++}
++
++inline Stats run(Function& F, unsigned maxInsts) {
++  Stats st;
++  struct Test { BranchInst* br; unsigned al; Value* root; int64_t off; bool move; };
++  std::vector<Test> T;
++  size_t insts = 0;
++  for (BasicBlock& b : F) {
++    insts += b.size();
++    if (b.hasAddressTaken() || b.isEHPad()) { st.skipped = "block address"; return st; }
++    for (Instruction& i : b)
++      if (auto* cb = dyn_cast<CallBase>(&i); cb && (cb->cannotDuplicate() || cb->isConvergent())) { st.skipped = "a call that must stay single"; return st; }
++    auto* br = dyn_cast<BranchInst>(b.getTerminator());
++    if (!br || !br->isConditional() || !br->getMetadata(kTag) || isa<Constant>(br->getCondition())) continue;
++    using namespace PatternMatch;
++    CmpPredicate pr; Value* a; const APInt* m;
++    ++st.tests;
++    if (!match(br->getCondition(), m_ICmp(pr, m_And(m_Value(a), m_APInt(m)), m_Zero())) || pr != ICmpInst::ICMP_EQ || !(*m + 1).isPowerOf2()) { ++st.kept; continue; }
++    int64_t off = 0; Value* root = strip(a, off);
++    T.push_back({br, unsigned(m->getZExtValue()) + 1, root, off, !unevenStep(root, unsigned(m->getZExtValue()) + 1)});
++  }
++  // a pointer whose accesses cannot all be aligned keeps its tests
++  MapVector<Value*, std::vector<unsigned>> by;
++  for (unsigned k = 0; k < T.size(); ++k) by[T[k].root].push_back(k);
++  unsigned move = 0;
++  for (auto& [r, v] : by) {
++    bool ok = true;
++    for (unsigned i : v) for (unsigned j : v) { const int64_t al = std::min(T[i].al, T[j].al); ok &= (T[i].off - T[j].off) % al == 0; }
++    for (unsigned i : v) { T[i].move &= ok; move += T[i].move; }
++  }
++  st.kept += T.size() - move;
++  if (move < 2) { st.kept += move; return st; }
++  if (insts > maxInsts) { st.skipped = "too big"; return st; }
++
++  // every value that crosses a block goes through the stack, so that the two copies share them; the passes that follow bring them back
++  BasicBlock& entry = F.getEntryBlock();
++  const auto at = entry.getFirstNonPHIOrDbgOrAlloca();
++  std::vector<PHINode*> phis; std::vector<Instruction*> cross;
++  for (BasicBlock& b : F) if (&b != &entry) for (Instruction& i : b) if (auto* p = dyn_cast<PHINode>(&i)) phis.push_back(p);
++  for (BasicBlock& b : F) if (&b != &entry) for (Instruction& i : b) {
++    if (i.getType()->isVoidTy()) continue; // (a phi used in another block is a value like any other: first its result, then the phi)
++    bool out = false;
++    for (User* u : i.users()) out |= cast<Instruction>(u)->getParent() != &b || isa<PHINode>(u);
++    if (!out) continue;
++    if (isa<AllocaInst>(i) || i.getType()->isTokenTy() || (i.getType()->isPointerTy() && isa<AllocaInst>(getUnderlyingObject(&i, 0)))) { st.skipped = "a stack address crosses blocks"; return st; }
++    cross.push_back(&i);
++  }
++  for (PHINode* p : phis) if (p->getType()->isPointerTy()) for (Value* in : p->incoming_values()) if (isa<AllocaInst>(getUnderlyingObject(in, 0))) { st.skipped = "a stack address crosses blocks"; return st; }
++  for (Instruction* i : cross) DemoteRegToStack(*i, false, at);
++  for (PHINode* p : phis) DemotePHIToStack(p, at);
++
++  // (LLVM's own CloneBasicBlock needs its value map's type information, which a build without RTTI does not have; there are no phis left here)
++  DenseMap<Value*, Value*> vm; std::vector<BasicBlock*> old, made;
++  for (BasicBlock& b : F) if (&b != &entry) old.push_back(&b);
++  for (BasicBlock* b : old) {
++    BasicBlock* c = BasicBlock::Create(F.getContext(), b->getName() + ".al", &F);
++    vm[b] = c; made.push_back(c);
++    for (Instruction& i : *b) { Instruction* n = i.clone(); n->insertInto(c, c->end()); vm[&i] = n; }
++  }
++  for (BasicBlock* c : made) {
++    for (Instruction& i : *c) for (Use& u : i.operands()) if (auto it = vm.find(u.get()); it != vm.end()) u.set(it->second);
++    c->getTerminator()->setMetadata(kTag, nullptr);
++  }
++  MDNode* never = MDBuilder(F.getContext()).createBranchWeights(0x7fffffff, 1);
++  for (Test& t : T) if (t.move) {
++    t.br->setSuccessor(1, cast<BasicBlock>(vm.lookup(t.br->getSuccessor(1))));
++    t.br->setMetadata(LLVMContext::MD_prof, never);
++    ++st.moved;
++  }
++  // The splitter (BBR_SPLIT_COLD) calls a block cold when its count, from the entry count and the branch weights (32 bits), rounds to 0: in a body entered a hundred million times
++  // even one in 2^31 does not. With the entry count held to 1e5 the copy is cold up to loops of ten thousand rounds per entry, and so is any block run less than once in 200,000 entries.
++  if (auto c = F.getEntryCount(); c && *c > kEntry) F.setEntryCount(kEntry);
++  removeUnreachableBlocks(F);
++  return st;
++}
++} // namespace sekalign
+--- a/src/sek_front.cpp
++++ b/src/sek_front.cpp
+@@ -198,6 +198,9 @@
+         } else if (w[0] == "hot" && w.size() == 2) { // (0019) the hot units: BBR_HOT_FUNCS (both stages of the two-stage build read it)
+           Pending p; p.in = subst(w[1]); p.kind = "lines"; p.out = work + "/hot.txt"; p.env = "BBR_HOT_FUNCS";
+           g_pending.push_back(p);
++        } else if (w[0] == "align" && w.size() == 2) { // (0024) bodies whose unaligned paths get a second copy: BBR_ALIGN_COPY
++          Pending p; p.in = subst(w[1]); p.kind = "lines"; p.out = work + "/align.txt"; p.env = "BBR_ALIGN_COPY";
++          g_pending.push_back(p);
+         } else if ((w[0] == "guards" || w[0] == "order" || w[0] == "profile") && w.size() == 2) {
+           Pending p; p.in = subst(w[1]);
+           if (w[0] == "guards") { p.kind = "guards"; p.out = work + "/guards.tsv"; p.env = "BBR_DISPATCH_GUARDS"; }

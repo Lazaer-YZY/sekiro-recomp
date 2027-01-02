@@ -122,7 +122,7 @@ final class GameWatch {
             while (current()) {
                 if (pid == 0) {
                     pid = find();
-                    if (pid != 0) { if (seenAt == 0) { seenAt = System.currentTimeMillis(); noteRun(seenAt, 0); } log(EXE + " pid " + pid + " running, started " + (startMs(pid) - launchAt) + " ms after this launch"); }
+                    if (pid != 0) { if (seenAt == 0) { seenAt = System.currentTimeMillis(); noteRun(seenAt, 0); } log(EXE + " pid " + pid + " running, started " + (startMs(pid) - launchAt) + " ms after this launch"); CoreLayout.start(pid); }
                     else { Thread.sleep(SCAN_MS); continue; }
                 }
                 Thread.sleep(LOOK_MS);
@@ -142,7 +142,7 @@ final class GameWatch {
                 if (lived < SHORT_MS) {   // a helper of the same name, or a very early end: give the game time to come (back)
                     long w0 = System.currentTimeMillis(); int again = 0;
                     while (current() && System.currentTimeMillis() - w0 < REAPPEAR_MS && (again = find()) == 0) Thread.sleep(SCAN_MS);
-                    if (again != 0) { pid = again; seenAt = System.currentTimeMillis(); log(EXE + " back as pid " + pid); continue; }
+                    if (again != 0) { pid = again; seenAt = System.currentTimeMillis(); log(EXE + " back as pid " + pid); CoreLayout.start(pid); continue; }
                 }
                 PanelRate.gameEnded();   // gone for good (not back as a new pid): the 120 Hz guard names 60 (off unless files/sek/panel120)
                 Thread.sleep(SETTLE_MS);
@@ -221,7 +221,7 @@ final class GameWatch {
         catch (Exception e) { return 0; }
     }
 
-    private static boolean alive(int pid) { return new File("/proc/" + pid).isDirectory() && isGame(pid); }
+    static boolean alive(int pid) { return new File("/proc/" + pid).isDirectory() && isGame(pid); }
 
     /** argv[0] (Wine sets it to the Windows path, e.g. C:\sek\game\sekiro.exe) ends in sekiro.exe; Wine's explorer does not. */
     static boolean isGame(int pid) {

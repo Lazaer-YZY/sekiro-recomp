@@ -2,7 +2,7 @@
 
 An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Snapdragon phones and handhelds. You bring your own copy of the game. There are no game files here or in the app.
 
-**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.6) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
+**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.4.0) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
 
 <p align="center">
   <img src="media/thor_hero.jpg" alt="Sekiro on the AYN Thor: the red maple at Fountainhead Palace" width="800">
@@ -28,7 +28,7 @@ An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Sn
 | Device | Preset | Speed |
 |---|---|---|
 | AYN Thor (Adreno 740) | Medium: 540p upscaled to 720p, 40 fps limit | 40 fps on average in our tests: a walk, a group of enemies and three bosses |
-| Galaxy S25 (Adreno 830) | High: 720p upscaled to the screen's resolution, 40 fps limit | An earlier version ran well. High is new and not measured yet |
+| Galaxy S25 (Adreno 830) | High: 720p upscaled to the screen's resolution, 40 fps limit | Installs, starts and loads a save. Not measured in long play; it got hot while charging |
 | Galaxy S10 (Adreno 640) | Low: 360p upscaled to 720p, 30 fps limit | About 20 fps in a boss fight, 15 in a large hall |
 
 These are the only devices we have tried. The app picks a preset for other Adreno chips too, but those are untested. It has never run on Mali, PowerVR or Xclipse and may not start there. More in [which phones](docs/PHONES.md).

@@ -1,0 +1,22 @@
+Sekiro port (0099, 2027-01-01): library 6 (package 7745ea0f/1b06df10, compiler 1-sek23; its neutral twin d92c65a9 names it in data/VERSION,
+same-libraries-as) with the shipped FEX 360fda38 and stub 3ff51ca5 may run mt_fast; both phones' finished files by content.
+
+diff --git a/app/src/main/assets/sekupd/trios.txt b/app/src/main/assets/sekupd/trios.txt
+--- a/app/src/main/assets/sekupd/trios.txt
++++ b/app/src/main/assets/sekupd/trios.txt
+@@ -7,3 +7,5 @@
+ 47dbf72a/ea3b4009 360fda38 3ff51ca5
+ 47dbf72a/ea3b4009 81dff0dd 7428e133
+ 7745ea0f/1b06df10 360fda38 7428e133
++# 0.4: library 6
++7745ea0f/1b06df10 360fda38 3ff51ca5
+diff --git a/app/src/main/assets/sekupd/released_md5.txt b/app/src/main/assets/sekupd/released_md5.txt
+--- a/app/src/main/assets/sekupd/released_md5.txt
++++ b/app/src/main/assets/sekupd/released_md5.txt
+@@ -4,3 +4,6 @@
+ 47dbf72a/ea3b4009 73c2a70884e70bcdc68a8bfb4f313574
+ # The Galaxy S10 (armv8.2), released complete library 39469c53: the PC build of the released package for that profile.
+ 47dbf72a/ea3b4009 39469c535c725cb97b44210cbfb74679
++# 0.4: library 6, built by the Thor and by the S10 themselves (2026-12-26 and 27), each the PC's file byte for byte.
++7745ea0f/1b06df10 fdd2500ef33906caf2c2675d5f8d34ba
++7745ea0f/1b06df10 e454c6797cbe1f04982e323a0c743118

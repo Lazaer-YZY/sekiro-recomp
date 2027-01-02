@@ -103,6 +103,9 @@ public final class SekMenu {
         return m;
     }
 
+    /** The FPS counter (Winlator's FrameRating) came, went or moved: its lower edge in pixels, 0 = not shown. The build note goes below it. */
+    public static void counterBottom(int px) { BuildNote.below = px; BuildNote.refresh(); }
+
     /** CPU-drawn menus (03 §2): Auto on Adreno 7xx; the activity keeps its window unaccelerated when true. */
     public static boolean cpuDrawn(Context c) {
         try {

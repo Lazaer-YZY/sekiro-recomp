@@ -1,0 +1,148 @@
+diff -ruN a/src/codegen.cpp b/src/codegen.cpp
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -97,6 +97,7 @@
+   // also orders the load after earlier stores and costs far more. Code without acquire loads (the Off and Mono levels) is the same with or without.
+   std::string feat = t.features.empty() ? "+v8.2a,+lse,+crc,+fp-armv8,+neon,+rcpc" : t.features;
+   if (t.rcpcImmo) feat += ",+rcpc-immo";
++  if (t.rcpcImmo && t.avoidLdapur) feat += ",+avoid-ldapur"; // (0023)
+   if (t.pinRegs) feat += ",+reserve-x20,+reserve-x21,+reserve-x22,+reserve-x23,+reserve-x24,+reserve-x25,+reserve-x26,+reserve-x27";
+   return feat;
+ }
+diff -ruN a/src/codegen.h b/src/codegen.h
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -19,6 +19,8 @@
+   std::string cpu, features;     // empty: defaults (aarch64: generic + v8.2a + LSE + RCPC; x86-64: the host's)
+   bool rcpcImmo = false;         // aarch64: also +rcpc-immo (Armv8.4 LDAPUR/STLUR, ordered accesses with an offset). Only for a target that has it
+                                  // (the AYN Thor: `ilrcpc`); on the Galaxy S10 (Cortex-A76) those instructions are undefined
++  bool avoidLdapur = false;      // (0023) aarch64 with rcpcImmo: no LDAPUR (address in a register + LDAPR instead); STLUR stays. For cores with the erratum
++                                 // "LDAPUR has stricter memory ordering than required" (Cortex-X3, 3877900, and its relatives), --host ...+noldapur
+   bool pinRegs = false;          // aarch64, --pin-callee-saved (Sekiro port patch 0008): x20-x27 reserved (the guest's rbx rbp rsi rdi r12-r15 live there)
+ };
+ 
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -1224,6 +1224,7 @@
+     // Memory ordering: the levels are per function and go into the shard keys below, so a changed range file only rebuilds the shards it touches. A build
+     // that is Off everywhere keeps the key it had before the levels existed.
+     if (!liftOpt.tsoAllOff() || opt.lockDmb || opt.target.rcpcImmo) { h.str("tso"); h.u64(opt.tsoAlignCheck | opt.lockDmb << 1 | opt.target.rcpcImmo << 2 | !liftOpt.tsoAllOff() << 3); }
++    if (opt.target.rcpcImmo && opt.target.avoidLdapur) h.str("avoid-ldapur"); // (0023; other builds keep their key)
+     if (!opt.tsoAlignCheck && opt.tsoCheckDisp) h.str("tso-check-disp"); // (a build without the hybrid keeps its key)
+     h.u64(liftOpt.multiblock | 0 << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+diff -ruN a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -211,6 +211,7 @@
+   static TsoRanges tsoRanges, tsoCheckRanges;
+   std::string tsoRangesFile, tsoCheckRangesFile;
+   bool tsoCheckDisp = false;
++  bool avoidLdapur = false; // (0023)
+   bool rcpcImmo = false, tsoAlignCheck = true, lockDmb = false;
+ #ifdef BB_RECOMP_LLVM
+   CompileOptions cc;
+@@ -242,6 +243,8 @@
+     else if (is("--base")) { base = strtoull(arg(), nullptr, 16); baseSet = true; }
+     else if (is("--host")) {
+       co.lift.host = arg();
++      const std::string nol = "+noldapur"; // (0023) last in the name: armv8.4+rcpc-immo+noldapur
++      if (co.lift.host.size() > nol.size() && co.lift.host.compare(co.lift.host.size() - nol.size(), nol.size(), nol) == 0) { co.lift.host.resize(co.lift.host.size() - nol.size()); avoidLdapur = true; }
+       const std::string sfx = "+rcpc-immo";
+       if (co.lift.host.size() > sfx.size() && co.lift.host.compare(co.lift.host.size() - sfx.size(), sfx.size(), sfx) == 0) { co.lift.host.resize(co.lift.host.size() - sfx.size()); rcpcImmo = true; }
+       if (co.lift.host == "armv9") rcpcImmo = true;
+@@ -348,7 +351,7 @@
+     co.lift.tsoCheckRanges = &tsoCheckRanges;
+     printf("memory ordering: %zu alignment-check lines from %s\n", tsoCheckRanges.lines, tsoCheckRangesFile.c_str());
+   }
+-  cc.target.rcpcImmo = rcpcImmo; cc.tsoAlignCheck = tsoAlignCheck; cc.lockDmb = lockDmb; cc.tsoCheckDisp = tsoCheckDisp;
++  cc.target.rcpcImmo = rcpcImmo; cc.target.avoidLdapur = avoidLdapur; cc.tsoAlignCheck = tsoAlignCheck; cc.lockDmb = lockDmb; cc.tsoCheckDisp = tsoCheckDisp;
+   if (!tsoCheckRangesFile.empty()) cc.tsoCheckRangesSha = bbrSha256OfFile(tsoCheckRangesFile);
+   if (!tsoRangesFile.empty()) cc.tsoRangesSha = bbrSha256OfFile(tsoRangesFile);
+ #ifdef BB_RECOMP_PLAYER
+@@ -368,7 +371,7 @@
+   }
+ #endif
+ #else
+-  (void)rcpcImmo; (void)tsoAlignCheck; (void)lockDmb;
++  (void)rcpcImmo; (void)avoidLdapur; (void)tsoAlignCheck; (void)lockDmb;
+ #endif
+   co.jobs = std::min(co.jobs, 22u); // 2 of 24 cores stay free on the dev PC
+ #ifndef _WIN32
+diff -ruN a/src/sek_front.cpp b/src/sek_front.cpp
+--- a/src/sek_front.cpp
++++ b/src/sek_front.cpp
+@@ -8,6 +8,7 @@
+ //  - --host auto: the CPU profile of this phone (AT_HWCAP); --mem-cap <GB>: fewer jobs when the measured model (build.txt `mem`) says they would not fit.
+ // PC side: --sek-pe <exe> <out.elf> (the Python tools' outputs, for the byte check); --sek-keys <kind> <in> <out> (repeatable) keys an address list
+ // (guards | order | prof | lines) for the APK, --sek-resolve <kind> <in> <out> resolves one; both stop after the discovery (no compile).
++#include <unistd.h>
+ #include "sek_pe.h"
+ #include "sek_hash.h"
+ #include "elf_image.h"
+@@ -54,13 +55,49 @@
+ }
+ // The CPU profile of this phone for --host (the lifter's host and the target features): LDAPUR (rcpc-immo, FEAT_LRCPC2) and LSE2 (FEAT_LSE2) make it
+ // the Thor's armv8.4+rcpc-immo; otherwise armv8.2 (LDAPR and LSE atomics are in every supported phone: Cortex-A76 and up).
++// (0023) A core that must not get LDAPUR: Arm's erratum "LDAPUR, LDAPURB, LDAPURH have stricter memory ordering than required" (3877900 on the X3): correct
++// but slow. The list is FEX's (Source/Common/HostFeatures.cpp) and LLVM's (FeatureAvoidLDAPUR). Threads move between cores, so one such core decides.
++// Cores come from /proc/cpuinfo (online ones only) and each core's midr_el1 (r2). A core seen by neither (switched off during the build) beside Arm cores,
++// or no core seen at all, counts as slow: the form without LDAPUR is right on every core, the other one can cost the fast core dearly.
++[[maybe_unused]] bool ldapurIsSlow(std::string& cores) {
++  std::vector<unsigned> id; // implementer << 12 | part, 0 = not seen
++  auto put = [&](size_t cpu, unsigned impl, unsigned part) { if (cpu >= 256) return; if (id.size() <= cpu) id.resize(cpu + 1); id[cpu] = impl << 12 | part; };
++  const long conf = sysconf(_SC_NPROCESSORS_CONF); if (conf > 0 && conf <= 256) id.resize((size_t)conf);
++  if (FILE* f = fopen("/proc/cpuinfo", "r")) {
++    char l[4096]; unsigned impl = 0; size_t cpu = 0;
++    while (fgets(l, sizeof l, f)) {
++      const char* c = strchr(l, ':'); if (!c) continue;
++      if (!strncmp(l, "processor", 9)) { cpu = strtoul(c + 1, nullptr, 10); impl = 0; }
++      else if (!strncmp(l, "CPU implementer", 15)) impl = (unsigned)strtoul(c + 1, nullptr, 0);
++      else if (!strncmp(l, "CPU part", 8)) put(cpu, impl, (unsigned)strtoul(c + 1, nullptr, 0));
++    }
++    fclose(f);
++  }
++  for (size_t i = 0; i < id.size(); ++i) if (!id[i]) {
++    char q[96], b[40]; snprintf(q, sizeof q, "/sys/devices/system/cpu/cpu%zu/regs/identification/midr_el1", i);
++    if (FILE* f = fopen(q, "r")) { if (fgets(b, sizeof b, f)) { const unsigned long long m = strtoull(b, nullptr, 16); if (m) put(i, (unsigned)(m >> 24 & 0xff), (unsigned)(m >> 4 & 0xfff)); } fclose(f); }
++  }
++  bool slow = false, unseen = id.empty(), arm = false, seen = false;
++  for (unsigned v : id) {
++    char b[24]; snprintf(b, sizeof b, "%s%x/%x", cores.empty() ? "" : " ", v >> 12, v & 0xfff); cores += v ? b : cores.empty() ? "?" : " ?";
++    unseen |= !v; seen |= v != 0; arm |= v >> 12 == 0x41;
++    for (unsigned q : {0xd4eu, 0xd4fu, 0xd82u, 0xd83u, 0xd84u, 0xd85u, 0xd8cu, 0xd90u}) slow |= v == (0x41u << 12 | q);
++  }
++  return slow || (unseen && (arm || !seen));
++}
+ std::string autoHost(std::string& why) {
+ #if defined(__aarch64__) && defined(__linux__)
+   const unsigned long hw = getauxval(AT_HWCAP);
+-  const bool ilrcpc = hw & (1ul << 26), uscat = hw & (1ul << 25), lrcpc = hw & (1ul << 15), atomics = hw & (1ul << 8);
+-  char b[112]; snprintf(b, sizeof b, "hwcap %#lx: lrcpc %d ilrcpc %d uscat %d atomics %d", hw, lrcpc, ilrcpc, uscat, atomics); why = b;
+-  if (!lrcpc || !atomics) return "";
+-  return ilrcpc && uscat ? "armv8.4+rcpc-immo" : "armv8.2";
++  auto has = [&](unsigned bit) { return (int)(hw >> bit & 1); };
++  // everything a profile's code may use is asked for (0023); a phone without the base set gets no library and stays on the JIT
++  const bool base = has(3) && has(4) && has(5) && has(6) && has(7) && has(8) && has(15); // aes pmull sha1 sha2 crc32 atomics lrcpc
++  const bool v84 = has(14) && has(25) && has(26) && has(27); // fcma uscat ilrcpc flagm
++  char b[160]; snprintf(b, sizeof b, "hwcap %#lx: base %d (aes %d pmull %d sha1 %d sha2 %d crc32 %d atomics %d lrcpc %d), fcma %d uscat %d ilrcpc %d flagm %d", hw, base, has(3), has(4), has(5), has(6), has(7), has(8), has(15), has(14), has(25), has(26), has(27)); why = b;
++  if (!base) return "";
++  if (!v84) return "armv8.2";
++  std::string cores; const bool slow = ldapurIsSlow(cores);
++  why += ", cores " + cores;
++  return slow ? "armv8.4+rcpc-immo+noldapur" : "armv8.4+rcpc-immo";
+ #else
+   why = "not an arm64 build: give --host <profile>";
+   return "";
+diff -ruN a/src/version.h b/src/version.h
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,6 +9,6 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "1-sek19b" // (Sekiro port: bumped with each change of the lowering patches, so --resume never keeps a shard of another lowering)
++#define BBR_COMPILER_VERSION "1-sek23" // (Sekiro port: bumped with each change of the lowering patches, so --resume never keeps a shard of another lowering)
+ constexpr unsigned kBbrAbiVersionDiet = 3; // Sekiro port patch 0012: a library built with --entry-patch, --resume-symbols or --fixed-image-base (tables bbr_unit_dstub, bbr_unit_resume, bbr_fixed_image_base)
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

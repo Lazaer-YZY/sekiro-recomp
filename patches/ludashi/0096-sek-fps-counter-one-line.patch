@@ -1,0 +1,198 @@
+Sekiro port (0096, 2027-01-01, our wish): the FPS counter is one line of white text at the top right, as in another port.
+"30 FPS  33.3 ms  GSR 2": frame rate, frame time, upscaler. Winlator's coloured rows (renderer, GPU, RAM) are gone. How frames are counted is unchanged:
+nothing is added to a frame. No 1% low: Winlator has none, and we wants no extra work per frame.
+The words are in patches/ludashi/menu (FpsText.java); the build note moves below the counter.
+
+diff --git a/app/src/main/java/com/winlator/cmod/widget/FrameRating.java b/app/src/main/java/com/winlator/cmod/widget/FrameRating.java
+index be190db..0bbab3a 100644
+--- a/app/src/main/java/com/winlator/cmod/widget/FrameRating.java
++++ b/app/src/main/java/com/winlator/cmod/widget/FrameRating.java
+@@ -3,39 +3,33 @@ package com.winlator.cmod.widget;
+ import android.content.Context;
+ import android.content.SharedPreferences;
+ import android.graphics.Color;
++import android.graphics.Typeface;
++import android.graphics.drawable.GradientDrawable;
+ import android.os.SystemClock;
+ import android.util.AttributeSet;
+-import android.view.LayoutInflater;
++import android.util.TypedValue;
++import android.view.Gravity;
+ import android.view.View;
+ import android.widget.FrameLayout;
+ import android.widget.TextView;
+ 
+-import com.winlator.cmod.R;
+ 
+-import com.winlator.cmod.container.Container;
+-import com.winlator.cmod.container.Shortcut;
+-import com.winlator.cmod.core.GPUInformation;
+-import com.winlator.cmod.core.StringUtils;
+ 
+-import java.io.BufferedReader;
+-import java.io.FileReader;
+ import java.util.HashMap;
+ import java.util.Locale;
+ 
++/**
++ * Sekiro port (0096, 2027-01-01, our wish): one line of white text at the top right, as another port's counter (18 px of a 1080 px high screen,
++ * 12 px from the edge, a faint dark ground): frame rate, frame time, upscaler (FpsText). No renderer, GPU or RAM rows.
++ */
+ public class FrameRating extends FrameLayout implements Runnable {
+-    private static final int C_FPS_FG = Color.rgb(0x00, 0xE6, 0x76);
+     private Context context;
+     private long lastTime = 0;
+     private int frameCount = 0;
+     private float lastFPS = 0;
+     private long nativeFrameCount, nativeElapsedMs;
+-    private String totalRAM = null;
+     private final TextView tvFPS;
+-    private final TextView tvRenderer;
+-    private final TextView tvGPU;
+-    private final TextView tvRAM;
+-    private final int defaultFpsColor;
+-    private HashMap graphicsDriverConfig;
++    private String widest = "";
+     private static final String PREFS = "winlator_hud";
+     private static final String KEY_VIS = "hud_vis";
+     private final SharedPreferences prefs;
+@@ -46,8 +40,6 @@ public class FrameRating extends FrameLayout implements Runnable {
+     private volatile boolean frameGenerationActive = false;
+     private volatile float outputFPS;
+ 
+-    private String lastKnownRenderer = null;
+-
+     public FrameRating(Context context, HashMap graphicsDriverConfig) {
+         this(context, graphicsDriverConfig ,null);
+     }
+@@ -60,65 +52,66 @@ public class FrameRating extends FrameLayout implements Runnable {
+         super(context, attrs, defStyleAttr);
+         this.context = context;
+         prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+-        View view = LayoutInflater.from(context).inflate(R.layout.frame_rating, this, false);
+-        tvFPS = view.findViewById(R.id.TVFPS);
+-        defaultFpsColor = tvFPS.getCurrentTextColor();
+-        tvRenderer = view.findViewById(R.id.TVRenderer);
+-        tvRenderer.setText("Vulkan");
+-        tvGPU = view.findViewById(R.id.TVGPU);
+-        tvGPU.setText(GPUInformation.getRenderer(graphicsDriverConfig.get("version").toString(), context));
+-        tvRAM = view.findViewById(R.id.TVRAM);
+-        totalRAM = getTotalRAM();
+-        this.graphicsDriverConfig = graphicsDriverConfig;
+-        addView(view);
+-    }
+-
+-    private String getTotalRAM() {
+-        long[] mem = readMeminfo();
+-        return mem[0] > 0 ? StringUtils.formatBytes(mem[0] * 1024L) : "N/A";
++        float px = unit();
++        tvFPS = new TextView(context);
++        tvFPS.setTextSize(TypedValue.COMPLEX_UNIT_PX, 18 * px);
++        tvFPS.setTextColor(Color.WHITE);
++        tvFPS.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++        tvFPS.setFontFeatureSettings("tnum");   // digits of one width
++        tvFPS.setIncludeFontPadding(false);
++        tvFPS.setSingleLine(true);
++        tvFPS.setGravity(Gravity.CENTER);
++        tvFPS.setPadding(Math.round(8 * px), Math.round(5 * px), Math.round(8 * px), Math.round(5 * px));
++        GradientDrawable ground = new GradientDrawable();
++        ground.setColor(0x80000000);
++        ground.setCornerRadius(6 * px);
++        tvFPS.setBackground(ground);
++        addView(tvFPS, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
++        LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT);
++        lp.topMargin = lp.rightMargin = Math.round(12 * px);
++        setLayoutParams(lp);   // the activity adds the view without any
++    }
++
++    /** another port's scale: 1 on a screen 1080 pixels high, never below 0.75. */
++    private float unit() {
++        android.util.DisplayMetrics m = context.getResources().getDisplayMetrics();
++        return Math.max(Math.min(m.widthPixels, m.heightPixels) / 1080f, 0.75f);
+     }
+ 
+-    private long[] readMeminfo() {
+-        long total = -1, avail = -1;
+-        try (BufferedReader r = new BufferedReader(new FileReader("/proc/meminfo"))) {
+-            String line;
+-            while ((line = r.readLine()) != null) {
+-                if (line.startsWith("MemTotal:"))          total = parseMeminfoKb(line);
+-                else if (line.startsWith("MemAvailable:")) { avail = parseMeminfoKb(line); break; }
+-            }
+-        } catch (Exception ignored) {}
+-        return new long[]{total, avail};
++    @Override
++    protected void onAttachedToWindow() {
++        super.onAttachedToWindow();
++        // left of a camera hole at this edge
++        int hole = 0;
++        if (android.os.Build.VERSION.SDK_INT >= 28 && getRootWindowInsets() != null && getRootWindowInsets().getDisplayCutout() != null)
++            hole = getRootWindowInsets().getDisplayCutout().getSafeInsetRight();
++        MarginLayoutParams lp = (MarginLayoutParams) getLayoutParams();
++        lp.rightMargin = Math.round(12 * unit()) + hole;
++        setLayoutParams(lp);
+     }
+ 
+-    private long parseMeminfoKb(String line) {
+-        try { return Long.parseLong(line.trim().split("\\s+")[1]); }
+-        catch (Exception e) { return -1; }
++    @Override
++    protected void onLayout(boolean changed, int l, int t, int r, int b) {
++        super.onLayout(changed, l, t, r, b);
++        if (changed) com.sekirorecomp.menu.SekMenu.counterBottom(getVisibility() == VISIBLE ? b : 0);
+     }
+ 
+-    private String getAvailableRAM() {
+-        long[] mem = readMeminfo();
+-        if (mem[0] <= 0 || mem[1] < 0) return "N/A";
+-        long usedKb = mem[0] - mem[1];
+-        return StringUtils.formatBytes(usedKb * 1024L, false);
++    @Override
++    public void setVisibility(int v) {
++        boolean other = v != getVisibility();
++        super.setVisibility(v);
++        if (other) com.sekirorecomp.menu.SekMenu.counterBottom(v == VISIBLE ? getBottom() : 0);
+     }
+ 
+-    public void setRenderer(String renderer) {
+-        lastKnownRenderer = renderer;
+-        tvRenderer.setText(renderer);
+-    }
++    public void setRenderer(String renderer) {}   // not shown
+ 
+-    public void setGpuName (String gpuName) {
+-        tvGPU.setText(gpuName);
+-    }
++    public void setGpuName(String gpuName) {}     // not shown
+ 
+     public void reset() {
+         nativeFrameCount = nativeElapsedMs = 0;
+         generatedCounterPrimed = false;
+         lastGeneratedFrames = 0;
+         frameGenerationActive = false;
+-        tvFPS.setTextColor(defaultFpsColor);
+-        tvRenderer.setText(lastKnownRenderer != null ? lastKnownRenderer : "Vulkan");
+-        tvGPU.setText(GPUInformation.getRenderer(graphicsDriverConfig.get("version").toString(), context));
+     }
+ 
+     public boolean hasSavedPref() {
+@@ -170,15 +163,10 @@ public class FrameRating extends FrameLayout implements Runnable {
+     public void run() {
+         if (!userEnabled) return;
+         if (getVisibility() == GONE) setVisibility(View.VISIBLE);
+-        tvFPS.setTextColor(defaultFpsColor);
+-        String base = String.format(Locale.ENGLISH, "%.1f", lastFPS);
+-        android.text.SpannableString text = new android.text.SpannableString(base +
+-                (frameGenerationActive ? String.format(Locale.ENGLISH, " -> %.1f", outputFPS) : ""));
+-        if (frameGenerationActive) text.setSpan(new android.text.style.ForegroundColorSpan(
+-                android.graphics.Color.rgb(176, 255, 176)), base.length(), text.length(),
+-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+-        tvFPS.setText(text);
+-        tvRAM.setText(getAvailableRAM() + " GB Used / " + totalRAM + " Total");
++        String w = com.sekirorecomp.menu.FpsText.widest();
++        if (!w.equals(widest)) { widest = w; tvFPS.setMinWidth((int) Math.ceil(tvFPS.getPaint().measureText(w)) + tvFPS.getPaddingLeft() + tvFPS.getPaddingRight()); }
++        String text = com.sekirorecomp.menu.FpsText.text(lastFPS);
++        tvFPS.setText(frameGenerationActive ? String.format(Locale.ENGLISH, "%s  (shown %.0f)", text, outputFPS) : text);
+     }
+ 
+     public void updateNativeFrames(long frames, long elapsedMs) {

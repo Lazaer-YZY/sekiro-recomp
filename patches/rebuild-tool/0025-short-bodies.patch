@@ -1,0 +1,79 @@
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -36,6 +36,7 @@
+ #include <cinttypes>
+ #include <cstdarg>
+ #include <cerrno>
++#include <cctype>
+ #include <cmath>
+ #include <cstring>
+ #include <cstdio>
+@@ -854,10 +855,46 @@
+ }
+ } // namespace
+ 
++// (Sekiro port patch 0025) BBR_BODIES=<list>: short bodies. The lifter reads, for each listed function, other x64 code in place of the exe's own (our code, written to give the same
++// result: the game's effects library was built without optimisation; Sekiro repo our notes). Lines "<rva> <bytes> <bbrh1 of the function> <new code, hex>", '#' comments.
++// Only the mapped image changes, not img.file: bbr_func_hash stays the hash of the exe's own bytes, so the runtime still sends a function that is changed in memory to the JIT.
++// A function whose own bytes are not the listed ones is left as it is and counted.
++static uint64_t g_sekBodiesHash = 0;
++static std::vector<uint64_t> g_sekBodies; // the replaced functions, sorted
++static bool sekShortBodies(const ElfImage& img, const std::vector<Func>& funcs) {
++  const char* path = getenv("BBR_BODIES");
++  if (!path || !*path) return true;
++  FILE* f = fopen(path, "r");
++  if (!f) { bbrError("%s: %s", path, strerror(errno)); return false; }
++  static char line[16384];
++  size_t skipped = 0; uint64_t h = 0xcbf29ce484222325ull; std::vector<uint8_t> own;
++  while (fgets(line, sizeof line, f)) {
++    unsigned long long a, n, want; int at = 0;
++    if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
++    if (sscanf(line, "%llx %llu %llx %n", &a, &n, &want, &at) < 3 || !at || !n || n > 4096) { bbrError("%s: not `rva bytes hash code`: %.60s", path, line); fclose(f); return false; }
++    std::vector<uint8_t> code;
++    for (const char* p = line + at; isxdigit((unsigned char)p[0]) && isxdigit((unsigned char)p[1]); p += 2) { const char t[3] = {p[0], p[1], 0}; code.push_back((uint8_t)strtoul(t, nullptr, 16)); }
++    auto it = std::lower_bound(funcs.begin(), funcs.end(), (uint64_t)a, [](const Func& x, uint64_t v) { return x.start < v; });
++    if (it == funcs.end() || it->start != a || it->end < a + n || code.empty() || code.size() > n) { ++skipped; continue; }
++    sekBytes(img, a, n, own);
++    if (bbrh::of(own.data(), own.size()) != want) { ++skipped; continue; }
++    memset((void*)(img.base + a), 0xcc, n);   // (int3: what is left of the old code is padding to the lifter)
++    memcpy((void*)(img.base + a), code.data(), code.size());
++    g_sekBodies.push_back(a);
++    for (uint64_t v : {(uint64_t)a, (uint64_t)n, bbrh::of(code.data(), code.size())}) { h ^= v; h *= 0x100000001b3ull; }
++  }
++  fclose(f);
++  std::sort(g_sekBodies.begin(), g_sekBodies.end());
++  if (!g_sekBodies.empty()) g_sekBodiesHash = h;
++  say("short bodies (0025): %zu functions from %s, %zu left as they are (another exe, or no room)\n", g_sekBodies.size(), path, skipped);
++  return true;
++}
++
+ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const CompileOptions& opt) {
+   const auto t0 = clk::now();
+   initLlvmTargets();
+   if (!opt.statsPath.empty()) g_sf = fopen(opt.statsPath.c_str(), "w");
++  if (!sekShortBodies(img, funcs)) return 1; // (0025) before the first lift
+ 
+   // Variant catalogs: patch groups (alternate units) and native hook sites (docs/RECOMP_ABI.md).
+   Catalog catalog;
+@@ -1242,6 +1279,7 @@
+     if (lo.inlineCache) h.str("inline-cache");
+     for (const char* e : {"BBR_NO_BASE", "BBR_SKIP_RTC", "BBR_COOKIE", "BBR_CFG_NOP", "BBR_FRAME_FWD"}) if (const char* v = getenv(e); v && *v && strcmp(v, "0") != 0) h.str(e); // (0021)
+     if (lo.stosConst) h.str("stos-const"); // (0018 r3)
++    if (g_sekBodiesHash) { h.str("bodies"); h.u64(g_sekBodiesHash); } // (0025)
+     if (lo.inlinePairs) { h.str("inline-pairs"); h.u64(g_sekInlineHash); h.u64(kSekInlineMaxInsts); } // (0018)
+     if (lo.tailSite) h.str("tail-site");
+     if (lo.profGen) h.str("prof-gen");
+diff -ruN a/src/sek_front.cpp b/src/sek_front.cpp
+--- a/src/sek_front.cpp
++++ b/src/sek_front.cpp
+@@ -198,6 +198,9 @@
+         } else if (w[0] == "hot" && w.size() == 2) { // (0019) the hot units: BBR_HOT_FUNCS (both stages of the two-stage build read it)
+           Pending p; p.in = subst(w[1]); p.kind = "lines"; p.out = work + "/hot.txt"; p.env = "BBR_HOT_FUNCS";
+           g_pending.push_back(p);
++        } else if (w[0] == "bodies" && w.size() == 2) { // (0025) short bodies for functions of the exe's debug-built library: BBR_BODIES
++          Pending p; p.in = subst(w[1]); p.kind = "lines"; p.out = work + "/bodies.txt"; p.env = "BBR_BODIES";
++          g_pending.push_back(p);
+         } else if (w[0] == "align" && w.size() == 2) { // (0024) bodies whose unaligned paths get a second copy: BBR_ALIGN_COPY
+           Pending p; p.in = subst(w[1]); p.kind = "lines"; p.out = work + "/align.txt"; p.env = "BBR_ALIGN_COPY";
+           g_pending.push_back(p);

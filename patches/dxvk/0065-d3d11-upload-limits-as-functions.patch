@@ -1,0 +1,95 @@
+Sekiro port, pending (2027-01-02): the upload limits of 0064 as functions. As "inline static const size_t" members (ship7) they were set by
+the DLL's start-up code; on the Thor Gyoubu's arena then loaded in 16 to 17 s in place of 9 (our notes). A local static is set at the first
+call, in the right order. The log says "SEK: uploads: 48 MB a submission, 144 MB under way" (12 and 36 with DXVK_SEK_LOW_MEM=1). On top of 0064.
+
+--- a/src/d3d11/d3d11_initializer.h
++++ b/src/d3d11/d3d11_initializer.h
+@@ -29,12 +29,18 @@
+ 
+     // Maximum amount of staging memory to allocate before flushing
+     // Sekiro port: DXVK_SEK_LOW_MEM=1: a quarter, as upstream does on 32 bit (36 MB of uploads under way, not 144)
+-    inline static const size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform()
+-      || env::getEnvVar("DXVK_SEK_LOW_MEM") == "1" ? 12u : 48u) << 20;
++    // Sekiro port: a function, not a static member: set at the first call, in the right order. As "inline static const size_t" (ship7) the
++    // value came from the start-up code of the DLL
++    static size_t MaxMemoryPerSubmission() {
++      static const size_t s_value = [] {
++        size_t v = size_t(env::is32BitHostPlatform() || env::getEnvVar("DXVK_SEK_LOW_MEM") == "1" ? 12u : 48u) << 20;
++        Logger::info(str::format("SEK: uploads: ", v >> 20, " MB a submission, ", (3u * v) >> 20, " MB under way"));
++        return v;
++      }();
++      return s_value;
++    }
+ 
+-    // Maximum amount of memory in flight. If there are pending uploads while
+-    // this limit is exceeded, further initialization will be stalled.
+-    inline static const size_t MaxMemoryInFlight = 3u * MaxMemoryPerSubmission;
++    static size_t MaxMemoryInFlight() { return 3u * MaxMemoryPerSubmission(); }
+ 
+     D3D11Initializer(
+             D3D11Device*                pParent);
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -333,11 +333,11 @@
+     // calling thread and wait for some memory to actually get released.
+     VkDeviceSize stagingMemoryInFlight = stats.allocatedTotal - m_stagingSignal->value();
+ 
+-    if (stagingMemoryInFlight > MaxMemoryInFlight) {
++    if (stagingMemoryInFlight > MaxMemoryInFlight()) {
+       ExecuteFlushLocked();
+ 
+-      m_stagingSignal->wait(stats.allocatedTotal - MaxMemoryInFlight);
+-    } else if (m_transferCommands >= MaxCommandsPerSubmission || stats.allocatedSinceLastReset >= MaxMemoryPerSubmission) {
++      m_stagingSignal->wait(stats.allocatedTotal - MaxMemoryInFlight());
++    } else if (m_transferCommands >= MaxCommandsPerSubmission || stats.allocatedSinceLastReset >= MaxMemoryPerSubmission()) {
+       // Flush pending commands if there are a lot of updates in flight
+       // to keep both execution time and staging memory in check.
+       ExecuteFlushLocked();
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -391,7 +391,7 @@
+       auto buffer = pResource->GetBuffer();
+       auto sequenceNumber = pResource->GetSequenceNumber();
+ 
+-      if (MapType != D3D11_MAP_READ && !MapFlags && bufferSize <= D3D11Initializer::MaxMemoryPerSubmission) {
++      if (MapType != D3D11_MAP_READ && !MapFlags && bufferSize <= D3D11Initializer::MaxMemoryPerSubmission()) {
+         SynchronizeCsThread(sequenceNumber);
+ 
+         bool hasWoAccess = buffer->isInUse(DxvkAccess::Write);
+@@ -567,7 +567,7 @@
+         // since that might lead to memory issues.
+         VkDeviceSize bufferSize = mappedBuffer->info().size;
+ 
+-        if (bufferSize > D3D11Initializer::MaxMemoryPerSubmission) {
++        if (bufferSize > D3D11Initializer::MaxMemoryPerSubmission()) {
+           // Don't check access flags, WaitForResource will return
+           // early anyway if the resource is currently in use
+           doFlags = DoWait;
+@@ -1184,15 +1184,15 @@
+ 
+     VkDeviceSize stagingMemoryInFlight = stats.allocatedTotal - m_stagingBufferFence->value();
+ 
+-    if (stagingMemoryInFlight > stats.allocatedSinceLastReset + D3D11Initializer::MaxMemoryInFlight) {
++    if (stagingMemoryInFlight > stats.allocatedSinceLastReset + D3D11Initializer::MaxMemoryInFlight()) {
+       // Stall calling thread to avoid situation where we keep growing the staging
+       // buffer indefinitely, but ignore the newly allocated amount so that we don't
+       // wait for the GPU to go fully idle in case of a large allocation.
+       ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+ 
+       m_device->waitForFence(*m_stagingBufferFence, stats.allocatedTotal -
+-        stats.allocatedSinceLastReset - D3D11Initializer::MaxMemoryInFlight);
+-    } else if (stats.allocatedSinceLastReset >= D3D11Initializer::MaxMemoryPerSubmission) {
++        stats.allocatedSinceLastReset - D3D11Initializer::MaxMemoryInFlight());
++    } else if (stats.allocatedSinceLastReset >= D3D11Initializer::MaxMemoryPerSubmission()) {
+       // Flush somewhat aggressively if there's a lot of memory in flight
+       ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+     }
+@@ -1203,7 +1203,7 @@
+           VkDeviceSize                Size) {
+     m_discardMemoryCounter += Size;
+ 
+-    if (m_discardMemoryCounter - m_discardMemoryOnFlush >= D3D11Initializer::MaxMemoryPerSubmission)
++    if (m_discardMemoryCounter - m_discardMemoryOnFlush >= D3D11Initializer::MaxMemoryPerSubmission())
+       ThrottleAllocation();
+   }
+ 

@@ -1,18 +1,25 @@
 # The AOT library the APK builds on the phone (bb-recomp --data). No game bytes in here or in lists/.
-# Variant: pgo_inl = gpt2_pgo + lever 10 inline pairs + RTC lever A (BBR_STOS_CONST) (lowering hand-off: register dispatch, dispatch guards v2, pass-dispatch, TEB inline, P2 counts of prof_n with cold
-# splitting, temporal function order), the best measured library (our test: -1.02 ms main, +4.7 % fps over the JIT at the standard view). Lines: arg <options>, env NAME=VALUE, guards|order|profile|hot|inline <keyed list>,
-# mem <base GB> <GB per job> (peak model for --mem-cap). @imports = the exe's import list in the work folder, @data/ = this folder.
-# The CPU profile comes from the command line (--host auto on the phone; the PC twin names the phone's profile).
+# TEST "library 6": build_next_bodies.txt (library 5) with the second round of short bodies, 34 functions instead of 23 (our notes, "Round 2"). Never on a phone yet.
+# CANDIDATE "library 3 with the check": build_next.txt without BBR_SKIP_RTC. The exe's own debug stack checks stay in, so a damaged stack still stops the game, as in the released builds
+# (about 0.1 ms a frame). we allows leaving the check out (12-25); it stays until the two silent stops are explained.
+# Needs the FEX DLL 0abb0fbe (or newer) for the inline locks. Lines: arg <options>, env NAME=VALUE, guards|order|profile|hot|inline <keyed list>, mem <base GB> <GB per job>.
 arg -O2 --tso=full --win64-callee-saved --inline-teb @imports --reg-dispatch --entry-diet 0x140000000 --shards 512
 env BBR_PASS_DISPATCH=1
 env BBR_FUNC_SECTIONS=1
 env BBR_SPLIT_COLD=1
 env BBR_STOS_CONST=1
+env BBR_FRAME_FWD=1
+env BBR_NO_BASE=1
+env BBR_COOKIE=1
+env BBR_INLINE_MAX=3000
+env BBR_INLINE_LOCK=1
 guards @data/lists/sek_guards_v2.keyed.tsv
 order @data/lists/order_regdisp3_temporal.keyed.txt
 profile @data/lists/prof_n.keyed.bin
 # provisional hot list (2026-12-14): prof_n units with >= 100 entries; one view only, to be replaced by the P3 multi-area profile
 hot @data/lists/hot_n100.keyed.txt
 # lever 10: small leaf bodies inlined at these caller/callee pairs (our test: pgo_inl -0.18 ms main over gpt2_pgo)
-inline @data/lists/inline_pairs_v1.keyed.tsv
+inline @data/lists/inline_pairs_v2.keyed.tsv
+# short bodies for 34 functions of the effects library: own code, same results; a function that is not byte for byte the known one keeps its own code
+bodies @data/lists/fx_bodies_v2.keyed.txt
 mem 2.2 0.4

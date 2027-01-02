@@ -53,6 +53,8 @@ public final class SekReport {
             w.write("GPU " + g.name + " (" + g.source + "), memory " + MenuPresets.ramMiB() + " MiB, cores "
                 + Runtime.getRuntime().availableProcessors() + "\n\n");
             w.write("== Menu\n" + menuSummary + "\n");
+            w.write(CoreLayout.layout().text() + "\n");
+            section(w, "cores_test.txt", new File(c.getFilesDir(), "sek/cores_test.txt"), 60);
             section(w, "menu.ini", MenuSettings.file(c), LOG_LINES);
             File driveC = driveC(c);
             section(w, "GraphicsConfig.xml", SekMenuLaunch.graphicsFile(driveC), 200);

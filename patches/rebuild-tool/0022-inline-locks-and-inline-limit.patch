@@ -1,0 +1,128 @@
+diff -ruN a/src/codegen.h b/src/codegen.h
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -32,7 +32,7 @@
+ const std::set<uint64_t>& prefetchList(uint64_t* hash);
+ bool sekFrameOn(); // (0021) BBR_FRAME_FWD: reloads of the guest's own frame take the value just stored (sek_frame.h)
+ extern std::atomic<uint64_t> g_frameLoads, g_frameFwd;
+-extern std::atomic<uint64_t> g_sekRtcSkipped, g_sekCookieInline, g_sekCfgNop;
++extern std::atomic<uint64_t> g_sekRtcSkipped, g_sekCookieInline, g_sekCfgNop, g_sekLockInline;
+ uint64_t prefetchSites(uint64_t* functions);
+ // Guarded direct calls at hot dispatch sites (BBR_DISPATCH_GUARDS=<list>; notes on another port). The list has a
+ // line `site target count site_total` (hex, hex, decimal, decimal; image-relative) per guarded target, at most two a site; `#` lines are
+diff -ruN a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -161,7 +161,10 @@
+ static std::vector<std::pair<uint64_t, uint64_t>> g_sekInlineList;
+ static uint64_t g_sekInlineHash = 0;
+ static std::atomic<uint64_t> g_sekInlined{0}, g_sekInlineSkipped{0};
+-constexpr unsigned kSekInlineMaxInsts = 400; // LLVM instructions of the unoptimised copy (a 32-byte leaf body: ~170)
++// LLVM instructions of the unoptimised copy (a 32-byte leaf body: ~170). (0022) BBR_INLINE_MAX=<n> for lists with bigger leaves.
++static const unsigned kSekInlineMaxInsts = [] { const char* v = getenv("BBR_INLINE_MAX"); const unsigned n = v ? (unsigned)strtoul(v, nullptr, 0) : 0; return n ? n : 400u; }();
++static uint64_t g_sekLockSlot[2] = {0, 0}; // (0022) the image offsets of the two import slots
++static bool sekLockOn() { static const bool on = [] { const char* v = getenv("BBR_INLINE_LOCK"); return v && *v && strcmp(v, "0") != 0; }(); return on; } // (0022)
+ // A body that calls nothing (LLVM intrinsics aside): its inlined copy needs no dispatch, unwinding or dirty path of its own.
+ static bool sekLeafBody(const Function& f) {
+   for (auto& bb : f) for (auto& i : bb) if (auto* cb = dyn_cast<CallBase>(&i)) { const Function* c = cb->getCalledFunction(); if (!c || !c->isIntrinsic()) return false; }
+@@ -557,6 +560,12 @@
+   const bool diet = opt.entryPatch || opt.resumeSymbols || opt.fixedImageBase;
+   new GlobalVariable(m, i32, true, GlobalValue::ExternalLinkage, ConstantInt::get(i32, diet ? kBbrAbiVersionDiet : kBbrAbiVersion), "bbr_abi_version");
+   new GlobalVariable(m, i64, false, GlobalValue::ExternalLinkage, ConstantInt::get(i64, 0), "bbr_image_base");
++  if (sekLockOn()) { // (0022) what the slots of Enter- / LeaveCriticalSection hold when the inline lock may be used; 0 until the runtime knows
++    auto* lt = ArrayType::get(i64, 2);
++    auto* fn = new GlobalVariable(m, lt, false, GlobalValue::ExternalLinkage, ConstantAggregateZero::get(lt), "bbr_lock_fn");
++    GlobalAlias::create(lt, 0, GlobalValue::ExternalLinkage, "bbr_lock_table", fn, &m); // the name the runtime looks up: the shards declare bbr_lock_fn hidden, which hides it in the library
++    new GlobalVariable(m, lt, true, GlobalValue::ExternalLinkage, ConstantArray::get(lt, {ConstantInt::get(i64, g_sekLockSlot[0]), ConstantInt::get(i64, g_sekLockSlot[1])}), "bbr_lock_slot");
++  }
+   std::string obj;
+   if (!emitObject(m, tm, obj)) return false;
+   FILE* f = fopen(path.c_str(), "wb");
+@@ -1138,7 +1147,8 @@
+       std::string dll = n.substr(0, bang), fn = n.substr(bang + 1);
+       for (auto& c : dll) c = (char)tolower((unsigned char)c);
+       if (dll != "kernel32.dll" && dll != "kernelbase.dll" && dll != "ntdll.dll") continue;
+-      const uint8_t kind = (fn == "GetLastError" || fn == "RtlGetLastWin32Error") ? 1 : (fn == "SetLastError" || fn == "RtlSetLastWin32Error") ? 2 : fn == "TlsGetValue" ? 3 : 0;
++      const uint8_t kind = (fn == "GetLastError" || fn == "RtlGetLastWin32Error") ? 1 : (fn == "SetLastError" || fn == "RtlSetLastWin32Error") ? 2 : fn == "TlsGetValue" ? 3 : !sekLockOn() ? 0 : (fn == "EnterCriticalSection" || fn == "RtlEnterCriticalSection") ? 4 : (fn == "LeaveCriticalSection" || fn == "RtlLeaveCriticalSection") ? 5 : 0;
++      if (kind >= 4) { if (g_sekLockSlot[kind - 4]) continue; g_sekLockSlot[kind - 4] = slot; } // (one slot each: the runtime vouches for that one)
+       if (kind) tebLeaves[slot] = kind;
+     }
+     fclose(f);
+@@ -1552,6 +1562,7 @@
+   say("rep stos with a constant length <= 256 bytes written straight-line: %" PRIu64 " sites (shards built this run)\n", memsetConst.load());
+   { uint64_t pfn = 0, pfs = prefetchSites(&pfn); if (pfs) say("fetch-ahead (0020): %" PRIu64 " pointer lists in %" PRIu64 " bodies (shards built this run)\n", pfs, pfn); }
+   if (sekFrameOn() || g_sekRtcSkipped || g_sekCookieInline || g_sekCfgNop) say("frame (0021): %" PRIu64 " of %" PRIu64 " own-frame loads forwarded; stack checks skipped at %" PRIu64 " sites, cookie tests inline at %" PRIu64 ", empty CFG checks at %" PRIu64 " (shards built this run)\n", g_frameFwd.load(), g_frameLoads.load(), g_sekRtcSkipped.load(), g_sekCookieInline.load(), g_sekCfgNop.load());
++  if (g_sekLockInline) say("critical sections inline (0022): %" PRIu64 " call sites (shards built this run)\n", g_sekLockInline.load());
+   if (lo.inlinePairs) say("inline pairs (lever 10): %" PRIu64 " call sites inlined, %" PRIu64 " not (no leaf, too big or no copy), %" PRIu64 " return-address reloads forwarded; shards built this run only\n", g_sekInlined.load(), g_sekInlineSkipped.load(), g_sekRetForwarded.load());
+   if (sekCallCensusOn()) { printf("call census: %s (no library: BBR_CALL_CENSUS builds none)\n", getenv("BBR_CALL_CENSUS")); return 0; }
+   if (wantCode) for (unsigned k = 0; k < nshards; ++k) { opt.workFiles.push_back(objFiles[k]); if (opt.resume) opt.workFiles.push_back(objFiles[k] + ".stat"); shardSha[k] = stats[k].sha; }
+diff -ruN a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -43,6 +43,7 @@
+ }
+ 
+ std::atomic<uint64_t> g_sekRtcSkipped{0}, g_sekCookieInline{0}, g_sekCfgNop{0}; // (0021)
++std::atomic<uint64_t> g_sekLockInline{0}; // (0022)
+ namespace bbr {
+ 
+ // (0021, Sekiro) BBR_NO_BASE=1 (fixed image base): the base register is neither passed to a body nor returned from one (undef); only the runtime's dispatch entries read it.
+@@ -1136,6 +1137,49 @@
+         } else if (kind == 2) {
+           B.CreateAlignedStore(tr(passedVal(1), 32), tebPtr(c64(0x68)), Align(4));
+           B.CreateBr(inl);
++        } else if (kind == 4 || kind == 5) {
++          // (0022) BBR_INLINE_LOCK: EnterCriticalSection / LeaveCriticalSection of a free lock / of one nobody waits for, as Wine's ntdll does it (RTL_CRITICAL_SECTION: LockCount +8,
++          // RecursionCount +12, OwningThread +16; owner = the thread's id, zero-extended). Only when the slot holds the address the runtime has put into bbr_lock_fn[]: it does so once it
++          // has recognised ntdll's two functions word for word. Held, recursive or waited-for locks, another ntdll and an old runtime: the real call, with nothing changed.
++          // The cmpxchg is casal: full ordering, as the lock prefix has it (Wine: ldaxr, stlxr, dmb ish).
++          slow = newBB("lock_slow");
++          auto likely = [&](BranchInst* b) { b->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1u << 20, 1)); };
++          auto* gty = ArrayType::get(I64, 2);
++          auto* gv = m.M.getGlobalVariable("bbr_lock_fn");
++          if (!gv) { gv = new GlobalVariable(m.M, gty, false, GlobalValue::ExternalLinkage, nullptr, "bbr_lock_fn"); gv->setVisibility(GlobalValue::HiddenVisibility); gv->setDSOLocal(true); }
++          auto* go = newBB("lock_try");
++          likely(B.CreateCondBr(B.CreateICmpEQ(target, B.CreateAlignedLoad(I64, B.CreateConstInBoundsGEP2_64(gty, gv, 0, kind - 4), Align(8))), go, slow));
++          B.SetInsertPoint(go);
++          Value* cs = passedVal(1);
++          auto field = [&](uint64_t o) { return B.CreateIntToPtr(B.CreateAdd(cs, c64(o)), Ptr); };
++          auto cas = [&](uint32_t from, uint32_t to) {
++            auto* x = B.CreateAtomicCmpXchg(field(8), c32(from), c32(to), Align(4), AtomicOrdering::SequentiallyConsistent, AtomicOrdering::SequentiallyConsistent);
++            return B.CreateExtractValue(x, 1);
++          };
++          auto* got = newBB("lock_got");
++          if (kind == 4) {
++            likely(B.CreateCondBr(cas(0xffffffffu, 0), got, slow));
++            B.SetInsertPoint(got);
++            B.CreateAlignedStore(c32(1), field(12), Align(4));
++            B.CreateAlignedStore(B.CreateZExt(B.CreateAlignedLoad(I32, tebPtr(c64(0x48)), Align(4)), I64), field(16), Align(8));
++          } else {
++            auto* own = newBB("lock_once");
++            likely(B.CreateCondBr(B.CreateICmpEQ(B.CreateAlignedLoad(I32, field(12), Align(4)), c32(1)), own, slow));
++            B.SetInsertPoint(own);
++            Value* owner = B.CreateAlignedLoad(I64, field(16), Align(8));
++            B.CreateAlignedStore(c32(0), field(12), Align(4));
++            B.CreateAlignedStore(c64(0), field(16), Align(8));
++            auto* back = newBB("lock_waiter");
++            likely(B.CreateCondBr(cas(0, 0xffffffffu), got, back));
++            B.SetInsertPoint(back); // somebody waits: still ours, so the fields go back and Wine's code does it all
++            B.CreateAlignedStore(owner, field(16), Align(8));
++            B.CreateAlignedStore(c32(1), field(12), Align(4));
++            B.CreateBr(slow);
++            B.SetInsertPoint(got);
++          }
++          B.CreateStore(c64(0), gpr[0]);
++          B.CreateBr(inl);
++          ++g_sekLockInline;
+         } else {
+           Value* idx = tr(passedVal(1), 32);
+           B.CreateAlignedStore(c32(0), tebPtr(c64(0x68)), Align(4));
+@@ -1162,7 +1206,7 @@
+         dirty = d0;
+         fd = fd0;
+         if (!slow) return;
+-        B.SetInsertPoint(slow); // TlsGetValue with an expansion index: the real call below
++        B.SetInsertPoint(slow); // TlsGetValue with an expansion index, a lock that is not free: the real call below
+       }
+     }
+     if (!op->CallReturnBlock.IsInvalid()) { // (0021) Control Flow Guard's check called through its slot

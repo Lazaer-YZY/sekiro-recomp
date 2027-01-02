@@ -54,6 +54,8 @@ final class AotBuild {
     boolean otherStage1() { return "built".equals(state()) && "1".equals(v.get("build_stage")) && !"1".equals(v.get("rebuild_left")) && newerTool(); }
     /** The background build of those two: its own progress keys (stage2_*). */
     private boolean bgPaused() { String s = v.get("stage2_stage"); return s != null && s.toLowerCase(java.util.Locale.ROOT).startsWith("paused"); }
+    /** App patch 0097: the last try of the background build found too little free memory (SekAotBuildService; gone once it runs again). */
+    private boolean bgNoMemory() { return "1".equals(v.get("stage2_nomem")); }
     private String bgError() { String e = v.get("stage2_error"); return e == null ? "" : e; }
     private String bgPercent() { String p = v.get("stage2_percent"); return p == null || p.isEmpty() ? "" : " " + p + " %"; }
     /** App patch 0082: ", about N min left" from the build's percent and its active time (not while paused or stopped). */
@@ -82,8 +84,10 @@ final class AotBuild {
     /** The row's help line. */
     String help() {
         if (rebuilding()) return !bgError().isEmpty() ? bgError() + " The current version is still used; Try again goes on from where it stopped."
+            : bgNoMemory() ? "The rest of the rebuild needs more free memory: quit the game and close other apps, and it goes on by itself."
             : "The faster version is being built; the game uses the current one until it is complete. It waits while you play and goes on when you quit the game.";
         if (finishing()) return !bgError().isEmpty() ? bgError() + " The game plays as now; Try again goes on from where it stopped."
+            : bgNoMemory() ? "Playable now. The rest of the rebuild needs more free memory: quit the game and close other apps, and it goes on by itself."
             : "Playable now: the rest of the game is still being recompiled. It waits while you play and goes on when you quit the game.";
         if (rolledBack()) return "The faster version did not start properly on this phone, so the previous one is used again. Nothing is lost. "
             + "Advanced > Save report writes a file you can send us; Rebuild tries again.";

@@ -381,7 +381,33 @@ final class MenuPresets {
 
     static boolean displayX(MenuSettings s, GpuClass g) {
         String v = s.get(MenuSettings.DISPLAY);
-        return android.os.Build.VERSION.SDK_INT >= 29 && (v.equals("displayx") || !v.equals("classic") && displayXAuto(g));
+        return android.os.Build.VERSION.SDK_INT >= 29 && (v.equals("displayx") || v.equals("direct") || !v.equals("classic") && displayXAuto(g));
+    }
+
+    /** "Direct" on Auto (2027-01-01): DisplayX's Vulkan layer gives each finished frame to Android
+     *  itself, and one frame waits in the queue in place of more: button to screen 12 to 39 ms shorter on the Thor. Tried on Adreno 7xx with our
+     *  Turnip only; every other GPU, another driver and the old DXVK keep plain DisplayX until such a phone is tested. */
+    static boolean directAuto(GpuClass g, boolean autoDriver, boolean oldDxvk) { return displayXAuto(g) && g.series() == 7 && autoDriver && !oldDxvk; }
+
+    static boolean direct(MenuSettings s, GpuClass g, boolean autoDriver, boolean oldDxvk) {
+        String v = s.get(MenuSettings.DISPLAY);
+        return displayX(s, g) && (v.equals("direct") || !v.equals("displayx") && directAuto(g, autoDriver, oldDxvk));
+    }
+
+    /**
+     * The game's main thread alone on the fastest core (CoreRules.OFF, ONE, BOTH). Auto: the core test's answer on this phone (tested, -1 = not run),
+     * else ONE where it was measured (Adreno 7xx with one fastest core, the 40 and 60 caps), else off. kind: CoreLayout.kind(), 0 = no fitting cores.
+     */
+    static int coresAuto(GpuClass g, int fps, int kind, int tested) {
+        if (kind == 0) return CoreRules.OFF;
+        if (tested >= 0) return tested == CoreRules.BOTH && kind != 2 ? CoreRules.ONE : tested;
+        return kind == 1 && fps >= 40 && g.family == GpuClass.Family.ADRENO && g.series() == 7 ? CoreRules.ONE : CoreRules.OFF;
+    }
+
+    static int cores(MenuSettings s, GpuClass g, int fps, int kind, int tested) {
+        String v = s.get(MenuSettings.CORES);
+        if (kind == 0 || v.equals("off")) return CoreRules.OFF;
+        return v.equals("one") ? CoreRules.ONE : v.equals("two") ? (kind == 2 ? CoreRules.BOTH : CoreRules.ONE) : coresAuto(g, fps, kind, tested);
     }
 
     /** One line for the log: what Auto chose and why, and every value in effect. */

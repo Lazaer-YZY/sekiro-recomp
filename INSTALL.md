@@ -67,7 +67,7 @@ Do not rename or leave out files. An SD card should work too, but nobody has tri
 
 ## 8. Updates and removing it
 
-- Install a newer version over the old one: saves, settings, the download and the rebuilt code stay. A new version may rebuild the game's code once more in the background; until that is done, the old one is used.
+- Install a newer version over the old one: saves, settings, the download and the rebuilt code stay. When a new version can build faster game code, as 0.4.0 does, Menu > Game offers "Rebuild": press it once and quit the game. It is built in the background, and until that is done the old code is used.
 - To remove it: copy your save first (section 6), then uninstall the app. Your game folder stays as it is, with the added folders `saves` and `reports`.
 
 ## 9. What the app does on your phone
