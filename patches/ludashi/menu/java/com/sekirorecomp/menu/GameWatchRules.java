@@ -28,6 +28,18 @@ final class GameWatchRules {
         return record != null && (record.contains("ExitProcess, code 0,") || record.contains(" ended: exit code 0x00000000 "));
     }
 
+    /** Free memory (MemAvailable, MiB) below which a game that ended without any record was most likely ended by Android for memory. */
+    static final long OUT_OF_MEMORY_MIB = 450;
+
+    /** True when nothing says how the game ended and memory was nearly gone in the last looks before it ({@code lowestMiB}; <= 0: unknown). */
+    static boolean outOfMemory(String record, long lowestMiB) { return record == null && lowestMiB > 0 && lowestMiB < OUT_OF_MEMORY_MIB; }
+
+    /** MemAvailable of /proc/meminfo in MiB, or 0. */
+    static long availableMiB(String meminfo) {
+        for (String l : meminfo.split("\n")) if (l.startsWith("MemAvailable:")) try { return Long.parseLong(l.replaceAll("[^0-9]", "")) / 1024; } catch (Exception e) { return 0; }
+        return 0;
+    }
+
     /** Could the game have written a file modified at {@code mtime} (ms)? Only while it ran: from {@code start} (a little
      *  before: the clocks of the look) to {@code end} (0 = still running or its end not seen, a little after: the game writes
      *  its options as it closes). No run known (start 0): yes, as before. 2026-12-24: a bench start's GraphicsConfig.xml was

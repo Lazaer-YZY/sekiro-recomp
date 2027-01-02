@@ -127,6 +127,7 @@ final class GameWatch {
                 }
                 Thread.sleep(LOOK_MS);
                 if (alive(pid)) {
+                    noteMemory();
                     if (!proven && System.currentTimeMillis() - seenAt >= GpuDrivers.PROVEN_MS) { proven = true; GpuDrivers.settled(activity); }   // 0094
                     continue;
                 }
@@ -151,14 +152,31 @@ final class GameWatch {
                 boolean clean = GameWatchRules.clean(record);
                 if (clean) GpuDrivers.settled(activity);   // 0094: a quit by the player within the first minute
                 log(clean ? "a clean quit: closing the app (" + record + ")" : "an unexpected end: " + (record != null ? record : "no exit record of this run"));
+                final boolean noMemory = !clean && GameWatchRules.outOfMemory(record, lowestMemory());
+                if (noMemory) log("free memory was down to " + lowestMemory() + " MiB right before: most likely ended by Android for memory");
                 final String why = record;
-                ui.post(() -> { if (!current() || !appKeepsGame()) return; if (clean) host.quitApp(); else showStopped(why); });
+                ui.post(() -> { if (!current() || !appKeepsGame()) return; if (clean) host.quitApp(); else showStopped(why, noMemory); });
                 return;
             }
         } catch (InterruptedException ignored) {
         } catch (Throwable t) {
             log("stopped: " + t);
         }
+    }
+
+    // ---- free memory at the last looks (for the words on the stopped screen) ----
+
+    private final long[] memory = new long[8];
+    private int memoryAt;
+
+    private void noteMemory() {
+        try { memory[memoryAt++ % memory.length] = GameWatchRules.availableMiB(new String(Files.readAllBytes(new File("/proc/meminfo").toPath()))); } catch (Exception ignored) {}
+    }
+
+    private long lowestMemory() {
+        long low = 0;
+        for (long m : memory) if (m > 0 && (low == 0 || m < low)) low = m;
+        return low;
     }
 
     // ---- the game's process ----
@@ -276,7 +294,7 @@ final class GameWatch {
     /** As a dialog like the Menu: its own window gets the pad's keys (Thor, 2026-12-24: drawn in the activity's window, the pad's
      *  A went to Winlator and did nothing). Left / right move between the buttons, confirm presses the one in focus (the Menu's
      *  face-button setting), the other keys are swallowed: the game has ended, nothing should reach Wine. */
-    private void showStopped(String record) {
+    private void showStopped(String record, boolean noMemory) {
         FrameLayout root = new FrameLayout(activity);
         root.setBackgroundColor(0xFF101113);
         root.setClickable(true);   // nothing reaches the black picture behind
@@ -287,8 +305,8 @@ final class GameWatch {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
         int pad = MenuRows.dp(activity, 12);
-        TextView title = MenuRows.text(activity, "The game stopped unexpectedly", 22, 0xFFEDEDED);
-        TextView detail = MenuRows.text(activity, "Restart starts it again from your last save. Save report writes a text file you can send with a problem report.", 14, MenuRows.ROW_TEXT);
+        TextView title = MenuRows.text(activity, noMemory ? "The phone ran out of memory" : "The game stopped unexpectedly", 22, 0xFFEDEDED);
+        TextView detail = MenuRows.text(activity, (noMemory ? "Android closed the game. Close other apps before you go on. " : "") + "Restart starts it again from your last save. Save report writes a text file you can send with a problem report.", 14, MenuRows.ROW_TEXT);
         detail.setSingleLine(false);
         detail.setMaxLines(3);
         detail.setGravity(Gravity.CENTER_HORIZONTAL);

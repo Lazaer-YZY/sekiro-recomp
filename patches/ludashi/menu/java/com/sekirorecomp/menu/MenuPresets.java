@@ -64,6 +64,16 @@ final class MenuPresets {
         }
     }
 
+    /** "6 GB" phones report about 5.5 GiB, "8 GB" ones about 7.3: below this the game only fits with everything small. */
+    static final long LOW_RAM_MIB = 6656;
+
+    /** autoLevel with the memory looked at too: a phone below LOW_RAM_MIB gets Low whatever its GPU (Low makes the smallest pictures and
+     *  no shadow maps, about 0.2 GB less than Medium). Unknown memory (0): by the GPU alone. A preset set by hand is left as it is. */
+    static Level autoLevel(GpuClass g, long ramMiB) {
+        Level l = autoLevel(g);
+        return ramMiB > 0 && ramMiB < LOW_RAM_MIB && (l == Level.MEDIUM || l == Level.HIGH) ? Level.LOW : l;
+    }
+
     /** What Auto picks on this GPU, and why (for the log and the Menu). */
     static Level autoLevel(GpuClass g) {
         switch (g.family) {
@@ -186,8 +196,8 @@ final class MenuPresets {
         Resolved r = new Resolved();
         String p = s.get(MenuSettings.PRESET);
         r.presetAuto = "auto".equals(p);
-        r.preset = r.presetAuto ? autoLevel(g)
-            : p.equals("low") ? Level.LOW : p.equals("medium") ? Level.MEDIUM : p.equals("high") ? Level.HIGH : autoLevel(g);
+        r.preset = r.presetAuto ? autoLevel(g, ramMiB())
+            : p.equals("low") ? Level.LOW : p.equals("medium") ? Level.MEDIUM : p.equals("high") ? Level.HIGH : autoLevel(g, ramMiB());
         r.why = g.why();
         Values v = values(r.preset, g);
 
@@ -275,12 +285,33 @@ final class MenuPresets {
      */
     static final long MEM_SWITCH_MIB = 10240;
 
-    static java.util.LinkedHashMap<String, String> memoryEnv(long ramMiB) {
+    /** Less than this free at the launch counts as little memory too, on a phone below MEM_SWITCH_MIB (an 8 GB phone full of other apps). The
+     *  S10 starts with about 4.8 GB free and then has 0.6 GB left at the worst moment; with 2.8 free 0.3.4 was closed in the first load. */
+    static final long LOW_FREE_MIB = 4096;
+
+    /** The largest texture side for a phone with little memory: a 360p scene does not show more than 256 (pictures of 2027-01-01), a larger one gets 512. */
+    static String textureSide(int sceneH) { return sceneH > 0 && sceneH <= 360 ? "256" : "512"; }
+
+    /** Little memory: a phone below LOW_RAM_MIB, or one below MEM_SWITCH_MIB with less than LOW_FREE_MIB free now (0: unknown). */
+    static boolean lowMemory(long ramMiB, long freeMiB) {
+        return ramMiB > 0 && (ramMiB < LOW_RAM_MIB || ramMiB < MEM_SWITCH_MIB && freeMiB > 0 && freeMiB < LOW_FREE_MIB);
+    }
+
+    /** MemAvailable now, in MiB (0 when unreadable). */
+    static long freeMiB() {
+        try { return GameWatchRules.availableMiB(new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/meminfo")))); } catch (Exception e) { return 0; }
+    }
+
+    static java.util.LinkedHashMap<String, String> memoryEnv(long ramMiB, long freeMiB, int sceneH) {
         java.util.LinkedHashMap<String, String> m = new java.util.LinkedHashMap<>();
         if (ramMiB <= 0 || ramMiB >= MEM_SWITCH_MIB) return m;
         m.put("DXVK_SEK_CHUNK_MB", "32");
         m.put("DXVK_SEK_DEFRAG_SHARE", "32");
         m.put("DXVK_SEK_ONCE_LISTS", "1");
+        // DXVK patch 0063: textures without their largest mips (the largest side kept); the biggest single saving there is
+        // DXVK patch 0064: graphics memory taken step by step while free pages are short (Android ends the game in front when a burst outruns it).
+        // Only with little memory: on the S10 with 5.4 GB free it freed nothing and made the loading screens rougher (60 frames over 100 ms a minute, not 41)
+        if (lowMemory(ramMiB, freeMiB)) { m.put("DXVK_SEK_LOW_MEM", "1"); m.put("DXVK_SEK_MIP_DROP", textureSide(sceneH)); }
         return m;
     }
 

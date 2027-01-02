@@ -6,7 +6,7 @@ Plan about an hour, most of it waiting. Keep the phone on the charger, on Wi-Fi 
 
 - **Your own copy of the PC game** *Sekiro: Shadows Die Twice* from Steam, **version 1.06** (the last one; Steam installs it by itself). About 14 GB. Other versions were never tried.
 - **An arm64 phone or handheld with Android 11 or newer.** Tested: Android 12 (Galaxy S10) and Android 13 (AYN Thor). Best with a Snapdragon chip (Adreno graphics): see [which phones](docs/PHONES.md).
-- **8 GB of memory or more.** 8 GB works, but it is close to the limit: close other apps first.
+- **8 GB of memory or more.** 8 GB works, but it is close to the limit: close other apps first. With 6 GB the app uses smaller textures and the Low preset. That worked on an 8 GB phone with the extra memory taken away; nobody has tried a real 6 GB phone yet.
 - **Free storage: about 14 GB for the game and 5 GB for the app** (our estimate: download, rebuilt code, caches).
 - For the first start: internet, about 380 MB. Without it the first start cannot finish; later starts need none.
 
@@ -61,7 +61,7 @@ Do not rename or leave out files. An SD card should work too, but nobody has tri
 | "... of free memory needed" before the rebuilding | Close other apps and try again. For the part in the background: Menu > Game > "Try again"; it goes on where it stopped |
 | "The GPU stopped responding" | Start again; choose a lower preset if it comes back |
 | "The game stopped unexpectedly" | Restart. If it happens again, choose Save report on that screen |
-| The game was closed while an area was loading, without a message | Android ran out of memory. Close other apps before you play |
+| "The phone ran out of memory", or the game was closed while an area was loading | Android closed it to free memory. Close other apps before you play |
 
 **To report a problem:** Menu > Advanced > **Save report**. It writes a text file to the `reports` folder in your game folder, and sends nothing. The app tries to blank out Steam numbers, mail addresses and network addresses in it. Please read it before you attach it to an [issue](https://github.com/Lazaer-YZY/sekiro-recomp/issues/new/choose).
 

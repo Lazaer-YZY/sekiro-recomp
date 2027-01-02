@@ -13,7 +13,7 @@ The app has been measured on two devices and played on a third. For all other ch
 | Other Adreno 8xx | Snapdragon 8 Elite Gen 5 and others | not tested | Auto picks High |
 | Mali, PowerVR, Xclipse | Dimensity, Tensor, Exynos | **never run** | the app uses the phone's own driver there. It may show errors or not start. We have no such device |
 
-**Memory:** 8 GB is the least we have tried. **Android:** 11 or newer; tried on 12 and 13. (The app also installs on 9 and 10, but nobody has tried it there.) **32-bit phones:** not possible.
+**Memory:** 8 GB is the least we have tried on a real phone. For 6 GB we took the extra memory away from the Galaxy S10: 0.3.5 was closed while loading, 0.3.6 played three rounds of six loads and two boss fights each. If you have a 6 GB phone, please tell us how it goes. 4 GB is not enough. **Android:** 11 or newer; tried on 12 and 13. (The app also installs on 9 and 10, but nobody has tried it there.) **32-bit phones:** not possible.
 
 ## What Auto picks
 

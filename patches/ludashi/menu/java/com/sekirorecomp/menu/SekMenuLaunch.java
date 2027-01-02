@@ -251,8 +251,11 @@ public final class SekMenuLaunch {
                 put(env, "DXVK_LOG_PATH", "C:\\sek\\game");
             }
             // the memory switches of our DXVK: phones below 10 GB (small shadow maps: after GraphicsConfig.xml, below)
-            for (java.util.Map.Entry<String, String> e : MenuPresets.memoryEnv(MenuPresets.ramMiB()).entrySet())
+            long freeNow = MenuPresets.freeMiB();
+            for (java.util.Map.Entry<String, String> e : MenuPresets.memoryEnv(MenuPresets.ramMiB(), freeNow, r.scene() ? r.sceneH : 0).entrySet())
                 if (hasDxvkMarker(driveC, e.getKey())) put(env, e.getKey(), e.getValue());
+            com.sekirorecomp.app.SekLog.i("memory: " + MenuPresets.ramMiB() + " MiB, " + freeNow + " free: step by step " + (env.has("DXVK_SEK_LOW_MEM") ? env.get("DXVK_SEK_LOW_MEM") : "-")
+                    + ", largest texture side " + (env.has("DXVK_SEK_MIP_DROP") ? env.get("DXVK_SEK_MIP_DROP") : "whole"));
             // patch 0087 (0.2.4): the cheaper buffer maps on every phone, whatever its memory, when this DXVK has them (ship6:
             // DXVK patch 0060). They need the command lists used once. A container value wins (DXVK_SEK_MAP=0 / DXVK_SEK_ONCE_LISTS=0: off).
             // maps_adreno6=0 in assets/sek/defaults.txt (12-27: if the S10 does not prove them): off on Adreno 6xx (DXVK_SEK_MAP=0)

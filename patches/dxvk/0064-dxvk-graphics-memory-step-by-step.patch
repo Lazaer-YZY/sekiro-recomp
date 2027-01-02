@@ -1,0 +1,136 @@
+Sekiro port, pending (lowram, 2027-01-01): DXVK_SEK_LOW_MEM=1, for phones with little memory (set by the app). Off when unset.
+
+Android ends the game in front when free pages fall below the kernel's "min" mark while swap is low ("min watermark is breached and swap is
+low", S10, in a load). Graphics memory can not be swapped and a load takes it in bursts. With this, before each block of 1 MB and more DXVK waits
+until it fits with 64 MB to spare (MemFree without CmaFree, /proc/meminfo), 5 ms at a time and at most 250 ms, so that the kernel can keep up; at most 36 MB of
+uploads are under way instead of 144; one empty block of mapped memory is kept instead of four. Where enough is free nothing waits.
+The log says "SEK: graphics memory is taken step by step while memory is short: on" and counts the waits (1st, 2nd, 4th ...).
+our notes. On top of 0063 (no shared lines with it).
+
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -623,6 +623,85 @@
+   }
+ 
+ 
++  // Sekiro port: DXVK_SEK_LOW_MEM=1, for phones with little memory (our notes).
++  // There Android moves the game's own pages to compressed memory while a load takes graphics memory, which can
++  // not be moved. It ends the game in front when the free pages fall below the kernel's "min" mark, so when
++  // graphics memory is taken faster than pages come free, not when a total is passed.
++  static bool sekLowMem() {
++    static const bool s_on = [] {
++      bool on = env::getEnvVar("DXVK_SEK_LOW_MEM") == "1";
++      if (on) Logger::info("SEK: graphics memory is taken step by step while memory is short: on");
++      return on;
++    }();
++    return s_on;
++  }
++
++
++  // Free pages in bytes, or 0 if unknown: MemFree without CmaFree, which the kernel's marks do not count either
++  // (on the S10 some 70 of 170 MB). Wine opens the phone's own file by this name.
++  static VkDeviceSize sekMemFree() {
++#ifdef _WIN32
++    HANDLE file = ::CreateFileA("\\\\?\\unix\\proc\\meminfo", GENERIC_READ,
++      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
++
++    if (file == INVALID_HANDLE_VALUE)
++      return 0u;
++
++    char text[4096] = { };
++    DWORD size = 0u;
++    BOOL ok = ::ReadFile(file, text, sizeof(text) - 1u, &size, nullptr);
++    ::CloseHandle(file);
++
++    if (!ok)
++      return 0u;
++
++    const char* free = std::strstr(text, "MemFree:");
++    const char* cma = std::strstr(text, "CmaFree:");
++
++    if (!free)
++      return 0u;
++
++    uint64_t freeKb = std::strtoull(free + 8, nullptr, 10);
++    uint64_t cmaKb = cma ? std::strtoull(cma + 8, nullptr, 10) : 0u;
++    return VkDeviceSize(freeKb > cmaKb ? freeKb - cmaKb : 1u) << 10u;
++#else
++    return 0u;
++#endif
++  }
++
++
++  // Before a block of graphics memory: wait until it fits with 64 MB to spare, at most a quarter of a second.
++  // The kernel keeps about 110 MB free by itself and only needs the time.
++  static void sekWaitForPages(VkDeviceSize size) {
++    constexpr VkDeviceSize Spare = 64ull << 20u;
++    constexpr uint32_t MaxWaits = 50u;
++
++    static std::atomic<uint32_t> s_waits = { 0u };
++    static std::atomic<uint32_t> s_short = { 0u };
++
++    if (size < (1ull << 20u))
++      return;
++
++    uint32_t n = 0u;
++    VkDeviceSize free = sekMemFree();
++
++    while (free && free < size + Spare && n < MaxWaits) {
++      ::Sleep(5);
++      free = sekMemFree();
++      n++;
++    }
++
++    if (n) {
++      uint32_t waits = ++s_waits;
++      uint32_t gaveUp = n == MaxWaits ? ++s_short : s_short.load();
++
++      // the 1st, 2nd, 4th, 8th ... time
++      if (!(waits & (waits - 1u)))
++        Logger::info(str::format("SEK: waited for free memory ", waits, " times so far, ", gaveUp, " without success; now ", n * 5u, " ms for ", size >> 20u, " MB, free ", free >> 20u, " MB"));
++    }
++  }
++
++
+   DxvkMemoryAllocator::DxvkMemoryAllocator(DxvkDevice* device)
+   : m_device(device), m_sharingModeInfo(m_device->getSharingMode()) {
+     VkPhysicalDeviceMemoryProperties memInfo = m_device->adapter()->memoryProperties();
+@@ -1298,6 +1377,9 @@
+       memoryFlags.flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+     }
+ 
++    if (sekLowMem())
++      sekWaitForPages(size);
++
+     // Try to allocate memory. If this fails, free any remaining
+     // unused memory from the heap and try again.
+     DxvkDeviceMemory result = { };
+@@ -1660,7 +1742,7 @@
+     // resources.
+     VkDeviceSize maxUnusedMemory = pool.maxChunkSize;
+ 
+-    if (&pool == &type.mappedPool)
++    if (&pool == &type.mappedPool && !sekLowMem())
+       maxUnusedMemory *= 4u;
+ 
+     // Factor current memory allocation into the decision to free chunks
+diff --git a/src/d3d11/d3d11_initializer.h b/src/d3d11/d3d11_initializer.h
+--- a/src/d3d11/d3d11_initializer.h
++++ b/src/d3d11/d3d11_initializer.h
+@@ -28,11 +28,13 @@
+     constexpr static size_t MaxCommandsPerSubmission = 512u;
+ 
+     // Maximum amount of staging memory to allocate before flushing
+-    constexpr static size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 12u : 48u) << 20;
++    // Sekiro port: DXVK_SEK_LOW_MEM=1: a quarter, as upstream does on 32 bit (36 MB of uploads under way, not 144)
++    inline static const size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform()
++      || env::getEnvVar("DXVK_SEK_LOW_MEM") == "1" ? 12u : 48u) << 20;
+ 
+     // Maximum amount of memory in flight. If there are pending uploads while
+     // this limit is exceeded, further initialization will be stalled.
+-    constexpr static size_t MaxMemoryInFlight = 3u * MaxMemoryPerSubmission;
++    inline static const size_t MaxMemoryInFlight = 3u * MaxMemoryPerSubmission;
+ 
+     D3D11Initializer(
+             D3D11Device*                pParent);

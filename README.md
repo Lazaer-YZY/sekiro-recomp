@@ -2,7 +2,7 @@
 
 An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Snapdragon phones and handhelds. You bring your own copy of the game. There are no game files here or in the app.
 
-**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.5) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
+**[Download](https://github.com/Lazaer-YZY/sekiro-recomp/releases/latest)** (version 0.3.6) | [Install](INSTALL.md) | [Known issues](docs/KNOWN_ISSUES.md)
 
 <p align="center">
   <img src="media/thor_hero.jpg" alt="Sekiro on the AYN Thor: the red maple at Fountainhead Palace" width="800">
@@ -11,7 +11,7 @@ An unofficial app that plays the PC version of *Sekiro: Shadows Die Twice* on Sn
 ## What you need
 
 - Your own Steam copy of the game, version 1.06. Steam itself does not run in the app: you play offline, without achievements, and there is nothing to set up for it.
-- A phone or handheld with a Snapdragon chip, 8 GB of memory and Android 11 or newer
+- A phone or handheld with a Snapdragon chip, 8 GB of memory and Android 11 or newer. 6 GB may work since 0.3.6, but nobody has tried a real 6 GB phone yet
 - About 19 GB of free storage: 14 for the game, 5 for the app
 
 ## Install

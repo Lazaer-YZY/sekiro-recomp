@@ -1,0 +1,114 @@
+Sekiro port (0095, 2027-01-01): phones with less than 8 GB of memory.
+- The rebuild of the game's code starts from 2.4 GB of free memory on a phone that reports less than 6.5 GiB ("6 GB" phones report about 5.5): such a
+  phone seldom has the 3.0 GB of 0090 free, so it would never build. 0090's measurement covers it: with 2.4 GB free 0.30 GB stayed in the last step,
+  nothing was closed and the library was the same. Other phones keep 3.0 GB.
+- When Android closed the app for memory while it was in use, the next start says so once (a toast), from Android's own exit record (Android 11+).
+The Menu's part (Auto = Low and smaller textures below 6.5 GiB, the words on the stopped screen) is in patches/ludashi/menu.
+
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+index c9a7d89..90490a9 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuild.java
+@@ -54,6 +54,15 @@ public final class SekAotBuild {
+ 
+     /** memModel = {base GB, GB per job} (data/build.txt "mem"), bigCores = cores that are not the little ones. */
+     static Plan plan(long memAvailableKb, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
++        return plan(memAvailableKb, 0, freeBytes, bigCores, memModel, resuming);
++    }
++
++    /** 0095: a phone with 6 GB (MemTotal below 6.5 GiB) seldom has 3.0 GB free, so it would never build; 2.4 GB is enough by 0090's measurement
++     *  (0.30 GB stayed free in the last step, nothing closed, the same library). memTotalKb 0 = unknown: the 3.0 GB rule. */
++    static final double MEM_NEED_6GB_PHONE_GB = 2.4; static final long PHONE_6GB_KB = 6656L << 10;
++
++    static Plan plan(long memAvailableKb, long memTotalKb, long freeBytes, int bigCores, double[] memModel, boolean resuming) {
++        double needGb = memTotalKb > 0 && memTotalKb < PHONE_6GB_KB ? MEM_NEED_6GB_PHONE_GB : MEM_NEED_GB;
+         Plan p = new Plan();
+         double base = memModel != null ? memModel[0] : MEM_BASE_GB, per = memModel != null ? memModel[1] : MEM_PER_JOB_GB;
+         double availGb = memAvailableKb / 1048576.0;
+@@ -62,10 +71,10 @@ public final class SekAotBuild {
+             p.refusal = String.format(Locale.ROOT, "%d MB of free storage needed, %d MB free", need >> 20, freeBytes >> 20);
+             return p;
+         }
+-        if (availGb < MEM_NEED_GB) {
++        if (availGb < needGb) {
+             // rounded down: never "3.0 GB needed, 3.0 GB free"
+             p.refusal = String.format(Locale.ROOT, "%.1f GB of free memory needed, %.1f GB free (close other apps and try again)",
+-                    MEM_NEED_GB, Math.floor(availGb * 10) / 10.0);
++                    needGb, Math.floor(availGb * 10) / 10.0);
+             return p;
+         }
+         int byMem = Math.max(1, (int) Math.floor((availGb - MEM_MARGIN_GB - COMPILE_BASE_GB) / COMPILE_PER_JOB_GB));
+@@ -98,6 +107,11 @@ public final class SekAotBuild {
+         return null;
+     }
+ 
++    static long memTotalKb(String meminfo) {
++        Matcher m = Pattern.compile("(?m)^MemTotal:\\s+(\\d+)\\s+kB").matcher(meminfo);
++        return m.find() ? Long.parseLong(m.group(1)) : 0;
++    }
++
+     static long memAvailableKb(String meminfo) {
+         Matcher m = Pattern.compile("(?m)^MemAvailable:\\s+(\\d+)\\s+kB").matcher(meminfo);
+         return m.find() ? Long.parseLong(m.group(1)) : 0;
+@@ -205,6 +219,10 @@ public final class SekAotBuild {
+         check(plan((3L << 20) - 1, 20L << 30, 4, mm, false).refusal.contains("3.0 GB of free memory needed, 2.9 GB free"), "just under 3.0 GB: refused, in plain numbers");
+         for (int c = 1; c <= 8; c++) { Plan q = plan(3L << 20, 20L << 30, c, mm, false); check((int) ((q.memCapGb - mm[0]) / mm[1]) == q.jobs, "the tool keeps " + q.jobs + " jobs"); }
+         check(plan(2L << 20, 20L << 30, 4, mm, false).refusal != null, "2 GB free: refused");
++        check(plan((long) (2.5 * 1048576), 5700000, 20L << 30, 4, mm, false).jobs == 4, "6 GB phone, 2.5 GB free: builds, 4 jobs");
++        check(plan((long) (2.35 * 1048576), 5700000, 20L << 30, 4, mm, false).refusal.contains("2.4 GB of free memory needed, 2.3"), "6 GB phone, 2.3 GB free: refused");
++        check(plan((long) (2.5 * 1048576), 7640548, 20L << 30, 4, mm, false).refusal != null, "8 GB phone, 2.5 GB free: refused as before");
++        check(memTotalKb("MemTotal:        7640548 kB\nMemAvailable: 1 kB\n") == 7640548, "memtotal");
+         check(plan(12L << 20, 1L << 30, 4, mm, false).refusal != null, "1 GB storage: refused");
+         check(plan(12L << 20, 1L << 30, 4, mm, true).refusal == null, "1 GB storage, resuming: ok");
+         Progress p = parseProgress("BBR-PROGRESS compile 256 512");
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+index 0e633f0..d2df851 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekAotBuildService.java
+@@ -218,7 +218,7 @@ public class SekAotBuildService extends Service {
+                     if (cancel || pauseForGame) continue;
+                 }
+                 boolean resuming = work.list() != null && work.list().length > 0;
+-                SekAotBuild.Plan plan = SekAotBuild.plan(SekAotBuild.memAvailableKb(read(new File("/proc/meminfo"))), work.getUsableSpace(),
++                SekAotBuild.Plan plan = SekAotBuild.plan(SekAotBuild.memAvailableKb(read(new File("/proc/meminfo"))), SekAotBuild.memTotalKb(read(new File("/proc/meminfo"))), work.getUsableSpace(),
+                         SekAotBuild.bigCores(SekAotBuild.maxFreqs(new File("/sys/devices/system/cpu"))),
+                         SekAotBuild.memModel(new File(data, "build.txt")), resuming);
+                 plan.jobs = Math.min(plan.jobs, jobsCap);
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekExitLog.java b/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
+index 16ff41b..f1773f6 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekExitLog.java
+@@ -47,6 +47,9 @@ public final class SekExitLog {
+         SekLog.w("Wine's desktop process ended (not necessarily sekiro.exe itself): status " + status + ": " + what);
+     }
+ 
++    /** 0095: Android closed this app for memory while it was in use (the game runs inside it), since the last start: said once by the launcher. */
++    static boolean closedForMemory;
++
+     /** Android's records of this app's ended processes since the last start (API 30+). */
+     public static void androidExits(Context c) {
+         if (Build.VERSION.SDK_INT < 30) return;
+@@ -60,6 +63,8 @@ public final class SekExitLog {
+                 ApplicationExitInfo e = list.get(i);
+                 if (e.getTimestamp() <= last) continue;
+                 newest = Math.max(newest, e.getTimestamp());
++                // importance 200 and below: on the screen, or the game's foreground service; an app closed in the background is ordinary
++                if (e.getReason() == ApplicationExitInfo.REASON_LOW_MEMORY && e.getImportance() <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) closedForMemory = true;
+                 SekLog.w("earlier end of " + e.getProcessName() + " (pid " + e.getPid() + ") at " + f.format(new Date(e.getTimestamp()))
+                     + ": " + reason(e.getReason()) + ", status " + e.getStatus() + ", importance " + e.getImportance()
+                     + ", pss " + e.getPss() / 1024 + " MB, rss " + e.getRss() / 1024 + " MB"
+diff --git a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+index e31a315..8da9a63 100644
+--- a/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
++++ b/app/src/main/java/com/sekirorecomp/app/SekLauncherActivity.java
+@@ -74,6 +74,10 @@ public class SekLauncherActivity extends AppCompatActivity {
+         SekExitLog.androidExits(this);   // 0059: Android's own records of how this app's processes ended, each once
+         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+         buildUi();
++        if (SekExitLog.closedForMemory) {   // 0095
++            SekExitLog.closedForMemory = false;
++            android.widget.Toast.makeText(this, "Android closed the game last time because the phone ran out of memory. Close other apps before you play.", android.widget.Toast.LENGTH_LONG).show();
++        }
+         // Test hook (debug builds only): am start ... --es exe <path> sets the exe as if it had been picked.
+         String testExe = getIntent().getStringExtra("exe");
+         if (testExe != null && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {

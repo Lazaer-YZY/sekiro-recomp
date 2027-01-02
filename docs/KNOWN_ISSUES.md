@@ -4,7 +4,7 @@ What we know of, worst first. When the game stops, it goes on from its last save
 
 ## The game stops or stands still
 
-- **Android closes the game while a save or an area loads,** mostly with many other apps open or on phones with 8 GB. Close other apps before you start. The last versions made it rarer, not impossible.
+- **Android closes the game while a save or an area loads,** mostly with many other apps open or on phones with 8 GB or less. Close other apps before you start. When less than 4 GB is free at the start, 0.3.6 uses smaller textures to avoid it. It can still happen.
 - **The game ends right after "Continue"** without a message. It was seen in 3 of 161 starts on the AYN Thor before we repaired the most likely cause, and in none of about 290 starts since. Android can still close the game for lack of memory at the same moment (first point above); that happened in 3 of those 290 starts. In many of the 290 a tool that frees memory was running on our device; without one it may happen more often. To a player both look the same.
 - **A loading screen that never ends** was seen once on a Galaxy S10. The likely cause is repaired. If it happens: swipe the app away and start again.
 - **The game may stop once in a long while during play,** by a fault in its own drawing code. We saw this once, on a PC, and not on a phone so far.

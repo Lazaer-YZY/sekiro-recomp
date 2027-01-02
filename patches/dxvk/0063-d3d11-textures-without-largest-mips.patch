@@ -1,0 +1,245 @@
+Sekiro port, pending (lowram, 2027-01-01): DXVK_SEK_MIP_DROP=<largest side kept>, for phones with little memory. Off when unset or 0.
+
+The game's texture setting does not change its textures, and in the dojo about 690 of 2,225 MB of graphics memory are block-compressed textures of
+1024 pixels and more with all their mips (our notes). With this each is made without its largest mip, or two, until
+its largest side is at most the value: three quarters or more of its memory. Only textures the game gives whole at creation and that
+shaders alone read; none without mips (HUD, menus, fonts), no cubes, arrays, render targets. The game's description keeps the full size; views, uploads and
+copies are moved by the number left out. The log says "SEK: textures without their largest mips: on".
+Goes on top of ship6's list (after 0060).
+
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -53,6 +53,7 @@
+     UINT             CPUAccessFlags;
+     UINT             MiscFlags;
+     D3D11_TEXTURE_LAYOUT TextureLayout;
++    UINT             SekMipDrop = 0;   ///< Sekiro port: largest mips the image is made without (DXVK_SEK_MIP_DROP)
+   };
+ 
+ 
+@@ -158,6 +159,12 @@
+         VkExtent3D { m_desc.Width, m_desc.Height, m_desc.Depth }, Level);
+     }
+ 
++    /// Sekiro port: how many of the largest mips the Vulkan image does not have. The game's own description keeps them;
++    /// every place that hands a mip number of the game to the image subtracts this.
++    uint32_t SekMipDrop() const {
++      return m_desc.SekMipDrop;
++    }
++
+     /**
+      * \brief Special DXGI usage flags
+      *
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -45,8 +45,13 @@
+       imageInfo.extent.width  /= 16;
+       imageInfo.extent.height /= 16;
+     }
++    if (m_desc.SekMipDrop) {
++      imageInfo.extent.width  = std::max(1u, m_desc.Width  >> m_desc.SekMipDrop);
++      imageInfo.extent.height = std::max(1u, m_desc.Height >> m_desc.SekMipDrop);
++    }
++
+     imageInfo.numLayers       = m_desc.ArraySize;
+-    imageInfo.mipLevels       = m_desc.MipLevels;
++    imageInfo.mipLevels       = m_desc.MipLevels - m_desc.SekMipDrop;
+     imageInfo.usage           = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                               | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     imageInfo.stages          = VK_PIPELINE_STAGE_TRANSFER_BIT;
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -206,6 +206,54 @@
+   }
+ 
+ 
++  // Sekiro port: DXVK_SEK_MIP_DROP=<largest side kept>, for phones with little memory (0 or unset: off). A block-compressed
++  // texture with a full set of mips, its data given at once, that only shaders read, is made without its largest mips until
++  // its largest side is at most that; at most two are left out. Textures without mips (the HUD, menus, fonts), render
++  // targets, cubes, arrays and anything the game can write later stay whole.
++  static uint32_t sekMipDrop(const D3D11_COMMON_TEXTURE_DESC& Desc, const D3D11_SUBRESOURCE_DATA* pInitialData) {
++    static const uint32_t s_keep = [] {
++      uint32_t v = uint32_t(std::strtoul(env::getEnvVar("DXVK_SEK_MIP_DROP").c_str(), nullptr, 10));
++      if (v && v < 256) v = 256;
++      if (v) Logger::info(str::format("SEK: textures without their largest mips: on, largest side kept ", v));
++      return v;
++    }();
++
++    if (likely(!s_keep) || !pInitialData)
++      return 0;
++
++    bool bc = (Desc.Format >= DXGI_FORMAT_BC1_TYPELESS && Desc.Format <= DXGI_FORMAT_BC5_SNORM)
++           || (Desc.Format >= DXGI_FORMAT_BC6H_TYPELESS && Desc.Format <= DXGI_FORMAT_BC7_UNORM_SRGB);
++
++    if (!bc || Desc.BindFlags != D3D11_BIND_SHADER_RESOURCE || Desc.CPUAccessFlags || Desc.MiscFlags
++     || (Desc.Usage != D3D11_USAGE_DEFAULT && Desc.Usage != D3D11_USAGE_IMMUTABLE)
++     || Desc.ArraySize != 1 || Desc.SampleDesc.Count != 1)
++      return 0;
++
++    uint32_t side = std::max(Desc.Width, Desc.Height);
++
++    // only complete chains: a texture the game cut short itself may be read by exact size
++    if (Desc.MipLevels < 6 || (side >> (Desc.MipLevels - 1)) > 4)
++      return 0;
++
++    for (uint32_t i = 0; i < Desc.MipLevels; i++) {
++      if (!pInitialData[i].pSysMem)
++        return 0;
++    }
++
++    uint32_t drop = 0;
++
++    while (drop < 2 && (side >> drop) > s_keep)
++      drop++;
++
++    // block-compressed images need sides that are whole blocks
++    while (drop && (((Desc.Width >> drop) & 3) || ((Desc.Height >> drop) & 3)
++        || ((Desc.Width >> drop) << drop) != Desc.Width || ((Desc.Height >> drop) << drop) != Desc.Height))
++      drop--;
++
++    return drop;
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D11Device::CreateTexture2DBase(
+     const D3D11_TEXTURE2D_DESC1*  pDesc,
+     const D3D11_SUBRESOURCE_DATA* pInitialData,
+@@ -237,6 +285,8 @@
+       return S_FALSE;
+     
+     try {
++      desc.SekMipDrop = sekMipDrop(desc, pInitialData);
++
+       Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, nullptr);
+       m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
+       *ppTexture2D = texture.ref();
+diff --git a/src/d3d11/d3d11_initializer.cpp b/src/d3d11/d3d11_initializer.cpp
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -183,14 +183,14 @@
+       // as well as the mapped per-subresource buffers if available.
+       VkDeviceSize dataOffset = 0u;
+ 
+-      for (uint32_t mip = 0; mip < desc->MipLevels; mip++) {
++      for (uint32_t mip = pTexture->SekMipDrop(); mip < desc->MipLevels; mip++) {
+         for (uint32_t layer = 0; layer < desc->ArraySize; layer++) {
+           uint32_t index = D3D11CalcSubresource(mip, layer, desc->MipLevels);
+           VkExtent3D mipLevelExtent = pTexture->MipLevelExtent(mip);
+ 
+           if (pTexture->HasImage()) {
+             VkDeviceSize mipSizePerLayer = util::computeImageDataSize(
+-              packedFormat, image->mipLevelExtent(mip), formatInfo->aspectMask);
++              packedFormat, image->mipLevelExtent(mip - pTexture->SekMipDrop()), formatInfo->aspectMask);
+ 
+             m_transferCommands += 1;
+ 
+diff --git a/src/d3d11/d3d11_view_srv.cpp b/src/d3d11/d3d11_view_srv.cpp
+--- a/src/d3d11/d3d11_view_srv.cpp
++++ b/src/d3d11/d3d11_view_srv.cpp
+@@ -176,6 +176,13 @@
+       m_info.Image.NumLevels = viewInfo.mipCount;
+       m_info.Image.NumLayers = viewInfo.layerCount;
+ 
++      // Sekiro port: the image has no mips below SekMipDrop: start at its largest one
++      if (uint32_t drop = texture->SekMipDrop()) {
++        uint32_t last = std::max(uint32_t(viewInfo.mipIndex) + uint32_t(viewInfo.mipCount), drop + 1) - drop;
++        viewInfo.mipIndex = std::max(uint32_t(viewInfo.mipIndex), drop) - drop;
++        viewInfo.mipCount = last - viewInfo.mipIndex;
++      }
++
+       // Create the underlying image view object
+       m_imageView = texture->GetImage()->createView(viewInfo);
+     }
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -15,6 +15,15 @@
+ 
+ namespace dxvk {
+ 
++  /// Sekiro port: the game was not seen to copy or rewrite a texture that DXVK_SEK_MIP_DROP applies to; say so once if it does
++  static void SekMipDropNote(const char* pWhat) {
++    static std::atomic<bool> s_said = { false };
++
++    if (!s_said.exchange(true))
++      Logger::warn(str::format("SEK: a texture without its largest mips is used in a ", pWhat));
++  }
++
++
+   // Backdrop extend (patches/dxvk/0011): the CPU copy of the UI geometry, defined with the rest of it below
+   static void SekWideShadowWrite(class D3D11Buffer* b, size_t offset, size_t length, const void* src);
+ 
+@@ -4436,12 +4445,26 @@
+     bool dstIsImage = pDstTexture->HasImage();
+     bool srcIsImage = pSrcTexture->HasImage();
+ 
++    // Sekiro port: images without their largest mips (DXVK_SEK_MIP_DROP)
++    VkImageSubresourceLayers sekDstLayers = *pDstLayers;
++    VkImageSubresourceLayers sekSrcLayers = *pSrcLayers;
++
++    if (unlikely(pDstTexture->SekMipDrop() || pSrcTexture->SekMipDrop())) {
++      SekMipDropNote("copy");
++
++      if (sekDstLayers.mipLevel < pDstTexture->SekMipDrop() || sekSrcLayers.mipLevel < pSrcTexture->SekMipDrop())
++        return;
++
++      sekDstLayers.mipLevel -= pDstTexture->SekMipDrop();
++      sekSrcLayers.mipLevel -= pSrcTexture->SekMipDrop();
++    }
++
+     if (dstIsImage && srcIsImage) {
+       EmitCs([
+         cDstImage  = pDstTexture->GetImage(),
+         cSrcImage  = pSrcTexture->GetImage(),
+-        cDstLayers = *pDstLayers,
+-        cSrcLayers = *pSrcLayers,
++        cDstLayers = sekDstLayers,
++        cSrcLayers = sekSrcLayers,
+         cDstOffset = DstOffset,
+         cSrcOffset = SrcOffset,
+         cExtent    = SrcExtent
+@@ -4495,7 +4518,7 @@
+ 
+           if (dstIsImage) {
+             VkImageSubresourceLayers dstLayer = { dstAspectMask,
+-              pDstLayers->mipLevel, pDstLayers->baseArrayLayer + i, 1 };
++              sekDstLayers.mipLevel, pDstLayers->baseArrayLayer + i, 1 };
+ 
+             EmitCs([
+               cDstImage   = pDstTexture->GetImage(),
+@@ -4515,7 +4538,7 @@
+             });
+           } else if (srcIsImage) {
+             VkImageSubresourceLayers srcLayer = { srcAspectMask,
+-              pSrcLayers->mipLevel, pSrcLayers->baseArrayLayer + i, 1 };
++              sekSrcLayers.mipLevel, pSrcLayers->baseArrayLayer + i, 1 };
+ 
+             EmitCs([
+               cSrcImage   = pSrcTexture->GetImage(),
+@@ -5837,10 +5860,22 @@
+     uint32_t dstSubresource = D3D11CalcSubresource(pDstSubresource->mipLevel,
+       pDstSubresource->arrayLayer, pDstTexture->Desc()->MipLevels);
+ 
++    // Sekiro port: an image without its largest mips (DXVK_SEK_MIP_DROP)
++    VkImageSubresource sekDst = *pDstSubresource;
++
++    if (unlikely(pDstTexture->SekMipDrop())) {
++      SekMipDropNote("update");
++
++      if (sekDst.mipLevel < pDstTexture->SekMipDrop())
++        return;
++
++      sekDst.mipLevel -= pDstTexture->SekMipDrop();
++    }
++
+     if (dstIsImage) {
+       EmitCs([
+         cDstImage         = pDstTexture->GetImage(),
+-        cDstLayers        = vk::makeSubresourceLayers(*pDstSubresource),
++        cDstLayers        = vk::makeSubresourceLayers(sekDst),
+         cDstOffset        = DstOffset,
+         cDstExtent        = DstExtent,
+         cStagingSlice     = std::move(StagingBuffer),

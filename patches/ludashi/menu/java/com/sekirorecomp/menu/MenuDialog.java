@@ -602,7 +602,7 @@ final class MenuDialog {
             MenuPresets.Values v = MenuPresets.values(r.preset, gpu);
             double aspect = r.outH > 0 ? (double) r.outW / r.outH : 16.0 / 9.0;
 
-            preset.relabel(0, "Auto (" + MenuPresets.levelName(MenuPresets.autoLevel(gpu)) + ")");
+            preset.relabel(0, "Auto (" + MenuPresets.levelName(MenuPresets.autoLevel(gpu, MenuPresets.ramMiB())) + ")");
             fps.relabel(0, "Auto (" + v.fps + " FPS)");
             fill.relabel(0, "Auto (" + (MenuPresets.fillAuto(v, panel.x, panel.y) && !patches.missing("fill") ? "On" : "Off") + ")");
             aot.relabel(0, "Auto (" + (aotAvailable ? "On" : "Off") + ")");

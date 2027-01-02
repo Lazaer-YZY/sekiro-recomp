@@ -35,7 +35,7 @@ Comments in the sources sometimes name notes, tests and tools of ours that are n
 |---|---|---|
 | **Rebuild Tool** | commit `6ebb33b` of ducvd89's repository, then by hand `patches/rebuild-tool/base` 0001 to 0010 (`patch -p1`). The 15 patches in `patches/rebuild-tool`, 0001 to 0026 with gaps, are applied by `sek_build_recomp.sh` itself, in the copy it makes at `SEK_TREE`; LLVM 23.1.3 with `patches/llvm` | the scripts expect the tool in `~/rebuild-work/rebuild-tool`, with the base patches applied, `fetch-deps.sh`, `fetch-fex.sh` and `fetch-ndk.sh` run, and FEX once more where our scripts look for it: `./fetch-fex.sh "" out/fex-src`. Then in WSL: `bash tools/wsl/sek_build_llvm_cc.sh`, `SEK_TREE=$HOME/sekw/rebuild-tool-abi bash tools/wsl/sek_build_recomp.sh`, `bash tools/wsl/sek_build_recomp_android.sh both`, `bash tools/wsl/sek_pack_recomp_android.sh pack` |
 | **FEX DLL** | FEX commit `9fbdc00bd6401aff3b32d79e78ff98b8a13e4dcf` as the Rebuild Tool prepares it, + `patches/fex` | `wsl bash tools/wsl/sek_build_fex_ec.sh`; it uses the FEX of the row above, and it also fetches the compiler (llvm-mingw) that DXVK needs |
-| **DXVK** for ARM64EC | tag `v2.7.1` + the 17 patches in `patches/dxvk`, in number order | `wsl bash tools/wsl/sek_build_dxvk_ec.sh` |
+| **DXVK** for ARM64EC | tag `v2.7.1` + the 19 patches in `patches/dxvk`, in number order | `wsl bash tools/wsl/sek_build_dxvk_ec.sh` |
 | **Steam stand-in** | `tools/steamstub` | `EXIT_WAIT=1 bash tools/steamstub/build.sh` |
 | **File libraries** | `tools/steamstub/sek_rd` | `bash tools/steamstub/sek_rd/build_ec.sh` and `build_drop_ec.sh` |
 | **The app** | Winlator-Ludashi commit `3c19563` + `patches/ludashi` | `bash tools/android/sek_app_build.sh`. See below for the pieces it takes |
